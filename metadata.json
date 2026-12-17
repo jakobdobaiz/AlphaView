@@ -1,0 +1,8 @@
+{
+  "name": "AlphaView",
+  "description": "Professioneller externer Kamera-Monitor und Fernsteuerung für die Sony Alpha 6600 (ILCE-6600) – optimiert für das Google Pixel 7a.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

@@ -1,0 +1,144 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  applyFocusPullStep,
+  computeDialAngleDeg,
+  computeDialStepsFromDelta,
+  computeExposureEvDelta,
+  computeImageRect,
+  computeLruPhotoBuffer,
+  formatFileSize,
+  formatRecTimer,
+  isExposureParamAutoControlled,
+  parseSonyLiveViewPacket,
+  screenToNormalizedCameraPoint,
+  stepCandidateByOffset,
+  stepCandidateValue,
+} from './monitorMath';
+
+test('computeImageRect fits 3:2 image inside 20:9 landscape Pixel 7a viewport', () => {
+  const rect = computeImageRect(1000, 450, 1500, 1000);
+  assert.equal(rect.height, 450);
+  assert.equal(rect.width, 675);
+  assert.equal(rect.x, 162.5);
+  assert.equal(rect.y, 0);
+});
+
+test('computeImageRect fits 3:2 image inside portrait viewport with letterboxing', () => {
+  const rect = computeImageRect(390, 600, 1500, 1000);
+  assert.equal(rect.width, 390);
+  assert.equal(rect.height, 260);
+  assert.equal(rect.x, 0);
+  assert.equal(rect.y, 170);
+});
+
+test('screenToNormalizedCameraPoint rejects taps on black bars and inverts X when mirrored', () => {
+  const rect = { x: 100, y: 50, width: 600, height: 400 };
+  // Tap on left pillarbox bar -> rejected
+  assert.equal(screenToNormalizedCameraPoint(50, 200, rect, false), null);
+  // Tap inside imageRect unmirrored (25% across, 50% down)
+  const unmirrored = screenToNormalizedCameraPoint(250, 250, rect, false);
+  assert.deepEqual(unmirrored, { x: 0.25, y: 0.5 });
+  // Tap at same screen coordinate when mirrored -> sensor X is 0.75
+  const mirrored = screenToNormalizedCameraPoint(250, 250, rect, true);
+  assert.deepEqual(mirrored, { x: 0.75, y: 0.5 });
+});
+
+test('computeExposureEvDelta reflects manual exposure stops accurately', () => {
+  // Baseline: 1/125, F2.8, ISO 400, 0.0 EV => 0.0
+  assert.equal(computeExposureEvDelta('1/125', '2.8', '400', '0.0', 'M'), 0);
+  // Double ISO (400 -> 800) => +1.0 EV
+  assert.ok(
+    Math.abs(computeExposureEvDelta('1/125', '2.8', '800', '0.0', 'M') - 1.0) <
+      0.01,
+  );
+  // One stop faster shutter (1/125 -> 1/250) => -1.0 EV
+  assert.ok(
+    Math.abs(computeExposureEvDelta('1/250', '2.8', '400', '0.0', 'M') + 1.0) <
+      0.01,
+  );
+  // Mode A uses EV compensation directly
+  assert.equal(computeExposureEvDelta('1/125', '5.6', '100', '+1.3', 'A'), 1.3);
+});
+
+test('isExposureParamAutoControlled enforces Sony ILCE-6600 M/A/S/P rules', () => {
+  assert.equal(isExposureParamAutoControlled('M', 'shutter').auto, false);
+  assert.equal(isExposureParamAutoControlled('A', 'shutter').auto, true);
+  assert.equal(isExposureParamAutoControlled('A', 'aperture').auto, false);
+  assert.equal(isExposureParamAutoControlled('S', 'aperture').auto, true);
+  assert.equal(isExposureParamAutoControlled('P', 'shutter').auto, true);
+  assert.equal(isExposureParamAutoControlled('P', 'aperture').auto, true);
+  assert.equal(isExposureParamAutoControlled('P', 'iso').auto, false);
+  assert.equal(isExposureParamAutoControlled('P', 'ev').auto, false);
+});
+
+test('parseSonyLiveViewPacket extracts valid JPEG payload and rejects invalid header', () => {
+  const jpeg = new Uint8Array([0xff, 0xd8, 0xaa, 0xbb, 0xff, 0xd9]);
+  const packet = new Uint8Array(8 + 128 + jpeg.length);
+  packet[0] = 0xff;
+  packet[1] = 0x01;
+  packet[2] = 0x00;
+  packet[3] = 0x2a; // seq 42
+  packet[4] = 0x00;
+  packet[5] = 0x00;
+  packet[6] = 0x03;
+  packet[7] = 0xe8; // timestamp 1000ms
+  packet[8] = 0x24;
+  packet[9] = 0x35;
+  packet[10] = 0x68;
+  packet[11] = 0x79;
+  packet[12] = 0x00;
+  packet[13] = 0x00;
+  packet[14] = jpeg.length;
+  packet.set(jpeg, 136);
+
+  const parsed = parseSonyLiveViewPacket(packet);
+  assert.ok(parsed);
+  assert.equal(parsed.sequenceNumber, 42);
+  assert.equal(parsed.timestampMs, 1000);
+  assert.deepEqual(Array.from(parsed.jpegBytes), Array.from(jpeg));
+
+  // Corrupt payload magic
+  packet[8] = 0x00;
+  assert.equal(parseSonyLiveViewPacket(packet), null);
+});
+
+test('computeLruPhotoBuffer caps ring buffer at 25 photos and evicts oldest', () => {
+  let list: Array<{ id: string }> = [];
+  for (let i = 1; i <= 25; i++) {
+    list = computeLruPhotoBuffer(list, { id: `p${i}` }, 25).items;
+  }
+  assert.equal(list.length, 25);
+  assert.equal(list[0].id, 'p25');
+
+  const result = computeLruPhotoBuffer(list, { id: 'p26' }, 25);
+  assert.equal(result.items.length, 25);
+  assert.equal(result.items[0].id, 'p26');
+  assert.equal(result.evicted.length, 1);
+  assert.equal(result.evicted[0].id, 'p1');
+});
+
+test('helpers format timers, file sizes, step candidates, and clamp focus pull', () => {
+  assert.equal(formatRecTimer(0), '00:00:00');
+  assert.equal(formatRecTimer(3665), '01:01:05');
+  assert.equal(formatFileSize(1024 * 1024 * 4.5), '4,50 MB');
+  assert.equal(stepCandidateValue(['100', '200', '400'], '200', 1), '400');
+  assert.equal(stepCandidateValue(['100', '200', '400'], '100', -1), '100');
+  assert.equal(applyFocusPullStep(0.95, 7), 1);
+  assert.equal(applyFocusPullStep(0.05, -7), 0);
+});
+
+test('rotary dial math handles offset stepping, angle mapping, and detent drag accumulation', () => {
+  const isoList = ['100', '200', '400', '800', '1600'];
+  assert.equal(stepCandidateByOffset(isoList, '200', 2), '800');
+  assert.equal(stepCandidateByOffset(isoList, '200', -5), '100');
+  assert.equal(stepCandidateByOffset(isoList, '800', 10), '1600');
+
+  assert.equal(computeDialAngleDeg(0, 5), -135);
+  assert.equal(computeDialAngleDeg(2, 5), 0);
+  assert.equal(computeDialAngleDeg(4, 5), 135);
+
+  assert.deepEqual(computeDialStepsFromDelta(40, 18), { steps: 2, remainder: 4 });
+  assert.deepEqual(computeDialStepsFromDelta(-25, 18), { steps: -1, remainder: -7 });
+  assert.deepEqual(computeDialStepsFromDelta(10, 18), { steps: 0, remainder: 10 });
+});

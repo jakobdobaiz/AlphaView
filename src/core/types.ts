@@ -1,0 +1,161 @@
+export type AlphaViewTheme =
+  | 'pure-white'
+  | 'google-tonal'
+  | 'daylight-contrast'
+  | 'cinema-neutral';
+
+export type RailSide = 'right' | 'left';
+
+export type TransportMode = 'auto' | 'wifi' | 'usb' | 'demo';
+
+export type ActiveTransportKind = 'wifi' | 'usb' | 'demo' | 'disconnected';
+
+export type ExposureMode = 'M' | 'A' | 'S' | 'P';
+
+export type ExposureParam = 'shutter' | 'aperture' | 'iso' | 'ev';
+
+export type FocusMode = 'AF-S' | 'AF-C' | 'MF';
+
+export type PeakingColor = 'red' | 'yellow' | 'blue' | 'white';
+
+export type PeakingSensitivity = 'low' | 'medium' | 'high';
+
+export type ZebraLevel = 80 | 90 | 95;
+
+export type FocusPullStep = -7 | -3 | -1 | 1 | 3 | 7;
+
+export interface OverlayFlags {
+  reels916: boolean;
+  goldenRatio: boolean;
+  ruleOfThirds: boolean;
+  centerSafe90: boolean;
+  cinema239: boolean;
+}
+
+export interface ImageRect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export interface TouchAfPoint {
+  /** Normalized 0..1 in unmirrored camera sensor coordinates */
+  x: number;
+  y: number;
+  locked: boolean;
+  timestamp: number;
+}
+
+export interface CameraTelemetry {
+  modelName: string;
+  transportKind: ActiveTransportKind;
+  connected: boolean;
+  statusMessage: string;
+  fps: number;
+  batteryPercent: number;
+  exposureMode: ExposureMode;
+  shutterSpeed: string;
+  fNumber: string;
+  iso: string;
+  ev: string;
+  shutterCandidates: string[];
+  apertureCandidates: string[];
+  isoCandidates: string[];
+  evCandidates: string[];
+  focusMode: FocusMode;
+  focusPlane: number; // 0.0 (near) .. 1.0 (infinity)
+  halfPressActive: boolean;
+  zoomRatio: number; // 1.0 .. 4.0
+  isRecording: boolean;
+  recSeconds: number;
+  touchAf: TouchAfPoint | null;
+  supportsFocusPull: boolean;
+  supportsTouchAf: boolean;
+}
+
+export interface CapturedPhoto {
+  id: string;
+  timestamp: number;
+  filename: string;
+  thumbUrl: string;
+  previewUrl: string;
+  hqBlobUrl: string;
+  hqSizeBytes: number;
+  width: number;
+  height: number;
+  shutterSpeed: string;
+  fNumber: string;
+  iso: string;
+  ev: string;
+  exposureMode: ExposureMode;
+  savedToGallery: boolean;
+}
+
+export type LogCategory = 'WLAN' | 'USB' | 'SYS';
+export type LogLevel = 'info' | 'warn' | 'error';
+
+export interface DiagnosticLogEntry {
+  id: string;
+  time: string;
+  category: LogCategory;
+  level: LogLevel;
+  message: string;
+}
+
+export type GalleryViewMode = 'grid' | 'preview' | 'single' | 'list';
+
+export interface AlphaViewSettings {
+  theme: AlphaViewTheme;
+  railSide: RailSide;
+  transportMode: TransportMode;
+  cameraDeviceName: string;
+  wifiSsid: string;
+  wifiPassword: string;
+  cameraIp: string;
+  peakingEnabled: boolean;
+  peakingColor: PeakingColor;
+  peakingSensitivity: PeakingSensitivity;
+  zebraEnabled: boolean;
+  zebraLevel: ZebraLevel;
+  mirrorEnabled: boolean;
+  loupeEnabled: boolean;
+  galleryViewMode: GalleryViewMode;
+  overlays: OverlayFlags;
+}
+
+export const DEFAULT_SETTINGS: AlphaViewSettings = {
+  theme: 'pure-white',
+  railSide: 'right',
+  transportMode: 'auto',
+  cameraDeviceName: 'ILCE-6600',
+  wifiSsid: 'DIRECT-3KE1:ILCE-6600',
+  wifiPassword: '5nwSWMXQw',
+  cameraIp: '192.168.122.1',
+  peakingEnabled: false,
+  peakingColor: 'red',
+  peakingSensitivity: 'medium',
+  zebraEnabled: false,
+  zebraLevel: 90,
+  mirrorEnabled: false,
+  loupeEnabled: false,
+  galleryViewMode: 'grid',
+  overlays: {
+    reels916: false,
+    goldenRatio: false,
+    ruleOfThirds: true,
+    centerSafe90: false,
+    cinema239: false,
+  },
+};
+
+export const THEME_OPTIONS: ReadonlyArray<{
+  id: AlphaViewTheme;
+  label: string;
+  subtitle: string;
+}> = [
+  { id: 'pure-white', label: 'Pure White', subtitle: 'Klarer Kontrast bei Sonnenlicht' },
+  { id: 'google-tonal', label: 'Google Tonal', subtitle: 'Sanfte Material-3-Tonflächen' },
+  { id: 'daylight-contrast', label: 'Daylight Contrast', subtitle: 'Maximaler Kontrast im Freien' },
+  { id: 'cinema-neutral', label: 'Cinema Neutral', subtitle: 'Neutralgrau für Farbprüfung' },
+];

@@ -1,0 +1,170 @@
+package de.alphaview.monitor.model
+
+import android.graphics.Bitmap
+import java.io.File
+
+enum class AlphaViewThemeMode(val label: String) {
+    PURE_WHITE("Pure White"),
+    GOOGLE_TONAL("Google Tonal"),
+    DAYLIGHT_CONTRAST("Daylight Contrast"),
+    CINEMA_NEUTRAL("Cinema Neutral"),
+}
+
+enum class RailSide { RIGHT, LEFT }
+
+enum class TransportMode(val label: String) {
+    AUTO("Auto"),
+    WIFI("WLAN"),
+    USB("USB"),
+    DEMO("Demo"),
+}
+
+enum class ActiveTransportKind { WIFI, USB, DEMO, DISCONNECTED }
+
+enum class ExposureMode(val code: String) { M("M"), A("A"), S("S"), P("P") }
+
+enum class ExposureParam(val label: String) {
+    SHUTTER("Zeit"),
+    APERTURE("Blende"),
+    ISO("ISO"),
+    EV("EV"),
+}
+
+enum class FocusMode(val code: String) { AF_S("AF-S"), AF_C("AF-C"), MF("MF") }
+
+enum class PeakingColor(val label: String, val argb: Int) {
+    RED("Rot", 0xFFFF2D20.toInt()),
+    YELLOW("Gelb", 0xFFFFD60A.toInt()),
+    BLUE("Blau", 0xFF1284FF.toInt()),
+    WHITE("Weiß", 0xFFFFFFFF.toInt()),
+}
+
+enum class PeakingSensitivity(val label: String, val threshold: Float) {
+    LOW("Niedrig", 0.34f),
+    MEDIUM("Mittel", 0.22f),
+    HIGH("Hoch", 0.13f),
+}
+
+enum class ZebraLevel(val percent: Int) {
+    Z80(80), Z90(90), Z95(95)
+}
+
+data class OverlaySettings(
+    val reels916: Boolean = false,
+    val goldenRatio: Boolean = false,
+    val ruleOfThirds: Boolean = true,
+    val centerSafe90: Boolean = false,
+    val cinema239: Boolean = false,
+)
+
+enum class GalleryViewMode(val label: String) {
+    GRID("Gitter"),
+    PREVIEW("Vorschau"),
+    SINGLE("Einzel"),
+    LIST("Liste"),
+}
+
+data class UserSettings(
+    val theme: AlphaViewThemeMode = AlphaViewThemeMode.PURE_WHITE,
+    val railSide: RailSide = RailSide.RIGHT,
+    val transportMode: TransportMode = TransportMode.AUTO,
+    val cameraDeviceName: String = "ILCE-6600",
+    val wifiSsid: String = "DIRECT-3KE1:ILCE-6600",
+    val wifiPassword: String = "5nwSWMXQw",
+    val cameraIp: String = "192.168.122.1",
+    val peakingEnabled: Boolean = false,
+    val peakingColor: PeakingColor = PeakingColor.RED,
+    val peakingSensitivity: PeakingSensitivity = PeakingSensitivity.MEDIUM,
+    val zebraEnabled: Boolean = false,
+    val zebraLevel: ZebraLevel = ZebraLevel.Z90,
+    val mirrorEnabled: Boolean = false,
+    val loupeEnabled: Boolean = false,
+    val galleryViewMode: GalleryViewMode = GalleryViewMode.GRID,
+    val overlays: OverlaySettings = OverlaySettings(),
+)
+
+data class TouchAfPoint(
+    val x: Float,
+    val y: Float,
+    val locked: Boolean = true,
+    val timestampMs: Long = System.currentTimeMillis(),
+)
+
+data class CameraState(
+    val modelName: String = "ILCE-6600",
+    val activeTransport: ActiveTransportKind = ActiveTransportKind.DISCONNECTED,
+    val connected: Boolean = false,
+    val statusText: String = "Verbinde…",
+    val fps: Int = 0,
+    val batteryPercent: Int = 100,
+    val exposureMode: ExposureMode = ExposureMode.M,
+    val shutterSpeed: String = "1/125",
+    val fNumber: String = "2.8",
+    val iso: String = "400",
+    val ev: String = "0.0",
+    val shutterCandidates: List<String> = DEFAULT_SHUTTER_CANDIDATES,
+    val apertureCandidates: List<String> = DEFAULT_APERTURE_CANDIDATES,
+    val isoCandidates: List<String> = DEFAULT_ISO_CANDIDATES,
+    val evCandidates: List<String> = DEFAULT_EV_CANDIDATES,
+    val focusMode: FocusMode = FocusMode.AF_C,
+    val focusPlane: Float = 0.42f,
+    val halfPressActive: Boolean = false,
+    val zoomRatio: Float = 1.0f,
+    val isRecording: Boolean = false,
+    val recSeconds: Int = 0,
+    val touchAf: TouchAfPoint? = null,
+    val supportsFocusPull: Boolean = false,
+)
+
+data class LiveViewFrame(
+    val bitmap: Bitmap,
+    val sequence: Int,
+    val timestampMs: Long,
+)
+
+data class CachedPhoto(
+    val id: String,
+    val filename: String,
+    val timestampMs: Long,
+    val thumbFile: File,
+    val previewFile: File,
+    val hqFile: File,
+    val hqSizeBytes: Long,
+    val width: Int,
+    val height: Int,
+    val shutterSpeed: String,
+    val fNumber: String,
+    val iso: String,
+    val ev: String,
+    val savedToMediaStore: Boolean = false,
+)
+
+enum class LogTag { WLAN, USB, SYS }
+
+data class DiagnosticLog(
+    val time: String,
+    val tag: LogTag,
+    val message: String,
+    val isError: Boolean = false,
+)
+
+val DEFAULT_SHUTTER_CANDIDATES = listOf(
+    "1/4000", "1/3200", "1/2500", "1/2000", "1/1600", "1/1250", "1/1000",
+    "1/800", "1/640", "1/500", "1/400", "1/320", "1/250", "1/200", "1/160",
+    "1/125", "1/100", "1/80", "1/60", "1/50", "1/40", "1/30", "1/25", "1/15", "1/8", "1/4"
+)
+
+val DEFAULT_APERTURE_CANDIDATES = listOf(
+    "1.4", "1.6", "1.8", "2.0", "2.2", "2.5", "2.8", "3.2", "3.5",
+    "4.0", "4.5", "5.0", "5.6", "6.3", "7.1", "8.0", "9.0", "11", "13", "16", "22"
+)
+
+val DEFAULT_ISO_CANDIDATES = listOf(
+    "AUTO", "100", "125", "160", "200", "250", "320", "400", "500", "640",
+    "800", "1000", "1250", "1600", "2000", "2500", "3200", "6400", "12800", "25600"
+)
+
+val DEFAULT_EV_CANDIDATES = listOf(
+    "-3.0", "-2.7", "-2.3", "-2.0", "-1.7", "-1.3", "-1.0", "-0.7", "-0.3",
+    "0.0", "+0.3", "+0.7", "+1.0", "+1.3", "+1.7", "+2.0", "+2.3", "+2.7", "+3.0"
+)

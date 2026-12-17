@@ -1,0 +1,103 @@
+package de.alphaview.monitor.data
+
+import android.content.Context
+import androidx.datastore.preferences.core.booleanPreferencesKey
+import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.intPreferencesKey
+import androidx.datastore.preferences.core.stringPreferencesKey
+import androidx.datastore.preferences.preferencesDataStore
+import de.alphaview.monitor.model.AlphaViewThemeMode
+import de.alphaview.monitor.model.OverlaySettings
+import de.alphaview.monitor.model.PeakingColor
+import de.alphaview.monitor.model.PeakingSensitivity
+import de.alphaview.monitor.model.RailSide
+import de.alphaview.monitor.model.TransportMode
+import de.alphaview.monitor.model.UserSettings
+import de.alphaview.monitor.model.ZebraLevel
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.map
+
+private val Context.alphaViewDataStore by preferencesDataStore(name = "alphaview_prefs")
+
+class SettingsRepository(private val context: Context) {
+
+    private object Keys {
+        val THEME = stringPreferencesKey("theme")
+        val RAIL_SIDE = stringPreferencesKey("rail_side")
+        val TRANSPORT_MODE = stringPreferencesKey("transport_mode")
+        val CAMERA_DEVICE_NAME = stringPreferencesKey("camera_device_name")
+        val WIFI_SSID = stringPreferencesKey("wifi_ssid")
+        val WIFI_PASSWORD = stringPreferencesKey("wifi_password")
+        val CAMERA_IP = stringPreferencesKey("camera_ip")
+        val PEAKING_ENABLED = booleanPreferencesKey("peaking_enabled")
+        val PEAKING_COLOR = stringPreferencesKey("peaking_color")
+        val PEAKING_SENS = stringPreferencesKey("peaking_sens")
+        val ZEBRA_ENABLED = booleanPreferencesKey("zebra_enabled")
+        val ZEBRA_LEVEL = intPreferencesKey("zebra_level")
+        val MIRROR = booleanPreferencesKey("mirror")
+        val LOUPE = booleanPreferencesKey("loupe")
+        val OV_REELS = booleanPreferencesKey("ov_reels")
+        val OV_PHI = booleanPreferencesKey("ov_phi")
+        val OV_THIRDS = booleanPreferencesKey("ov_thirds")
+        val OV_SAFE = booleanPreferencesKey("ov_safe")
+        val OV_CINEMA = booleanPreferencesKey("ov_cinema")
+    }
+
+    private fun decodeSettings(p: androidx.datastore.preferences.core.Preferences): UserSettings =
+        UserSettings(
+            theme = p[Keys.THEME]?.let { runCatching { AlphaViewThemeMode.valueOf(it) }.getOrNull() }
+                ?: AlphaViewThemeMode.PURE_WHITE,
+            railSide = p[Keys.RAIL_SIDE]?.let { runCatching { RailSide.valueOf(it) }.getOrNull() }
+                ?: RailSide.RIGHT,
+            transportMode = p[Keys.TRANSPORT_MODE]?.let { runCatching { TransportMode.valueOf(it) }.getOrNull() }
+                ?: TransportMode.AUTO,
+            cameraDeviceName = p[Keys.CAMERA_DEVICE_NAME] ?: "ILCE-6600",
+            wifiSsid = p[Keys.WIFI_SSID] ?: "DIRECT-3KE1:ILCE-6600",
+            wifiPassword = p[Keys.WIFI_PASSWORD] ?: "5nwSWMXQw",
+            cameraIp = p[Keys.CAMERA_IP] ?: "192.168.122.1",
+            peakingEnabled = p[Keys.PEAKING_ENABLED] ?: false,
+            peakingColor = p[Keys.PEAKING_COLOR]?.let { runCatching { PeakingColor.valueOf(it) }.getOrNull() }
+                ?: PeakingColor.RED,
+            peakingSensitivity = p[Keys.PEAKING_SENS]?.let { runCatching { PeakingSensitivity.valueOf(it) }.getOrNull() }
+                ?: PeakingSensitivity.MEDIUM,
+            zebraEnabled = p[Keys.ZEBRA_ENABLED] ?: false,
+            zebraLevel = ZebraLevel.entries.firstOrNull { it.percent == p[Keys.ZEBRA_LEVEL] }
+                ?: ZebraLevel.Z90,
+            mirrorEnabled = p[Keys.MIRROR] ?: false,
+            loupeEnabled = p[Keys.LOUPE] ?: false,
+            overlays = OverlaySettings(
+                reels916 = p[Keys.OV_REELS] ?: false,
+                goldenRatio = p[Keys.OV_PHI] ?: false,
+                ruleOfThirds = p[Keys.OV_THIRDS] ?: true,
+                centerSafe90 = p[Keys.OV_SAFE] ?: false,
+                cinema239 = p[Keys.OV_CINEMA] ?: false,
+            ),
+        )
+
+    val settingsFlow: Flow<UserSettings> = context.alphaViewDataStore.data.map(::decodeSettings)
+
+    suspend fun update(transform: (UserSettings) -> UserSettings) {
+        context.alphaViewDataStore.edit { p ->
+            val next = transform(decodeSettings(p))
+            p[Keys.THEME] = next.theme.name
+            p[Keys.RAIL_SIDE] = next.railSide.name
+            p[Keys.TRANSPORT_MODE] = next.transportMode.name
+            p[Keys.CAMERA_DEVICE_NAME] = next.cameraDeviceName
+            p[Keys.WIFI_SSID] = next.wifiSsid
+            p[Keys.WIFI_PASSWORD] = next.wifiPassword
+            p[Keys.CAMERA_IP] = next.cameraIp
+            p[Keys.PEAKING_ENABLED] = next.peakingEnabled
+            p[Keys.PEAKING_COLOR] = next.peakingColor.name
+            p[Keys.PEAKING_SENS] = next.peakingSensitivity.name
+            p[Keys.ZEBRA_ENABLED] = next.zebraEnabled
+            p[Keys.ZEBRA_LEVEL] = next.zebraLevel.percent
+            p[Keys.MIRROR] = next.mirrorEnabled
+            p[Keys.LOUPE] = next.loupeEnabled
+            p[Keys.OV_REELS] = next.overlays.reels916
+            p[Keys.OV_PHI] = next.overlays.goldenRatio
+            p[Keys.OV_THIRDS] = next.overlays.ruleOfThirds
+            p[Keys.OV_SAFE] = next.overlays.centerSafe90
+            p[Keys.OV_CINEMA] = next.overlays.cinema239
+        }
+    }
+}

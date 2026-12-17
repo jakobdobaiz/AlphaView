@@ -8,19 +8,36 @@ android {
     namespace = "de.alphaview.monitor"
     compileSdk = 35
 
+    val ciVersionCode = (project.findProperty("versionCode") as String?)?.toIntOrNull() ?: 200
+
     defaultConfig {
         applicationId = "de.alphaview.monitor"
         minSdk = 29
         targetSdk = 35
-        versionCode = 1
-        versionName = "1.0.0"
+        versionCode = ciVersionCode
+        versionName = "2.0.${ciVersionCode}"
 
         vectorDrawables {
             useSupportLibrary = true
         }
     }
 
+    signingConfigs {
+        getByName("debug") {
+            val fixedKeystore = file("alphaview-debug.keystore")
+            if (fixedKeystore.exists()) {
+                storeFile = fixedKeystore
+                storePassword = "android"
+                keyAlias = "androiddebugkey"
+                keyPassword = "android"
+            }
+        }
+    }
+
     buildTypes {
+        debug {
+            signingConfig = signingConfigs.getByName("debug")
+        }
         release {
             isMinifyEnabled = true
             isShrinkResources = true

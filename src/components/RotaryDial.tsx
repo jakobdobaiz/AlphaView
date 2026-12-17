@@ -86,13 +86,13 @@ export function RotaryDial({
     accumPxRef.current -= dx;
     const { steps, remainder } = computeDialStepsFromDelta(
       accumPxRef.current,
-      ITEM_SPACING_PX * 0.55,
+      ITEM_SPACING_PX * 0.38,
     );
     if (steps !== 0) {
       accumPxRef.current = remainder;
       commitSteps(steps);
     }
-    setDragOffsetPx(-accumPxRef.current * 0.6);
+    setDragOffsetPx(-accumPxRef.current * 0.85);
   };
 
   const handlePointerUp = (e: React.PointerEvent<HTMLDivElement>) => {

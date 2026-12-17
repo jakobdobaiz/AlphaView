@@ -12,8 +12,9 @@ import de.alphaview.monitor.model.ZebraLevel
 
 /**
  * GPU-beschleunigter AGSL RuntimeShader (Android 13+ / Pixel 7a) für:
- * - Echtzeit Sobel Fokus-Peaking (Rot, Gelb, Blau, Weiß; Niedrig/Mittel/Hoch)
- * - Animierte diagonale Zebra-Überbelichtungswarnung (80 %, 90 %, 95 %)
+ * - Echtzeit-Schärfe-Peaking (markiert scharf fokussierte Kanten fein & deutlich in Rot/Gelb/Blau/Weiß;
+ *   kalibriert für echte Sony ILCE-6600 MJPEG LiveView-Frames ohne rote Kleckse auf Unschärfe)
+ * - Animierte diagonale Zebra-Überbelichtungswarnung (markiert NUR zu helle Lichter ab 80 % / 90 % / 95 %)
  * - Exakte ContentScale.Fit imageRect-Berechnung inkl. Spiegel-Touch-AF-Umrechnung
  */
 object MonitorAgslShaders {
@@ -58,11 +59,15 @@ object MonitorAgslShaders {
                 float gx = -tl + tr - 2.0 * ml + 2.0 * mr - bl + br;
                 float gy = -tl - 2.0 * tc - tr + bl + 2.0 * bc + br;
                 float mag = abs(gx) + abs(gy);
+                // Hochpass-Schärfe-Filter (Laplacian): unterdrückt unscharfe Bokeh-Kanten,
+                // hebt aber echte scharfe Kanten der ILCE-6600 glasklar in Rot hervor.
                 float lap = abs(4.0 * c - tc - bc - ml - mr);
 
-                if (mag > peakingThreshold * 2.8 && lap > peakingThreshold * 0.72) {
-                    float alpha = clamp((lap - peakingThreshold * 0.72) * 2.2 + 0.42, 0.0, 0.86);
-                    col = mix(col, peakingColor, alpha);
+                float magGate = peakingThreshold * 1.65;
+                float lapGate = peakingThreshold * 0.34;
+                if (mag > magGate && lap > lapGate) {
+                    float strength = clamp((lap - lapGate) * 3.8 + 0.52, 0.0, 0.94);
+                    col = mix(col, peakingColor, strength);
                 }
             }
 
@@ -100,7 +105,6 @@ object MonitorAgslShaders {
         return RenderEffect.createRuntimeShaderEffect(shader, "inputShader")
     }
 
-    /** Exakte ContentScale.Fit Rechteck-Berechnung für Overlays, Lupe & Touch-AF. */
     fun computeFitImageRect(container: Size, imageWidth: Int, imageHeight: Int): Rect {
         if (container.width <= 0f || container.height <= 0f || imageWidth <= 0 || imageHeight <= 0) {
             return Rect.Zero
@@ -121,7 +125,6 @@ object MonitorAgslShaders {
         return Rect(left, top, left + drawW, top + drawH)
     }
 
-    /** Rechnet einen Tipp strikt innerhalb von imageRect in Sensor-Koordinaten [0..1] um (inkl. Spiegel). */
     fun tapToCameraNormalized(tap: Offset, imageRect: Rect, mirrored: Boolean): Offset? {
         if (!imageRect.contains(tap) || imageRect.width <= 0f || imageRect.height <= 0f) return null
         val nx = ((tap.x - imageRect.left) / imageRect.width).coerceIn(0f, 1f)

@@ -5,56 +5,96 @@ import android.hardware.usb.UsbManager
 import android.os.Bundle
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
-import androidx.compose.material3.SnackbarHostState
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.systemBarsPadding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.ErrorOutline
+import androidx.compose.material.icons.rounded.Info
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
-import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
-import de.alphaview.monitor.data.PhotoCacheRepository
-import de.alphaview.monitor.data.ProtocolPdfExporter
-import de.alphaview.monitor.data.SettingsRepository
-import de.alphaview.monitor.model.DiagnosticLog
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import de.alphaview.monitor.model.ActiveTransportKind
 import de.alphaview.monitor.model.ExposureParam
 import de.alphaview.monitor.model.GalleryViewMode
 import de.alphaview.monitor.model.LiveViewFrame
-import de.alphaview.monitor.model.LogTag
+import de.alphaview.monitor.model.ToastBannerState
+import de.alphaview.monitor.model.ToastKind
 import de.alphaview.monitor.model.TransportMode
 import de.alphaview.monitor.model.UserSettings
-import de.alphaview.monitor.transport.TransportManager
-import de.alphaview.monitor.transport.demo.DemoCameraTransport
-import de.alphaview.monitor.transport.usb.SonyUsbTransport
-import de.alphaview.monitor.transport.wifi.SonyWifiTransport
+import de.alphaview.monitor.service.CameraConnectionService
 import de.alphaview.monitor.ui.AlphaViewScreen
 import de.alphaview.monitor.ui.ConnectAndSettingsDialog
 import de.alphaview.monitor.ui.GalleryBrowserSheet
 import de.alphaview.monitor.ui.theme.AlphaViewTheme
-import kotlinx.coroutines.Dispatchers
+import de.alphaview.monitor.ui.theme.SignalRecRed
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
+import kotlin.math.abs
+import kotlin.math.roundToInt
 
 class MainActivity : ComponentActivity() {
 
-    private lateinit var settingsRepo: SettingsRepository
-    private lateinit var photoRepo: PhotoCacheRepository
-    private lateinit var pdfExporter: ProtocolPdfExporter
-    private lateinit var transportManager: TransportManager
     private val usbAttachTick = mutableIntStateOf(0)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        // Echter Android Immersive Fullscreen Mode + Pixel 7a Display-Cutout-sicher
         WindowCompat.setDecorFitsSystemWindows(window, false)
         window.attributes = window.attributes.apply {
             layoutInDisplayCutoutMode =
@@ -62,46 +102,84 @@ class MainActivity : ComponentActivity() {
         }
         enableImmersiveMode()
 
-        settingsRepo = SettingsRepository(applicationContext)
-        photoRepo = PhotoCacheRepository(applicationContext)
-        pdfExporter = ProtocolPdfExporter(applicationContext)
-        val wifiTransport = SonyWifiTransport(applicationContext, photoRepo)
-        transportManager = TransportManager(
-            wifiTransport = wifiTransport,
-            usbTransport = SonyUsbTransport(applicationContext),
-            demoTransport = DemoCameraTransport(photoRepo),
-        )
+        val app = application as AlphaViewApplication
+        val settingsRepo = app.settingsRepo
+        val photoRepo = app.photoRepo
+        val pdfExporter = app.pdfExporter
+        val wifiTransport = app.wifiTransport
+        val transportManager = app.transportManager
 
         setContent {
             val settings by settingsRepo.settingsFlow.collectAsState(initial = UserSettings())
             val photos by photoRepo.photos.collectAsState()
+            val logs by app.logs.collectAsState()
             val scope = rememberCoroutineScope()
-            val snackbarHostState = remember { SnackbarHostState() }
-            val logs = remember { mutableStateListOf<DiagnosticLog>() }
+            val lifecycleOwner = LocalLifecycleOwner.current
 
             var activeTransport by remember { mutableStateOf(transportManager.current()) }
             val cameraState by activeTransport.state.collectAsState()
             var latestFrame by remember { mutableStateOf<LiveViewFrame?>(null) }
+
             var showGallery by remember { mutableStateOf(false) }
             var showSettings by remember { mutableStateOf(false) }
+            var cleanMode by remember { mutableStateOf(false) }
+            var showExposurePanel by remember { mutableStateOf(false) }
+            var showExitConfirm by remember { mutableStateOf(false) }
+            var exportingPdf by remember { mutableStateOf(false) }
             var galleryViewMode by remember { mutableStateOf(GalleryViewMode.GRID) }
             var reconnectTick by remember { mutableIntStateOf(0) }
+            var forceReconnectNext by remember { mutableStateOf(false) }
             val externalUsbTick by usbAttachTick
 
-            fun appendLog(tag: LogTag, message: String, isError: Boolean) {
-                scope.launch(Dispatchers.Main) {
-                    val time = SimpleDateFormat("HH:mm:ss", Locale.GERMANY).format(Date())
-                    logs.add(0, DiagnosticLog(time = time, tag = tag, message = message, isError = isError))
-                    if (logs.size > 120) logs.removeAt(logs.lastIndex)
+            var toastState by remember { mutableStateOf<ToastBannerState?>(null) }
+
+            fun showToast(text: String, kind: ToastKind = ToastKind.INFO) {
+                toastState = ToastBannerState(id = System.nanoTime(), text = text, kind = kind)
+            }
+
+            // Automatisches Ausblenden des Banners nach 3.5 Sekunden (außer bei Ladezustand)
+            LaunchedEffect(toastState?.id) {
+                val current = toastState ?: return@LaunchedEffect
+                if (current.kind != ToastKind.LOADING) {
+                    delay(3600L)
+                    if (toastState?.id == current.id) {
+                        toastState = null
+                    }
                 }
             }
 
-            // FLAG_KEEP_SCREEN_ON bei aktiver Kamera-Verbindung
-            LaunchedEffect(cameraState.connected) {
+            // Rückkehr aus anderem Fenster (WhatsApp, Fotos etc.) -> LiveView & WLAN-Bindung sofort prüfen!
+            DisposableEffect(lifecycleOwner, activeTransport) {
+                val observer = LifecycleEventObserver { _, event ->
+                    if (event == Lifecycle.Event.ON_RESUME) {
+                        scope.launch { activeTransport.ensureStreamAlive() }
+                    }
+                }
+                lifecycleOwner.lifecycle.addObserver(observer)
+                onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+            }
+
+            // FLAG_KEEP_SCREEN_ON + Foreground Service bei echter Kamera-Verbindung (überlebt App-Wechsel!)
+            LaunchedEffect(cameraState.connected, cameraState.activeTransport) {
                 if (cameraState.connected) {
                     window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
                 } else {
                     window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                }
+                val isRealCamera = cameraState.connected &&
+                    (cameraState.activeTransport == ActiveTransportKind.WIFI ||
+                        cameraState.activeTransport == ActiveTransportKind.USB)
+                if (isRealCamera) {
+                    CameraConnectionService.start(applicationContext, cameraState.statusText)
+                } else {
+                    CameraConnectionService.stop(applicationContext)
+                }
+            }
+
+            // Bestätigung sobald Original-HQ Foto von der Kamera fertig geladen wurde
+            LaunchedEffect(wifiTransport) {
+                wifiTransport.downloadedPhotos.collect { photo ->
+                    showToast("Foto geladen (${photo.hqSizeBytes / 1024} KB HQ)", ToastKind.SUCCESS)
                 }
             }
 
@@ -114,10 +192,13 @@ class MainActivity : ComponentActivity() {
                 externalUsbTick,
             ) {
                 wifiTransport.configureWifiCredentials(settings.wifiSsid, settings.wifiPassword)
+                val force = forceReconnectNext
+                forceReconnectNext = false
                 activeTransport = transportManager.connect(
                     mode = settings.transportMode,
                     cameraIp = settings.cameraIp,
-                    onLog = ::appendLog,
+                    forceReconnect = force,
+                    onLog = app::appendLog,
                 )
             }
 
@@ -127,122 +208,253 @@ class MainActivity : ComponentActivity() {
                 }
             }
 
-            AlphaViewTheme(themeMode = settings.theme) {
+            // System-Zurück-Button auf dem Hauptbildschirm
+            BackHandler(enabled = !showGallery && !showSettings) {
                 when {
-                    showGallery -> {
-                        GalleryBrowserSheet(
-                            photos = photos,
-                            viewMode = galleryViewMode,
-                            onChangeViewMode = { galleryViewMode = it },
-                            onSaveHq = { photo ->
-                                scope.launch {
-                                    val ok = photoRepo.saveOriginalToMediaStore(photo)
-                                    snackbarHostState.showSnackbar(
-                                        if (ok) "Original-HQ in Pictures/AlphaView gespeichert"
-                                        else "Speichern fehlgeschlagen"
-                                    )
-                                }
-                            },
-                            onDeletePhoto = { photoRepo.deletePhoto(it) },
-                            onClose = { showGallery = false },
-                        )
-                    }
-                    showSettings -> {
-                        ConnectAndSettingsDialog(
-                            cameraState = cameraState,
-                            settings = settings,
-                            logs = logs,
-                            onQuickConnectWifi = { ssid, password, ip ->
-                                scope.launch {
-                                    settingsRepo.update {
-                                        it.copy(
-                                            transportMode = TransportMode.WIFI,
-                                            wifiSsid = ssid.ifBlank { "DIRECT-3KE1:ILCE-6600" },
-                                            wifiPassword = password,
-                                            cameraIp = ip.ifBlank { "192.168.122.1" },
+                    cleanMode -> cleanMode = false
+                    showExposurePanel -> showExposurePanel = false
+                    else -> showExitConfirm = true
+                }
+            }
+
+            AlphaViewTheme(themeMode = settings.theme) {
+                Box(modifier = Modifier.fillMaxSize()) {
+                    when {
+                        showGallery -> {
+                            GalleryBrowserSheet(
+                                photos = photos,
+                                viewMode = galleryViewMode,
+                                onChangeViewMode = { galleryViewMode = it },
+                                onSaveHq = { photo ->
+                                    scope.launch {
+                                        showToast("Speichere Original-HQ…", ToastKind.LOADING)
+                                        val ok = photoRepo.saveOriginalToMediaStore(photo)
+                                        showToast(
+                                            if (ok) "Bild in Bilder/AlphaView gespeichert" else "Speichern fehlgeschlagen",
+                                            if (ok) ToastKind.SUCCESS else ToastKind.ERROR,
                                         )
                                     }
-                                    reconnectTick++
-                                }
-                            },
-                            onSelectTransport = { mode ->
-                                scope.launch {
-                                    settingsRepo.update { it.copy(transportMode = mode) }
-                                    reconnectTick++
-                                }
-                            },
-                            onSelectTheme = { theme ->
-                                scope.launch { settingsRepo.update { it.copy(theme = theme) } }
-                            },
-                            onSelectRailSide = { side ->
-                                scope.launch { settingsRepo.update { it.copy(railSide = side) } }
-                            },
-                            onExportPdf = {
-                                scope.launch {
-                                    val result = pdfExporter.exportAndBuildShareIntent(
-                                        cameraState = cameraState,
-                                        settings = settings,
-                                        logs = logs.toList(),
-                                    )
-                                    val info = if (result.savedToDownloads) {
-                                        "PDF gespeichert: Downloads/AlphaView/${result.filename}"
-                                    } else {
-                                        "PDF bereit zum Teilen: ${result.filename}"
+                                },
+                                onSaveMultipleHq = { selectedList ->
+                                    scope.launch {
+                                        showToast("Speichere ${selectedList.size} Bilder…", ToastKind.LOADING)
+                                        val saved = photoRepo.saveMultipleToMediaStore(selectedList)
+                                        showToast(
+                                            if (saved == selectedList.size) "$saved Bilder in Bilder/AlphaView gespeichert"
+                                            else "$saved von ${selectedList.size} Bildern gespeichert",
+                                            if (saved > 0) ToastKind.SUCCESS else ToastKind.ERROR,
+                                        )
                                     }
-                                    snackbarHostState.showSnackbar(info)
-                                    result.shareIntent?.let { share ->
+                                },
+                                onShareMultiple = { selectedList ->
+                                    val intent = photoRepo.buildMultiShareIntent(selectedList)
+                                    if (intent != null) {
                                         runCatching {
-                                            startActivity(Intent.createChooser(share, "AlphaView Protokoll teilen"))
+                                            startActivity(Intent.createChooser(intent, "AlphaView Fotos teilen"))
+                                        }
+                                    } else {
+                                        showToast("Keine Bilder zum Teilen gefunden", ToastKind.ERROR)
+                                    }
+                                },
+                                onDeletePhoto = {
+                                    photoRepo.deletePhoto(it)
+                                    showToast("Bild aus Zwischenspeicher entfernt", ToastKind.INFO)
+                                },
+                                onDeleteMultiple = { ids ->
+                                    photoRepo.deletePhotos(ids)
+                                    showToast("${ids.size} Bilder entfernt", ToastKind.INFO)
+                                },
+                                onClose = { showGallery = false },
+                            )
+                        }
+                        showSettings -> {
+                            ConnectAndSettingsDialog(
+                                cameraState = cameraState,
+                                settings = settings,
+                                logs = logs,
+                                exportingPdf = exportingPdf,
+                                onQuickConnectWifi = { ssid, password, ip ->
+                                    scope.launch {
+                                        showToast("Verbinde mit Kamera-WLAN…", ToastKind.LOADING)
+                                        settingsRepo.update {
+                                            it.copy(
+                                                transportMode = TransportMode.WIFI,
+                                                wifiSsid = ssid.ifBlank { "DIRECT-3KE1:ILCE-6600" },
+                                                wifiPassword = password,
+                                                cameraIp = ip.ifBlank { "192.168.122.1" },
+                                            )
+                                        }
+                                        forceReconnectNext = true
+                                        reconnectTick++
+                                    }
+                                },
+                                onSelectTransport = { mode ->
+                                    scope.launch {
+                                        settingsRepo.update { it.copy(transportMode = mode) }
+                                        forceReconnectNext = true
+                                        reconnectTick++
+                                    }
+                                },
+                                onSelectTheme = { theme ->
+                                    scope.launch { settingsRepo.update { it.copy(theme = theme) } }
+                                },
+                                onSelectRailSide = { side ->
+                                    scope.launch { settingsRepo.update { it.copy(railSide = side) } }
+                                },
+                                onSelectPeakingColor = { color ->
+                                    scope.launch { settingsRepo.update { it.copy(peakingColor = color) } }
+                                },
+                                onSelectPeakingSensitivity = { sens ->
+                                    scope.launch { settingsRepo.update { it.copy(peakingSensitivity = sens) } }
+                                },
+                                onSelectZebraLevel = { level ->
+                                    scope.launch { settingsRepo.update { it.copy(zebraLevel = level) } }
+                                },
+                                onExportPdf = {
+                                    if (!exportingPdf) {
+                                        scope.launch {
+                                            exportingPdf = true
+                                            showToast("Erstelle Diagnose-PDF…", ToastKind.LOADING)
+                                            val result = pdfExporter.exportAndBuildShareIntent(
+                                                cameraState = cameraState,
+                                                settings = settings,
+                                                logs = logs,
+                                            )
+                                            exportingPdf = false
+                                            val info = if (result.savedToDownloads) {
+                                                "PDF gespeichert: Downloads/AlphaView"
+                                            } else {
+                                                "PDF bereit zum Teilen"
+                                            }
+                                            showToast(info, ToastKind.SUCCESS)
+                                            // Sofort ohne Blockieren das Teilen-Menü öffnen!
+                                            result.shareIntent?.let { share ->
+                                                runCatching {
+                                                    startActivity(Intent.createChooser(share, "AlphaView Protokoll teilen"))
+                                                }
+                                            }
                                         }
                                     }
-                                }
-                            },
-                            onClearLogs = { logs.clear() },
-                            onClose = { showSettings = false },
-                        )
-                    }
-                    else -> {
-                        AlphaViewScreen(
-                            cameraState = cameraState,
-                            settings = settings,
-                            currentFrame = latestFrame,
-                            photoCount = photos.size,
-                            snackbarHostState = snackbarHostState,
-                            onToggleRec = { scope.launch { activeTransport.toggleMovieRec() } },
-                            onTakePhoto = {
-                                scope.launch {
-                                    activeTransport.actTakePicture()
-                                    snackbarHostState.showSnackbar("Foto ausgelöst – HQ-Transfer aktiv")
-                                }
-                            },
-                            onSelectExposureValue = { param, value ->
-                                scope.launch {
-                                    when (param) {
-                                        ExposureParam.SHUTTER -> activeTransport.setShutterSpeed(value)
-                                        ExposureParam.APERTURE -> activeTransport.setFNumber(value)
-                                        ExposureParam.ISO -> activeTransport.setIso(value)
-                                        ExposureParam.EV -> activeTransport.setEv(value)
+                                },
+                                onClearLogs = {
+                                    app.clearLogs()
+                                    showToast("Protokoll geleert", ToastKind.INFO)
+                                },
+                                onClose = { showSettings = false },
+                            )
+                        }
+                        else -> {
+                            AlphaViewScreen(
+                                cameraState = cameraState,
+                                settings = settings,
+                                currentFrame = latestFrame,
+                                photoCount = photos.size,
+                                cleanMode = cleanMode,
+                                showExposurePanel = showExposurePanel,
+                                onSetCleanMode = { cleanMode = it },
+                                onSetShowExposurePanel = { showExposurePanel = it },
+                                onSelectShootMode = { mode ->
+                                    scope.launch { activeTransport.setShootMode(mode) }
+                                },
+                                onToggleRec = { scope.launch { activeTransport.toggleMovieRec() } },
+                                onTakePhoto = {
+                                    scope.launch {
+                                        showToast("Foto ausgelöst – lade Original-HQ…", ToastKind.LOADING)
+                                        activeTransport.actTakePicture()
+                                        if (activeTransport.kind == ActiveTransportKind.DEMO) {
+                                            showToast("Foto in Galerie gespeichert", ToastKind.SUCCESS)
+                                        }
                                     }
+                                },
+                                onSelectExposureValue = { param, value ->
+                                    scope.launch {
+                                        when (param) {
+                                            ExposureParam.SHUTTER -> activeTransport.setShutterSpeed(value)
+                                            ExposureParam.APERTURE -> activeTransport.setFNumber(value)
+                                            ExposureParam.ISO -> activeTransport.setIso(value)
+                                            ExposureParam.EV -> activeTransport.setEv(value)
+                                        }
+                                    }
+                                },
+                                onSelectExposureMode = { mode ->
+                                    scope.launch { activeTransport.setExposureMode(mode) }
+                                },
+                                onTouchAf = { x, y -> scope.launch { activeTransport.setTouchAf(x, y) } },
+                                onTogglePeaking = {
+                                    scope.launch { settingsRepo.update { it.copy(peakingEnabled = !it.peakingEnabled) } }
+                                },
+                                onToggleZebra = {
+                                    scope.launch { settingsRepo.update { it.copy(zebraEnabled = !it.zebraEnabled) } }
+                                },
+                                onToggleMirror = {
+                                    scope.launch { settingsRepo.update { it.copy(mirrorEnabled = !it.mirrorEnabled) } }
+                                },
+                                onToggleLoupe = {
+                                    scope.launch { settingsRepo.update { it.copy(loupeEnabled = !it.loupeEnabled) } }
+                                },
+                                onToggleGrid = {
+                                    scope.launch {
+                                        settingsRepo.update {
+                                            it.copy(overlays = it.overlays.copy(ruleOfThirds = !it.overlays.ruleOfThirds))
+                                        }
+                                    }
+                                },
+                                onOpenGallery = { showGallery = true },
+                                onOpenSettings = { showSettings = true },
+                            )
+                        }
+                    }
+
+                    // Globales, animiertes & wegwischbares Bestätigungs-Banner über ALLEN Ansichten!
+                    SwipeDismissibleToastBanner(
+                        toast = toastState,
+                        onDismiss = { toastState = null },
+                        modifier = Modifier
+                            .align(Alignment.TopCenter)
+                            .systemBarsPadding()
+                            .padding(top = 56.dp, start = 16.dp, end = 16.dp),
+                    )
+
+                    // Bestätigungsdialog beim Verlassen per Handy-Zurück-Button
+                    if (showExitConfirm) {
+                        AlertDialog(
+                            onDismissRequest = { showExitConfirm = false },
+                            shape = RoundedCornerShape(20.dp),
+                            title = {
+                                Text("AlphaView beenden?", fontWeight = FontWeight.Bold)
+                            },
+                            text = {
+                                Text(
+                                    if (cameraState.connected && cameraState.activeTransport != ActiveTransportKind.DEMO) {
+                                        "Möchtest du AlphaView wirklich schließen? Die aktive Verbindung zur Sony ILCE-6600 wird dabei getrennt."
+                                    } else {
+                                        "Möchtest du AlphaView wirklich beenden?"
+                                    }
+                                )
+                            },
+                            confirmButton = {
+                                Button(
+                                    onClick = {
+                                        showExitConfirm = false
+                                        CameraConnectionService.stop(applicationContext)
+                                        scope.launch {
+                                            activeTransport.disconnect()
+                                            finish()
+                                        }
+                                    },
+                                    shape = RoundedCornerShape(12.dp),
+                                ) {
+                                    Text("Beenden", fontWeight = FontWeight.Bold)
                                 }
                             },
-                            onSelectExposureMode = { mode ->
-                                scope.launch { activeTransport.setExposureMode(mode) }
+                            dismissButton = {
+                                OutlinedButton(
+                                    onClick = { showExitConfirm = false },
+                                    shape = RoundedCornerShape(12.dp),
+                                ) {
+                                    Text("Bleiben")
+                                }
                             },
-                            onTouchAf = { x, y -> scope.launch { activeTransport.setTouchAf(x, y) } },
-                            onTogglePeaking = {
-                                scope.launch { settingsRepo.update { it.copy(peakingEnabled = !it.peakingEnabled) } }
-                            },
-                            onToggleZebra = {
-                                scope.launch { settingsRepo.update { it.copy(zebraEnabled = !it.zebraEnabled) } }
-                            },
-                            onToggleMirror = {
-                                scope.launch { settingsRepo.update { it.copy(mirrorEnabled = !it.mirrorEnabled) } }
-                            },
-                            onToggleLoupe = {
-                                scope.launch { settingsRepo.update { it.copy(loupeEnabled = !it.loupeEnabled) } }
-                            },
-                            onOpenGallery = { showGallery = true },
-                            onOpenSettings = { showSettings = true },
                         )
                     }
                 }
@@ -268,5 +480,131 @@ class MainActivity : ComponentActivity() {
         controller.systemBarsBehavior =
             WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
         controller.hide(WindowInsetsCompat.Type.systemBars())
+    }
+}
+
+/**
+ * Animiertes Bestätigungs- & Lade-Banner, das sich per Wisch nach links oder rechts
+ * (oder per X) jederzeit wegwischen lässt.
+ */
+@Composable
+private fun SwipeDismissibleToastBanner(
+    toast: ToastBannerState?,
+    onDismiss: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val scope = rememberCoroutineScope()
+    val offsetX = remember(toast?.id) { Animatable(0f) }
+
+    AnimatedVisibility(
+        visible = toast != null,
+        enter = slideInVertically(tween(200)) { -it } + fadeIn(tween(180)),
+        exit = slideOutVertically(tween(180)) { -it } + fadeOut(tween(160)),
+        modifier = modifier,
+    ) {
+        val current = toast ?: return@AnimatedVisibility
+        val accentColor = when (current.kind) {
+            ToastKind.SUCCESS -> MaterialTheme.colorScheme.primary
+            ToastKind.ERROR -> SignalRecRed
+            ToastKind.LOADING -> MaterialTheme.colorScheme.primary
+            ToastKind.INFO -> MaterialTheme.colorScheme.onSurface
+        }
+
+        Surface(
+            shape = RoundedCornerShape(16.dp),
+            color = MaterialTheme.colorScheme.background,
+            shadowElevation = 8.dp,
+            modifier = Modifier
+                .fillMaxWidth()
+                .offset { IntOffset(offsetX.value.roundToInt(), 0) }
+                .border(1.3.dp, accentColor.copy(alpha = 0.6f), RoundedCornerShape(16.dp))
+                .pointerInput(current.id) {
+                    detectHorizontalDragGestures(
+                        onDragEnd = {
+                            if (abs(offsetX.value) > 120f) {
+                                scope.launch {
+                                    val target = if (offsetX.value > 0f) 900f else -900f
+                                    offsetX.animateTo(target, tween(140))
+                                    onDismiss()
+                                }
+                            } else {
+                                scope.launch {
+                                    offsetX.animateTo(0f, spring(dampingRatio = 0.8f, stiffness = 500f))
+                                }
+                            }
+                        },
+                        onDragCancel = {
+                            scope.launch { offsetX.animateTo(0f, spring()) }
+                        },
+                    ) { change, dragAmount ->
+                        change.consume()
+                        scope.launch { offsetX.snapTo(offsetX.value + dragAmount) }
+                    }
+                },
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                when (current.kind) {
+                    ToastKind.LOADING -> {
+                        CircularProgressIndicator(
+                            color = accentColor,
+                            strokeWidth = 2.2.dp,
+                            modifier = Modifier.size(18.dp),
+                        )
+                    }
+                    ToastKind.SUCCESS -> {
+                        Icon(
+                            Icons.Rounded.CheckCircle,
+                            contentDescription = null,
+                            tint = accentColor,
+                            modifier = Modifier.size(20.dp),
+                        )
+                    }
+                    ToastKind.ERROR -> {
+                        Icon(
+                            Icons.Rounded.ErrorOutline,
+                            contentDescription = null,
+                            tint = accentColor,
+                            modifier = Modifier.size(20.dp),
+                        )
+                    }
+                    ToastKind.INFO -> {
+                        Icon(
+                            Icons.Rounded.Info,
+                            contentDescription = null,
+                            tint = accentColor,
+                            modifier = Modifier.size(20.dp),
+                        )
+                    }
+                }
+
+                Text(
+                    text = current.text,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+
+                IconButton(
+                    onClick = onDismiss,
+                    modifier = Modifier.size(28.dp),
+                ) {
+                    Icon(
+                        Icons.Rounded.Close,
+                        contentDescription = "Meldung schließen",
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(16.dp),
+                    )
+                }
+            }
+        }
     }
 }

@@ -22,10 +22,16 @@ jobs:
         with:
           gradle-version: '8.9'
 
+      - name: Festen AlphaView Signierschlüssel wiederherstellen (für nahtlose Updates ohne Deinstallation)
+        run: |
+          base64 -d .github/alphaview-debug-keystore.b64 > android/app/alphaview-debug.keystore
+          keytool -list -keystore android/app/alphaview-debug.keystore -storepass android -storetype PKCS12
+
       - name: AlphaView Debug-APK bauen
         working-directory: android
         run: |
-          gradle assembleDebug --no-daemon --stacktrace
+          VERSION_CODE=$((200 + GITHUB_RUN_NUMBER))
+          gradle assembleDebug -PversionCode=${VERSION_CODE} --no-daemon --stacktrace
           cp app/build/outputs/apk/debug/app-debug.apk app/build/outputs/apk/debug/AlphaView-Pixel7a.apk
 
       - name: Fertige AlphaView-APK als Download bereitstellen

@@ -168,6 +168,11 @@ class DemoCameraTransport(
         (b * gain).toInt().coerceIn(0, 255),
     )
 
+    override suspend fun setShootMode(mode: de.alphaview.monitor.model.ShootMode): Boolean {
+        _state.value = _state.value.copy(shootMode = mode)
+        return true
+    }
+
     override suspend fun setExposureMode(mode: ExposureMode) {
         _state.value = _state.value.copy(exposureMode = mode)
     }

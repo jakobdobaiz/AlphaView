@@ -21,6 +21,11 @@ enum class TransportMode(val label: String) {
 
 enum class ActiveTransportKind { WIFI, USB, DEMO, DISCONNECTED }
 
+enum class ShootMode(val label: String, val sonyCode: String) {
+    STILL("Foto", "still"),
+    MOVIE("Video", "movie"),
+}
+
 enum class ExposureMode(val code: String) { M("M"), A("A"), S("S"), P("P") }
 
 enum class ExposureParam(val label: String) {
@@ -33,16 +38,16 @@ enum class ExposureParam(val label: String) {
 enum class FocusMode(val code: String) { AF_S("AF-S"), AF_C("AF-C"), MF("MF") }
 
 enum class PeakingColor(val label: String, val argb: Int) {
-    RED("Rot", 0xFFFF2D20.toInt()),
+    RED("Rot", 0xFFFF2419.toInt()),
     YELLOW("Gelb", 0xFFFFD60A.toInt()),
     BLUE("Blau", 0xFF1284FF.toInt()),
     WHITE("Weiß", 0xFFFFFFFF.toInt()),
 }
 
 enum class PeakingSensitivity(val label: String, val threshold: Float) {
-    LOW("Niedrig", 0.34f),
-    MEDIUM("Mittel", 0.22f),
-    HIGH("Hoch", 0.13f),
+    LOW("Niedrig", 0.24f),
+    MEDIUM("Mittel", 0.14f),
+    HIGH("Hoch", 0.08f),
 }
 
 enum class ZebraLevel(val percent: Int) {
@@ -63,6 +68,14 @@ enum class GalleryViewMode(val label: String) {
     SINGLE("Einzel"),
     LIST("Liste"),
 }
+
+enum class ToastKind { INFO, LOADING, SUCCESS, ERROR }
+
+data class ToastBannerState(
+    val id: Long = System.currentTimeMillis(),
+    val text: String,
+    val kind: ToastKind = ToastKind.INFO,
+)
 
 data class UserSettings(
     val theme: AlphaViewThemeMode = AlphaViewThemeMode.PURE_WHITE,
@@ -97,6 +110,8 @@ data class CameraState(
     val statusText: String = "Verbinde…",
     val fps: Int = 0,
     val batteryPercent: Int = 100,
+    val shootMode: ShootMode = ShootMode.STILL,
+    val shootModeSupported: Boolean = true,
     val exposureMode: ExposureMode = ExposureMode.M,
     val shutterSpeed: String = "1/125",
     val fNumber: String = "2.8",

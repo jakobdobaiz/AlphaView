@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { CheckCircle2, Info, Loader2, X } from 'lucide-react';
 import { ControlRail, type ActiveToolPanel } from './components/ControlRail';
 import { ExposurePanel } from './components/ExposurePanel';
 import { FocusPanel } from './components/FocusPanel';
@@ -8,7 +9,7 @@ import { OverlayPanel } from './components/OverlayPanel';
 import { OfflineIndicator } from './components/PWAInstallButton';
 import { QuickConnectSheet } from './components/QuickConnectSheet';
 import { SettingsSheet, type SettingsTab } from './components/SettingsSheet';
-import { TopStatusBar } from './components/TopStatusBar';
+import { TopStatusBar, type WebShootMode } from './components/TopStatusBar';
 import { downloadAndroidProjectZip } from './core/androidExport';
 import { captureHighQualityPhoto } from './core/liveViewRenderer';
 import { computeLruPhotoBuffer } from './core/monitorMath';
@@ -31,6 +32,14 @@ import type {
   TransportMode,
 } from './core/types';
 
+type ToastKind = 'info' | 'loading' | 'success';
+
+interface ToastState {
+  id: number;
+  text: string;
+  kind: ToastKind;
+}
+
 export default function App() {
   const managerRef = useRef<TransportManager>(new TransportManager());
 
@@ -38,6 +47,7 @@ export default function App() {
   const [telemetry, setTelemetry] = useState<CameraTelemetry>(() =>
     managerRef.current.getActive().getTelemetry(),
   );
+  const [shootMode, setShootMode] = useState<WebShootMode>('still');
   const [activePanel, setActivePanel] = useState<ActiveToolPanel>('none');
   const [selectedExpParam, setSelectedExpParam] = useState<ExposureParam>('iso');
   const [cleanMode, setCleanMode] = useState(false);
@@ -47,7 +57,6 @@ export default function App() {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsTab, setSettingsTab] = useState<SettingsTab>('design');
 
-  // Keep Pixel 7a screen awake while camera or Demo LiveView is active
   useScreenWakeLock(telemetry.connected);
 
   const [photos, setPhotos] = useState<CapturedPhoto[]>([]);
@@ -55,17 +64,22 @@ export default function App() {
   const [shutterFlashTick, setShutterFlashTick] = useState(0);
 
   const [logs, setLogs] = useState<DiagnosticLogEntry[]>([]);
-  const [snackbar, setSnackbar] = useState<string | null>(null);
+  const [toast, setToast] = useState<ToastState | null>(null);
+  const [toastDragX, setToastDragX] = useState(0);
+  const toastStartXRef = useRef<number | null>(null);
   const snackbarTimerRef = useRef<number | null>(null);
 
-  const showSnackbar = useCallback((msg: string) => {
-    setSnackbar(msg);
+  const showSnackbar = useCallback((msg: string, kind: ToastKind = 'success') => {
+    setToastDragX(0);
+    setToast({ id: Date.now(), text: msg, kind });
     if (snackbarTimerRef.current !== null) {
       window.clearTimeout(snackbarTimerRef.current);
     }
-    snackbarTimerRef.current = window.setTimeout(() => {
-      setSnackbar(null);
-    }, 3000);
+    if (kind !== 'loading') {
+      snackbarTimerRef.current = window.setTimeout(() => {
+        setToast(null);
+      }, 3600);
+    }
   }, []);
 
   const appendLog = useCallback((category: LogCategory, level: LogLevel, message: string) => {
@@ -81,7 +95,6 @@ export default function App() {
     ]);
   }, []);
 
-  // Apply Material 3 theme attribute & persist user settings
   useEffect(() => {
     document.documentElement.setAttribute('data-theme', settings.theme);
     saveSettings(settings);
@@ -112,7 +125,7 @@ export default function App() {
       const ok = await managerRef.current.connectUsbInteractive(appendLog);
       syncTelemetry();
       if (ok) {
-        showSnackbar('Sony ILCE-6600 über USB-OTG verbunden');
+        showSnackbar('Sony ILCE-6600 über USB-OTG verbunden', 'success');
       }
       return ok;
     } finally {
@@ -120,7 +133,6 @@ export default function App() {
     }
   }, [appendLog, showSnackbar, syncTelemetry]);
 
-  // Initial transport connection + seed 3 distinct demo gallery captures so Gitter/Vorschau/Einzel/Liste shine immediately
   useEffect(() => {
     let active = true;
     (async () => {
@@ -151,7 +163,6 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Live 1-second REC timer increment while recording
   useEffect(() => {
     if (!telemetry.isRecording) return;
     const id = window.setInterval(() => {
@@ -255,7 +266,10 @@ export default function App() {
         'info',
         `Foto aufgenommen: ${captured.filename} (${Math.round(captured.hqSizeBytes / 1024)} KB HQ).`,
       );
-      showSnackbar(`Foto in Galerie geladen (${captured.shutterSpeed} · F${captured.fNumber} · ISO ${captured.iso})`);
+      showSnackbar(
+        `Foto in Galerie geladen (${captured.shutterSpeed} · F${captured.fNumber} · ISO ${captured.iso})`,
+        'success',
+      );
     } finally {
       setCapturingPhoto(false);
     }
@@ -269,7 +283,23 @@ export default function App() {
     setPhotos((prev) =>
       prev.map((p) => (p.id === photo.id ? { ...p, savedToGallery: true } : p)),
     );
-    showSnackbar(`Original-HQ gespeichert: ${photo.filename} (Pictures/AlphaView)`);
+    showSnackbar(`Original-HQ gespeichert: ${photo.filename}`, 'success');
+  };
+
+  const handleSaveMultipleHq = (selected: CapturedPhoto[]) => {
+    selected.forEach((photo, idx) => {
+      window.setTimeout(() => {
+        const a = document.createElement('a');
+        a.href = photo.hqBlobUrl;
+        a.download = photo.filename;
+        a.click();
+      }, idx * 140);
+    });
+    const ids = new Set(selected.map((p) => p.id));
+    setPhotos((prev) =>
+      prev.map((p) => (ids.has(p.id) ? { ...p, savedToGallery: true } : p)),
+    );
+    showSnackbar(`${selected.length} Bilder heruntergeladen (Original-HQ)`, 'success');
   };
 
   const handleSharePhoto = async (photo: CapturedPhoto) => {
@@ -297,7 +327,22 @@ export default function App() {
       }
       return prev.filter((p) => p.id !== photoId);
     });
-    showSnackbar('Foto aus Zwischenspeicher entfernt');
+    showSnackbar('Foto aus Zwischenspeicher entfernt', 'info');
+  };
+
+  const handleDeleteMultiple = (photoIds: string[]) => {
+    const idSet = new Set(photoIds);
+    setPhotos((prev) => {
+      prev.forEach((target) => {
+        if (idSet.has(target.id)) {
+          URL.revokeObjectURL(target.thumbUrl);
+          URL.revokeObjectURL(target.previewUrl);
+          URL.revokeObjectURL(target.hqBlobUrl);
+        }
+      });
+      return prev.filter((p) => !idSet.has(p.id));
+    });
+    showSnackbar(`${photoIds.length} Bilder aus Zwischenspeicher entfernt`, 'info');
   };
 
   const handleOpenSettingsTab = useCallback((tab: SettingsTab) => {
@@ -307,18 +352,20 @@ export default function App() {
 
   const handleDownloadAndroidZip = useCallback(() => {
     const count = downloadAndroidProjectZip();
-    showSnackbar(`Android-Projekt geladen (AlphaView-Android.zip · ${count} Dateien)`);
+    showSnackbar(`Android-Projekt geladen (${count} Dateien)`, 'success');
   }, [showSnackbar]);
 
   const handleDownloadProtocolPdf = useCallback(async () => {
+    showSnackbar('Erstelle Diagnose-PDF…', 'loading');
     const filename = await exportDiagnosticPdf(settings, telemetry, logs);
-    showSnackbar(`Diagnose-PDF gespeichert: ${filename}`);
+    showSnackbar(`Diagnose-PDF gespeichert: ${filename}`, 'success');
   }, [logs, settings, showSnackbar, telemetry]);
 
   const railElement = (
     <ControlRail
       telemetry={telemetry}
       settings={settings}
+      shootMode={shootMode}
       activePanel={activePanel}
       photoCount={photos.length}
       capturingPhoto={capturingPhoto}
@@ -345,12 +392,17 @@ export default function App() {
       data-rail-side={settings.railSide}
       data-clean-mode={cleanMode ? 'true' : 'false'}
     >
-      {/* Top Status Bar (hidden in Clean Mode) */}
+      {/* Top Status Bar with Top-Left Foto / Video Sliding Switch */}
       {!cleanMode && (
         <TopStatusBar
           telemetry={telemetry}
           cameraDeviceName={settings.cameraDeviceName}
+          shootMode={shootMode}
           exposureOpen={activePanel === 'exposure'}
+          onSelectShootMode={(next) => {
+            setShootMode(next);
+            appendLog('SYS', 'info', `Aufnahmemodus auf ${next === 'still' ? 'Foto' : 'Video'} gestellt.`);
+          }}
           onToggleExposure={() =>
             setActivePanel((p) => (p === 'exposure' ? 'none' : 'exposure'))
           }
@@ -360,7 +412,7 @@ export default function App() {
         />
       )}
 
-      {/* Main Responsive Workspace: Landscape (Left/Right 2-col Rail) vs Portrait (Bottom Dock) */}
+      {/* Main Responsive Workspace */}
       <main className="flex-1 min-h-0 flex flex-col md:flex-row overflow-hidden">
         <div className="flex-1 min-w-0 min-h-0 flex flex-col overflow-hidden md:order-2">
           <MonitorViewport
@@ -379,7 +431,6 @@ export default function App() {
             onOpenSettings={() => handleOpenSettingsTab('connection')}
           />
 
-          {/* Expandable Contextual Panels (Exposure / Focus / Overlays) */}
           {!cleanMode && activePanel === 'exposure' && (
             <ExposurePanel
               telemetry={telemetry}
@@ -412,7 +463,6 @@ export default function App() {
           )}
         </div>
 
-        {/* Single ControlRail instance: Left or Right in Landscape, Bottom Dock in Portrait */}
         {!cleanMode && (
           <div
             className={`shrink-0 md:flex ${
@@ -424,15 +474,17 @@ export default function App() {
         )}
       </main>
 
-      {/* Photo Gallery with Gitter / Vorschau / Einzel / Liste Modes */}
+      {/* Photo Gallery with Long-Press Multi-Select */}
       {galleryOpen && (
         <GallerySheet
           photos={photos}
           viewMode={settings.galleryViewMode}
           onChangeViewMode={(mode) => updateSettings({ galleryViewMode: mode })}
           onSaveHq={handleSaveHq}
+          onSaveMultipleHq={handleSaveMultipleHq}
           onSharePhoto={handleSharePhoto}
           onDeletePhoto={handleDeletePhoto}
+          onDeleteMultiple={handleDeleteMultiple}
           onCaptureNew={handleTakePhoto}
           onClose={() => setGalleryOpen(false)}
         />
@@ -472,23 +524,61 @@ export default function App() {
         />
       )}
 
-      {/* Offline Status Indicator (PWA) */}
       <OfflineIndicator />
 
-      {/* Non-intrusive Confirmation Snackbar */}
-      {snackbar && (
+      {/* Swipe-Dismissible Animated Toast Confirmation Banner */}
+      {toast && (
         <div
           role="status"
           aria-live="polite"
           data-testid="snackbar"
-          className="fixed bottom-4 left-1/2 -translate-x-1/2 z-50 px-4 py-2.5 rounded-xl shadow-xl text-xs sm:text-sm font-medium border whitespace-nowrap max-w-[92vw] truncate"
+          onPointerDown={(e) => {
+            toastStartXRef.current = e.clientX;
+            e.currentTarget.setPointerCapture(e.pointerId);
+          }}
+          onPointerMove={(e) => {
+            if (toastStartXRef.current !== null) {
+              setToastDragX(e.clientX - toastStartXRef.current);
+            }
+          }}
+          onPointerUp={() => {
+            if (Math.abs(toastDragX) > 70) {
+              setToast(null);
+            }
+            setToastDragX(0);
+            toastStartXRef.current = null;
+          }}
+          onPointerCancel={() => {
+            setToastDragX(0);
+            toastStartXRef.current = null;
+          }}
+          className="fixed top-14 left-1/2 z-[60] flex items-center gap-2.5 px-3.5 py-2.5 rounded-2xl shadow-xl text-xs sm:text-sm font-semibold border max-w-[92vw] cursor-grab active:cursor-grabbing select-none touch-pan-y"
           style={{
-            backgroundColor: 'var(--av-text)',
-            color: 'var(--av-bg)',
-            borderColor: 'var(--av-border)',
+            backgroundColor: 'var(--av-bg)',
+            color: 'var(--av-text)',
+            borderColor: 'var(--av-accent)',
+            transform: `translate(calc(-50% + ${toastDragX}px), 0)`,
+            opacity: Math.max(0.25, 1 - Math.abs(toastDragX) / 180),
+            transition: toastStartXRef.current === null ? 'transform 180ms ease-out, opacity 180ms ease-out' : 'none',
           }}
         >
-          {snackbar}
+          {toast.kind === 'loading' ? (
+            <Loader2 className="w-4 h-4 shrink-0 animate-spin" style={{ color: 'var(--av-accent)' }} aria-hidden="true" />
+          ) : toast.kind === 'success' ? (
+            <CheckCircle2 className="w-4 h-4 shrink-0" style={{ color: 'var(--av-accent)' }} aria-hidden="true" />
+          ) : (
+            <Info className="w-4 h-4 shrink-0" style={{ color: 'var(--av-text-muted)' }} aria-hidden="true" />
+          )}
+          <span className="truncate">{toast.text}</span>
+          <button
+            type="button"
+            onClick={() => setToast(null)}
+            aria-label="Meldung schließen"
+            className="p-1 rounded-lg hover:bg-black/5 shrink-0"
+            style={{ color: 'var(--av-text-muted)' }}
+          >
+            <X className="w-3.5 h-3.5" aria-hidden="true" />
+          </button>
         </div>
       )}
     </div>

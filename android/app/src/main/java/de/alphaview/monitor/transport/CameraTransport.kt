@@ -6,6 +6,7 @@ import de.alphaview.monitor.model.ExposureMode
 import de.alphaview.monitor.model.FocusMode
 import de.alphaview.monitor.model.LiveViewFrame
 import de.alphaview.monitor.model.LogTag
+import de.alphaview.monitor.model.ShootMode
 import de.alphaview.monitor.model.TransportMode
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
@@ -17,7 +18,9 @@ interface CameraTransport {
 
     suspend fun connect(cameraIp: String, onLog: (LogTag, String, Boolean) -> Unit): Boolean
     suspend fun disconnect()
+    suspend fun ensureStreamAlive() {}
 
+    suspend fun setShootMode(mode: ShootMode): Boolean = false
     suspend fun setExposureMode(mode: ExposureMode)
     suspend fun setShutterSpeed(value: String)
     suspend fun setFNumber(value: String)
@@ -38,15 +41,42 @@ class TransportManager(
     private val demoTransport: CameraTransport,
 ) {
     private var active: CameraTransport = demoTransport
+    private var lastMode: TransportMode? = null
+    private var lastIp: String = ""
 
     fun current(): CameraTransport = active
 
     suspend fun connect(
         mode: TransportMode,
         cameraIp: String,
+        forceReconnect: Boolean = false,
         onLog: (LogTag, String, Boolean) -> Unit,
     ): CameraTransport {
+        // Bestehende aktive Kamera-Verbindung beim kurzen Fensterwechsel NICHT trennen!
+        if (!forceReconnect && lastMode == mode && lastIp == cameraIp && active.state.value.connected) {
+            if (mode == TransportMode.WIFI && active.kind == ActiveTransportKind.WIFI) {
+                active.ensureStreamAlive()
+                return active
+            }
+            if (mode == TransportMode.USB && active.kind == ActiveTransportKind.USB) {
+                active.ensureStreamAlive()
+                return active
+            }
+            if (mode == TransportMode.AUTO &&
+                (active.kind == ActiveTransportKind.WIFI || active.kind == ActiveTransportKind.USB)
+            ) {
+                active.ensureStreamAlive()
+                return active
+            }
+            if (mode == TransportMode.DEMO && active.kind == ActiveTransportKind.DEMO) {
+                return active
+            }
+        }
+
         active.disconnect()
+        lastMode = mode
+        lastIp = cameraIp
+
         return when (mode) {
             TransportMode.WIFI -> {
                 active = wifiTransport

@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.net.Uri
 import android.os.Environment
 import android.provider.MediaStore
 import androidx.core.content.FileProvider
@@ -26,7 +27,7 @@ import java.util.UUID
  * - Unangetastete Original-HQ-JPEG-Datei im LRU-Ringpuffer (max. 25 Fotos)
  * - Sofortiges ~380px Thumbnail (JPEG 70%) für flüssiges 60-FPS-Scrollen
  * - ~1200px Vorschau für die Vollbild-Lightbox
- * - 1-Tap MediaStore-Export der Original-HQ-Datei nach Pictures/AlphaView
+ * - 1-Tap & Mehrfachauswahl MediaStore-Export nach Pictures/AlphaView + Teilen
  */
 class PhotoCacheRepository(
     private val context: Context,
@@ -50,13 +51,11 @@ class PhotoCacheRepository(
         val hqFile = File(cacheDir, "${id}_hq.jpg")
         hqFile.writeBytes(originalBytes)
 
-        // Read image dimensions without decoding full bitmap into RAM
         val boundsOpts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeByteArray(originalBytes, 0, originalBytes.size, boundsOpts)
         val fullW = boundsOpts.outWidth.coerceAtLeast(1)
         val fullH = boundsOpts.outHeight.coerceAtLeast(1)
 
-        // Generate lightweight ~380px thumbnail (JPEG 70%) and ~1200px lightbox preview
         val thumbFile = File(cacheDir, "${id}_thumb.jpg")
         val previewFile = File(cacheDir, "${id}_preview.jpg")
         writeScaledJpeg(originalBytes, fullW, targetWidth = 380, quality = 70, output = thumbFile)
@@ -90,10 +89,6 @@ class PhotoCacheRepository(
         item
     }
 
-    /**
-     * Speichert die unangetastete Original-HQ-JPEG-Datei über Android MediaStore
-     * direkt in Pictures/AlphaView (sofort in Google Fotos verfügbar).
-     */
     suspend fun saveOriginalToMediaStore(photo: CachedPhoto): Boolean = withContext(Dispatchers.IO) {
         if (!photo.hqFile.exists()) return@withContext false
         val values = ContentValues().apply {
@@ -123,6 +118,14 @@ class PhotoCacheRepository(
         }
     }
 
+    suspend fun saveMultipleToMediaStore(selected: List<CachedPhoto>): Int = withContext(Dispatchers.IO) {
+        var count = 0
+        for (photo in selected) {
+            if (saveOriginalToMediaStore(photo)) count++
+        }
+        count
+    }
+
     fun buildShareIntent(photo: CachedPhoto): Intent {
         val uri = FileProvider.getUriForFile(
             context,
@@ -136,12 +139,44 @@ class PhotoCacheRepository(
         }
     }
 
+    fun buildMultiShareIntent(selected: List<CachedPhoto>): Intent? {
+        if (selected.isEmpty()) return null
+        if (selected.size == 1) return buildShareIntent(selected.first())
+        val uris = ArrayList<Uri>(selected.size)
+        for (photo in selected) {
+            if (photo.hqFile.exists()) {
+                uris += FileProvider.getUriForFile(
+                    context,
+                    "${context.packageName}.fileprovider",
+                    photo.hqFile,
+                )
+            }
+        }
+        if (uris.isEmpty()) return null
+        return Intent(Intent.ACTION_SEND_MULTIPLE).apply {
+            type = "image/jpeg"
+            putParcelableArrayListExtra(Intent.EXTRA_STREAM, uris)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+    }
+
     fun deletePhoto(photoId: String) {
         val target = _photos.value.firstOrNull { it.id == photoId } ?: return
         target.hqFile.delete()
         target.previewFile.delete()
         target.thumbFile.delete()
         _photos.value = _photos.value.filterNot { it.id == photoId }
+    }
+
+    fun deletePhotos(photoIds: Set<String>) {
+        if (photoIds.isEmpty()) return
+        val targets = _photos.value.filter { it.id in photoIds }
+        targets.forEach { target ->
+            target.hqFile.delete()
+            target.previewFile.delete()
+            target.thumbFile.delete()
+        }
+        _photos.value = _photos.value.filterNot { it.id in photoIds }
     }
 
     private fun writeScaledJpeg(

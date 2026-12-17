@@ -1,7 +1,8 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   Camera,
   Check,
+  CheckSquare,
   ChevronLeft,
   ChevronRight,
   Download,
@@ -23,8 +24,10 @@ interface GallerySheetProps {
   viewMode: GalleryViewMode;
   onChangeViewMode: (mode: GalleryViewMode) => void;
   onSaveHq: (photo: CapturedPhoto) => void;
+  onSaveMultipleHq: (photos: CapturedPhoto[]) => void;
   onSharePhoto: (photo: CapturedPhoto) => void;
   onDeletePhoto: (photoId: string) => void;
+  onDeleteMultiple: (photoIds: string[]) => void;
   onCaptureNew: () => void;
   onClose: () => void;
 }
@@ -45,23 +48,35 @@ export function GallerySheet({
   viewMode,
   onChangeViewMode,
   onSaveHq,
+  onSaveMultipleHq,
   onSharePhoto,
   onDeletePhoto,
+  onDeleteMultiple,
   onCaptureNew,
   onClose,
 }: GallerySheetProps) {
   const [selectedId, setSelectedId] = useState<string | null>(photos[0]?.id ?? null);
+  const [multiSelected, setMultiSelected] = useState<Set<string>>(new Set());
   const [zoom2x, setZoom2x] = useState(false);
 
-  // Keep selectedId synchronized when photos are added or deleted
+  const longPressTimerRef = useRef<number | null>(null);
+  const longPressTriggeredRef = useRef(false);
+  const selectionMode = multiSelected.size > 0;
+
   useEffect(() => {
     if (photos.length === 0) {
       setSelectedId(null);
+      setMultiSelected(new Set());
       return;
     }
     if (!selectedId || !photos.some((p) => p.id === selectedId)) {
       setSelectedId(photos[0].id);
     }
+    const valid = new Set(photos.map((p) => p.id));
+    setMultiSelected((prev) => {
+      const next = new Set([...prev].filter((id) => valid.has(id)));
+      return next.size === prev.size ? prev : next;
+    });
   }, [photos, selectedId]);
 
   const activeIndex = Math.max(
@@ -70,6 +85,34 @@ export function GallerySheet({
   );
   const activePhoto = photos[activeIndex] ?? photos[0] ?? null;
 
+  const toggleMultiSelect = (photoId: string) => {
+    setMultiSelected((prev) => {
+      const next = new Set(prev);
+      if (next.has(photoId)) next.delete(photoId);
+      else next.add(photoId);
+      return next;
+    });
+  };
+
+  const startLongPress = (photoId: string) => {
+    longPressTriggeredRef.current = false;
+    if (longPressTimerRef.current !== null) window.clearTimeout(longPressTimerRef.current);
+    longPressTimerRef.current = window.setTimeout(() => {
+      longPressTriggeredRef.current = true;
+      if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
+        navigator.vibrate(14);
+      }
+      setMultiSelected((prev) => new Set(prev).add(photoId));
+    }, 380);
+  };
+
+  const cancelLongPress = () => {
+    if (longPressTimerRef.current !== null) {
+      window.clearTimeout(longPressTimerRef.current);
+      longPressTimerRef.current = null;
+    }
+  };
+
   const stepPhoto = (delta: -1 | 1) => {
     if (photos.length <= 1) return;
     const nextIdx = (activeIndex + delta + photos.length) % photos.length;
@@ -77,7 +120,6 @@ export function GallerySheet({
     setZoom2x(false);
   };
 
-  // Keyboard navigation in Vorschau & Einzel modes
   useEffect(() => {
     if (viewMode !== 'preview' && viewMode !== 'single') return;
     const onKey = (e: KeyboardEvent) => {
@@ -90,6 +132,14 @@ export function GallerySheet({
   }, [viewMode, activeIndex, photos.length]);
 
   const handleOpenInSingle = (photoId: string) => {
+    if (longPressTriggeredRef.current) {
+      longPressTriggeredRef.current = false;
+      return;
+    }
+    if (selectionMode) {
+      toggleMultiSelect(photoId);
+      return;
+    }
     setSelectedId(photoId);
     setZoom2x(false);
     onChangeViewMode('single');
@@ -99,6 +149,8 @@ export function GallerySheet({
     onDeletePhoto(photoId);
     setZoom2x(false);
   };
+
+  const selectedPhotosList = photos.filter((p) => multiSelected.has(p.id));
 
   return (
     <div
@@ -110,82 +162,153 @@ export function GallerySheet({
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm p-2 sm:p-5"
     >
       <div
-        className="w-full max-w-6xl h-full max-h-[92vh] rounded-2xl border flex flex-col overflow-hidden shadow-2xl"
+        className="relative w-full max-w-6xl h-full max-h-[92vh] rounded-2xl border flex flex-col overflow-hidden shadow-2xl"
         style={{
           backgroundColor: 'var(--av-bg)',
           borderColor: 'var(--av-border)',
           color: 'var(--av-text)',
         }}
       >
-        {/* Sheet Header with Visualization Mode Switcher */}
+        {/* Sheet Header with Multi-Select Mode & Visualization Mode Switcher */}
         <div
           className="flex flex-wrap items-center justify-between gap-2.5 px-4 py-3 border-b shrink-0"
-          style={{ borderColor: 'var(--av-border)' }}
+          style={{
+            borderColor: 'var(--av-border)',
+            backgroundColor: selectionMode ? 'var(--av-accent-soft)' : 'var(--av-bg)',
+          }}
         >
-          <div className="min-w-0">
-            <h2 className="text-base font-bold truncate">
-              {viewMode === 'single' && activePhoto
-                ? activePhoto.filename
-                : 'Kamera-Galerie (Original-HQ Puffer)'}
-            </h2>
-            <p className="text-xs font-telemetry truncate" style={{ color: 'var(--av-text-muted)' }}>
-              {activePhoto && (viewMode === 'single' || viewMode === 'preview')
-                ? `${activeIndex + 1} / ${photos.length} · ${activePhoto.width}×${activePhoto.height} · ${formatFileSize(activePhoto.hqSizeBytes)} · ${activePhoto.shutterSpeed} · F${activePhoto.fNumber} · ISO ${activePhoto.iso} · ${activePhoto.ev} EV`
-                : `${photos.length} / 25 Fotos im LRU-Cache · Speicherort: Pictures/AlphaView`}
-            </p>
-          </div>
+          {selectionMode ? (
+            <div className="flex items-center justify-between gap-2 w-full">
+              <div className="flex items-center gap-2 min-w-0">
+                <button
+                  type="button"
+                  onClick={() => setMultiSelected(new Set())}
+                  aria-label="Mehrfachauswahl beenden"
+                  className="min-h-[40px] min-w-[40px] rounded-xl border flex items-center justify-center"
+                  style={{ backgroundColor: 'var(--av-bg)', borderColor: 'var(--av-border)' }}
+                >
+                  <X className="w-4 h-4" aria-hidden="true" />
+                </button>
+                <span className="text-sm sm:text-base font-bold truncate" style={{ color: 'var(--av-accent)' }}>
+                  {multiSelected.size} ausgewählt
+                </span>
+              </div>
 
-          <div className="flex items-center gap-2 shrink-0">
-            {/* Segmented Gallery Visualization Switcher: Gitter | Vorschau | Einzel | Liste */}
-            <div
-              role="tablist"
-              aria-label="Galerie-Ansicht wählen"
-              className="flex items-center gap-1 p-1 rounded-xl border"
-              style={{
-                backgroundColor: 'var(--av-surface)',
-                borderColor: 'var(--av-border)',
-              }}
-            >
-              {VIEW_MODES.map(({ id, label, Icon }) => {
-                const active = viewMode === id;
-                return (
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() =>
+                    setMultiSelected(
+                      multiSelected.size === photos.length
+                        ? new Set()
+                        : new Set(photos.map((p) => p.id)),
+                    )
+                  }
+                  className="min-h-[40px] px-3 rounded-xl border text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap"
+                  style={{ backgroundColor: 'var(--av-bg)', borderColor: 'var(--av-border)' }}
+                >
+                  <CheckSquare className="w-3.5 h-3.5" aria-hidden="true" />
+                  <span>{multiSelected.size === photos.length ? 'Keine' : 'Alle wählen'}</span>
+                </button>
+              </div>
+            </div>
+          ) : (
+            <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2.5 w-full">
+              <div className="flex items-center justify-between gap-2 min-w-0">
+                <div className="min-w-0">
+                  <h2 className="text-base font-bold truncate">
+                    {viewMode === 'single' && activePhoto
+                      ? activePhoto.filename
+                      : 'Kamera-Galerie (Original-HQ)'}
+                  </h2>
+                  <p className="text-xs font-telemetry truncate" style={{ color: 'var(--av-text-muted)' }}>
+                    {activePhoto && (viewMode === 'single' || viewMode === 'preview')
+                      ? `${activeIndex + 1} / ${photos.length} · ${activePhoto.width}×${activePhoto.height} · ${formatFileSize(activePhoto.hqSizeBytes)} · ${activePhoto.shutterSpeed} · F${activePhoto.fNumber} · ISO ${activePhoto.iso}`
+                      : `${photos.length} / 25 Fotos · Lange drücken für Auswahl`}
+                  </p>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={onClose}
+                  aria-label="Galerie schließen"
+                  className="sm:hidden min-h-[42px] min-w-[42px] rounded-xl border flex items-center justify-center shrink-0"
+                  style={{
+                    backgroundColor: 'var(--av-surface)',
+                    borderColor: 'var(--av-border)',
+                  }}
+                >
+                  <X className="w-5 h-5" aria-hidden="true" />
+                </button>
+              </div>
+
+              <div className="flex items-center gap-2 shrink-0 overflow-x-auto av-scroll-x">
+                {photos.length > 0 && (
                   <button
-                    key={id}
                     type="button"
-                    role="tab"
-                    aria-selected={active}
-                    data-testid={`gallery-view-${id}`}
-                    onClick={() => {
-                      setZoom2x(false);
-                      onChangeViewMode(id);
-                    }}
-                    className="min-h-[40px] px-2.5 sm:px-3 rounded-lg text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap transition-colors"
+                    data-testid="gallery-multiselect-btn"
+                    onClick={() => setMultiSelected(new Set([photos[0].id]))}
+                    className="min-h-[40px] px-3 rounded-xl border text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0"
                     style={{
-                      backgroundColor: active ? 'var(--av-accent)' : 'transparent',
-                      color: active ? 'var(--av-accent-fg)' : 'var(--av-text)',
+                      backgroundColor: 'var(--av-surface)',
+                      borderColor: 'var(--av-border)',
                     }}
                   >
-                    <Icon className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-                    <span className="hidden sm:inline">{label}</span>
-                    <span className="sm:hidden">{label}</span>
+                    <CheckSquare className="w-3.5 h-3.5" aria-hidden="true" />
+                    <span>Auswahl</span>
                   </button>
-                );
-              })}
-            </div>
+                )}
 
-            <button
-              type="button"
-              onClick={onClose}
-              aria-label="Galerie schließen"
-              className="min-h-[44px] min-w-[44px] rounded-xl border flex items-center justify-center shrink-0"
-              style={{
-                backgroundColor: 'var(--av-surface)',
-                borderColor: 'var(--av-border)',
-              }}
-            >
-              <X className="w-5 h-5" aria-hidden="true" />
-            </button>
-          </div>
+                <div
+                  role="tablist"
+                  aria-label="Galerie-Ansicht wählen"
+                  className="flex items-center gap-1 p-1 rounded-xl border shrink-0"
+                  style={{
+                    backgroundColor: 'var(--av-surface)',
+                    borderColor: 'var(--av-border)',
+                  }}
+                >
+                  {VIEW_MODES.map(({ id, label, Icon }) => {
+                    const active = viewMode === id;
+                    return (
+                      <button
+                        key={id}
+                        type="button"
+                        role="tab"
+                        aria-selected={active}
+                        data-testid={`gallery-view-${id}`}
+                        onClick={() => {
+                          setZoom2x(false);
+                          onChangeViewMode(id);
+                        }}
+                        className="min-h-[36px] px-2.5 rounded-lg text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap transition-colors"
+                        style={{
+                          backgroundColor: active ? 'var(--av-accent)' : 'transparent',
+                          color: active ? 'var(--av-accent-fg)' : 'var(--av-text)',
+                        }}
+                      >
+                        <Icon className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                        <span>{label}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+
+                <button
+                  type="button"
+                  onClick={onClose}
+                  aria-label="Galerie schließen"
+                  className="hidden sm:flex min-h-[42px] min-w-[42px] rounded-xl border items-center justify-center shrink-0"
+                  style={{
+                    backgroundColor: 'var(--av-surface)',
+                    borderColor: 'var(--av-border)',
+                  }}
+                >
+                  <X className="w-5 h-5" aria-hidden="true" />
+                </button>
+              </div>
+            </div>
+          )}
         </div>
 
         {/* Empty State */}
@@ -209,28 +332,46 @@ export function GallerySheet({
             </button>
           </div>
         ) : viewMode === 'grid' ? (
-          /* MODE 1: GITTER (Fast 60 FPS Thumbnail Grid) */
+          /* MODE 1: GITTER (with Long-Press Multi-Select) */
           <div
             data-testid="gallery-grid-view"
-            className="flex-1 overflow-y-auto p-4 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4 content-start"
+            className={`flex-1 overflow-y-auto p-4 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4 content-start ${
+              selectionMode ? 'pb-24' : ''
+            }`}
           >
             {photos.map((photo) => {
+              const isChecked = multiSelected.has(photo.id);
               const isSelected = photo.id === activePhoto?.id;
               return (
                 <article
                   key={photo.id}
                   data-testid="gallery-tile"
-                  className="rounded-xl border overflow-hidden flex flex-col"
+                  onPointerDown={() => startLongPress(photo.id)}
+                  onPointerUp={cancelLongPress}
+                  onPointerLeave={cancelLongPress}
+                  onPointerCancel={cancelLongPress}
+                  className={`rounded-xl border overflow-hidden flex flex-col transition-transform duration-150 select-none ${
+                    isChecked ? 'scale-[0.98]' : ''
+                  }`}
                   style={{
                     backgroundColor: 'var(--av-surface)',
-                    borderColor: isSelected ? 'var(--av-accent)' : 'var(--av-border)',
+                    borderColor: isChecked
+                      ? 'var(--av-accent)'
+                      : isSelected
+                        ? 'var(--av-accent)'
+                        : 'var(--av-border)',
+                    borderWidth: isChecked ? '2px' : '1px',
                   }}
                 >
                   <button
                     type="button"
                     onClick={() => handleOpenInSingle(photo.id)}
-                    aria-label={`Foto ${photo.filename} in Einzelansicht öffnen`}
-                    className="aspect-[3/2] bg-black overflow-hidden block w-full text-left"
+                    aria-label={
+                      selectionMode
+                        ? `Foto ${photo.filename} auswählen`
+                        : `Foto ${photo.filename} in Einzelansicht öffnen`
+                    }
+                    className="relative aspect-[3/2] bg-black overflow-hidden block w-full text-left"
                   >
                     <img
                       src={photo.thumbUrl}
@@ -238,6 +379,22 @@ export function GallerySheet({
                       referrerPolicy="no-referrer"
                       className="w-full h-full object-cover hover:scale-[1.02] transition-transform duration-150"
                     />
+                    {(selectionMode || photo.savedToGallery) && (
+                      <span
+                        className="absolute top-2 right-2 w-6 h-6 rounded-full border-2 border-white flex items-center justify-center shadow"
+                        style={{
+                          backgroundColor: isChecked
+                            ? 'var(--av-accent)'
+                            : selectionMode
+                              ? 'rgba(0,0,0,0.45)'
+                              : 'var(--av-accent)',
+                        }}
+                      >
+                        {(isChecked || (!selectionMode && photo.savedToGallery)) && (
+                          <Check className="w-3.5 h-3.5 text-white" aria-hidden="true" />
+                        )}
+                      </span>
+                    )}
                   </button>
 
                   <div className="p-3 space-y-2.5 flex-1 flex flex-col justify-between">
@@ -257,45 +414,47 @@ export function GallerySheet({
                       </div>
                     </div>
 
-                    <div className="flex items-center gap-2">
-                      <button
-                        type="button"
-                        onClick={() => onSaveHq(photo)}
-                        data-testid="tile-save-hq"
-                        className="flex-1 min-h-[44px] px-3 rounded-xl text-xs font-semibold flex items-center justify-center gap-1.5 whitespace-nowrap"
-                        style={{
-                          backgroundColor: 'var(--av-accent)',
-                          color: 'var(--av-accent-fg)',
-                        }}
-                      >
-                        {photo.savedToGallery ? (
-                          <Check className="w-3.5 h-3.5" aria-hidden="true" />
-                        ) : (
-                          <Download className="w-3.5 h-3.5" aria-hidden="true" />
-                        )}
-                        <span>{photo.savedToGallery ? 'Gespeichert' : 'HQ speichern'}</span>
-                      </button>
+                    {!selectionMode && (
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => onSaveHq(photo)}
+                          data-testid="tile-save-hq"
+                          className="flex-1 min-h-[44px] px-3 rounded-xl text-xs font-semibold flex items-center justify-center gap-1.5 whitespace-nowrap"
+                          style={{
+                            backgroundColor: 'var(--av-accent)',
+                            color: 'var(--av-accent-fg)',
+                          }}
+                        >
+                          {photo.savedToGallery ? (
+                            <Check className="w-3.5 h-3.5" aria-hidden="true" />
+                          ) : (
+                            <Download className="w-3.5 h-3.5" aria-hidden="true" />
+                          )}
+                          <span>{photo.savedToGallery ? 'Gespeichert' : 'HQ speichern'}</span>
+                        </button>
 
-                      <button
-                        type="button"
-                        onClick={() => handleDelete(photo.id)}
-                        aria-label={`Foto ${photo.filename} löschen`}
-                        className="min-h-[44px] min-w-[44px] rounded-xl border flex items-center justify-center shrink-0"
-                        style={{
-                          backgroundColor: 'var(--av-bg)',
-                          borderColor: 'var(--av-border)',
-                        }}
-                      >
-                        <Trash2 className="w-4 h-4" aria-hidden="true" />
-                      </button>
-                    </div>
+                        <button
+                          type="button"
+                          onClick={() => handleDelete(photo.id)}
+                          aria-label={`Foto ${photo.filename} löschen`}
+                          className="min-h-[44px] min-w-[44px] rounded-xl border flex items-center justify-center shrink-0"
+                          style={{
+                            backgroundColor: 'var(--av-bg)',
+                            borderColor: 'var(--av-border)',
+                          }}
+                        >
+                          <Trash2 className="w-4 h-4" aria-hidden="true" />
+                        </button>
+                      </div>
+                    )}
                   </div>
                 </article>
               );
             })}
           </div>
         ) : viewMode === 'preview' && activePhoto ? (
-          /* MODE 2: VORSCHAU (Große Vorschau + Filmstreifen unten) */
+          /* MODE 2: VORSCHAU */
           <div data-testid="gallery-preview-view" className="flex-1 min-h-0 flex flex-col">
             <div className="relative flex-1 min-h-0 bg-black flex items-center justify-center p-3 overflow-hidden">
               <img
@@ -326,7 +485,6 @@ export function GallerySheet({
               )}
             </div>
 
-            {/* Action & Metadata Row */}
             <div
               className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 border-t shrink-0"
               style={{ borderColor: 'var(--av-border)', backgroundColor: 'var(--av-bg)' }}
@@ -381,7 +539,6 @@ export function GallerySheet({
               </div>
             </div>
 
-            {/* Bottom Filmstrip Selector */}
             <div
               data-testid="gallery-filmstrip"
               className="flex items-center gap-2 px-4 py-2.5 border-t overflow-x-auto av-scroll-x shrink-0"
@@ -421,7 +578,7 @@ export function GallerySheet({
             </div>
           </div>
         ) : viewMode === 'single' && activePhoto ? (
-          /* MODE 3: EINZEL (Vollbild-Einzelansicht mit 2x Schärfe-Prüfung) */
+          /* MODE 3: EINZEL */
           <div data-testid="gallery-single-view" className="flex-1 min-h-0 flex flex-col">
             <div className="relative flex-1 min-h-0 bg-black flex items-center justify-center p-3 overflow-auto">
               <img
@@ -536,82 +693,150 @@ export function GallerySheet({
             </div>
           </div>
         ) : (
-          /* MODE 4: LISTE (Kompakte Detail-Liste mit EXIF & 1-Tap HQ Export) */
+          /* MODE 4: LISTE (with Long-Press Multi-Select) */
           <div
             data-testid="gallery-list-view"
-            className="flex-1 overflow-y-auto divide-y"
+            className={`flex-1 overflow-y-auto divide-y ${selectionMode ? 'pb-24' : ''}`}
             style={{ borderColor: 'var(--av-border)' }}
           >
-            {photos.map((photo, idx) => (
-              <div
-                key={photo.id}
-                data-testid="gallery-list-row"
-                className="flex flex-wrap sm:flex-nowrap items-center justify-between gap-3 px-4 py-3 hover:bg-black/[0.02] transition-colors"
-                style={{ borderColor: 'var(--av-border)' }}
-              >
-                <button
-                  type="button"
-                  onClick={() => handleOpenInSingle(photo.id)}
-                  className="flex items-center gap-3 min-w-0 flex-1 text-left"
+            {photos.map((photo, idx) => {
+              const isChecked = multiSelected.has(photo.id);
+              return (
+                <div
+                  key={photo.id}
+                  data-testid="gallery-list-row"
+                  onPointerDown={() => startLongPress(photo.id)}
+                  onPointerUp={cancelLongPress}
+                  onPointerLeave={cancelLongPress}
+                  onPointerCancel={cancelLongPress}
+                  className="flex flex-wrap sm:flex-nowrap items-center justify-between gap-3 px-4 py-3 transition-colors select-none"
+                  style={{
+                    borderColor: 'var(--av-border)',
+                    backgroundColor: isChecked ? 'var(--av-accent-soft)' : 'transparent',
+                  }}
                 >
-                  <img
-                    src={photo.thumbUrl}
-                    alt={photo.filename}
-                    referrerPolicy="no-referrer"
-                    className="w-20 h-14 object-cover rounded-lg bg-black shrink-0"
-                  />
-                  <div className="min-w-0 space-y-0.5">
-                    <div className="text-sm font-semibold truncate">
-                      {idx + 1}. {photo.filename}
+                  <button
+                    type="button"
+                    onClick={() => handleOpenInSingle(photo.id)}
+                    className="flex items-center gap-3 min-w-0 flex-1 text-left"
+                  >
+                    <div className="relative w-20 h-14 rounded-lg overflow-hidden bg-black shrink-0">
+                      <img
+                        src={photo.thumbUrl}
+                        alt={photo.filename}
+                        referrerPolicy="no-referrer"
+                        className="w-full h-full object-cover"
+                      />
+                      {isChecked && (
+                        <span
+                          className="absolute inset-0 flex items-center justify-center"
+                          style={{ backgroundColor: 'rgba(63, 90, 74, 0.65)' }}
+                        >
+                          <Check className="w-5 h-5 text-white" aria-hidden="true" />
+                        </span>
+                      )}
                     </div>
-                    <div
-                      className="text-xs font-telemetry truncate"
-                      style={{ color: 'var(--av-text-muted)' }}
-                    >
-                      Modus {photo.exposureMode} · {photo.shutterSpeed} · F{photo.fNumber} · ISO{' '}
-                      {photo.iso} · {photo.ev} EV
+                    <div className="min-w-0 space-y-0.5">
+                      <div className="text-sm font-semibold truncate">
+                        {idx + 1}. {photo.filename}
+                      </div>
+                      <div
+                        className="text-xs font-telemetry truncate"
+                        style={{ color: 'var(--av-text-muted)' }}
+                      >
+                        Modus {photo.exposureMode} · {photo.shutterSpeed} · F{photo.fNumber} · ISO{' '}
+                        {photo.iso} · {photo.ev} EV
+                      </div>
+                      <div
+                        className="text-xs font-telemetry"
+                        style={{ color: 'var(--av-text-muted)' }}
+                      >
+                        {photo.width}×{photo.height} · {formatFileSize(photo.hqSizeBytes)}
+                      </div>
                     </div>
-                    <div
-                      className="text-xs font-telemetry"
-                      style={{ color: 'var(--av-text-muted)' }}
-                    >
-                      {photo.width}×{photo.height} · {formatFileSize(photo.hqSizeBytes)}
-                    </div>
-                  </div>
-                </button>
+                  </button>
 
-                <div className="flex items-center gap-2 shrink-0">
-                  <button
-                    type="button"
-                    onClick={() => onSaveHq(photo)}
-                    className="min-h-[44px] px-3.5 rounded-xl text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap"
-                    style={{
-                      backgroundColor: 'var(--av-accent)',
-                      color: 'var(--av-accent-fg)',
-                    }}
-                  >
-                    {photo.savedToGallery ? (
-                      <Check className="w-3.5 h-3.5" aria-hidden="true" />
-                    ) : (
-                      <Download className="w-3.5 h-3.5" aria-hidden="true" />
-                    )}
-                    <span>{photo.savedToGallery ? 'Gespeichert' : 'HQ speichern'}</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => handleDelete(photo.id)}
-                    aria-label={`Foto ${photo.filename} löschen`}
-                    className="min-h-[44px] min-w-[44px] rounded-xl border flex items-center justify-center"
-                    style={{
-                      backgroundColor: 'var(--av-surface)',
-                      borderColor: 'var(--av-border)',
-                    }}
-                  >
-                    <Trash2 className="w-4 h-4" aria-hidden="true" />
-                  </button>
+                  {!selectionMode && (
+                    <div className="flex items-center gap-2 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => onSaveHq(photo)}
+                        className="min-h-[44px] px-3.5 rounded-xl text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap"
+                        style={{
+                          backgroundColor: 'var(--av-accent)',
+                          color: 'var(--av-accent-fg)',
+                        }}
+                      >
+                        {photo.savedToGallery ? (
+                          <Check className="w-3.5 h-3.5" aria-hidden="true" />
+                        ) : (
+                          <Download className="w-3.5 h-3.5" aria-hidden="true" />
+                        )}
+                        <span>{photo.savedToGallery ? 'Gespeichert' : 'HQ speichern'}</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleDelete(photo.id)}
+                        aria-label={`Foto ${photo.filename} löschen`}
+                        className="min-h-[44px] min-w-[44px] rounded-xl border flex items-center justify-center"
+                        style={{
+                          backgroundColor: 'var(--av-surface)',
+                          borderColor: 'var(--av-border)',
+                        }}
+                      >
+                        <Trash2 className="w-4 h-4" aria-hidden="true" />
+                      </button>
+                    </div>
+                  )}
                 </div>
-              </div>
-            ))}
+              );
+            })}
+          </div>
+        )}
+
+        {/* Floating Multi-Select Batch Action Bar */}
+        {selectionMode && (
+          <div
+            data-testid="gallery-batch-bar"
+            className="absolute bottom-3 left-3 right-3 z-20 rounded-2xl border p-2.5 shadow-xl flex items-center gap-2"
+            style={{
+              backgroundColor: 'var(--av-bg)',
+              borderColor: 'var(--av-accent)',
+            }}
+          >
+            <button
+              type="button"
+              data-testid="gallery-batch-save-btn"
+              onClick={() => {
+                onSaveMultipleHq(selectedPhotosList);
+                setMultiSelected(new Set());
+              }}
+              className="flex-1 min-h-[46px] px-4 rounded-xl text-xs sm:text-sm font-semibold flex items-center justify-center gap-2 whitespace-nowrap"
+              style={{
+                backgroundColor: 'var(--av-accent)',
+                color: 'var(--av-accent-fg)',
+              }}
+            >
+              <Download className="w-4 h-4" aria-hidden="true" />
+              <span>{selectedPhotosList.length} HQ speichern</span>
+            </button>
+            <button
+              type="button"
+              data-testid="gallery-batch-delete-btn"
+              onClick={() => {
+                onDeleteMultiple([...multiSelected]);
+                setMultiSelected(new Set());
+              }}
+              className="min-h-[46px] px-3.5 rounded-xl border text-xs sm:text-sm font-semibold flex items-center justify-center gap-1.5 whitespace-nowrap"
+              style={{
+                backgroundColor: 'var(--av-surface)',
+                borderColor: 'var(--av-border)',
+                color: 'var(--av-rec)',
+              }}
+            >
+              <Trash2 className="w-4 h-4" aria-hidden="true" />
+              <span>Löschen</span>
+            </button>
           </div>
         )}
       </div>

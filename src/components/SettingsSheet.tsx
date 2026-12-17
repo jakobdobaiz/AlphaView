@@ -335,6 +335,10 @@ export function SettingsSheet({
               {/* Zebra Threshold */}
               <section className="space-y-2.5">
                 <h3 className="text-sm font-bold">Zebra-Überbelichtungswarnung</h3>
+                <p className="text-xs leading-relaxed" style={{ color: 'var(--av-text-muted)' }}>
+                  Zebra schraffiert <strong>nur überbelichtete (zu helle)</strong> Bildstellen ab dem gewählten
+                  Schwellwert – dunkle Bereiche werden nicht markiert.
+                </p>
                 <div className="grid grid-cols-3 gap-2.5 max-w-sm">
                   {ZEBRA_LEVELS.map((lvl) => {
                     const active = settings.zebraLevel === lvl;

@@ -1,21 +1,44 @@
 package de.alphaview.monitor.ui
 
 import android.graphics.BitmapFactory
+import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
-import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.displayCutoutPadding
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.systemBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
@@ -23,41 +46,70 @@ import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Delete
+import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.SelectAll
+import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.scale
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.asImageBitmap
-import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import de.alphaview.monitor.model.CachedPhoto
 import de.alphaview.monitor.model.GalleryViewMode
+import de.alphaview.monitor.ui.theme.SignalRecRed
 import de.alphaview.monitor.ui.theme.TelemetryTextStyle
+import kotlinx.coroutines.launch
 import java.io.File
+import kotlin.math.abs
+import kotlin.math.roundToInt
 
 /**
- * Vollbreiter horizontaler Touch-Drehregler (Wisch-Skala) für Zeit, Blende, ISO & EV.
- * Die gesamte Zeile reagiert auf Links-/Rechts-Wischen unter einer festen Mittelmarkierung.
+ * Hochreaktiver, butterweicher 60-FPS Kamera-Drehregler (Wisch-Skala) für Zeit, Blende, ISO & EV:
+ * - Kontinuierliches Mitgleiten aller Skalenstriche & Nachbarwerte direkt unter dem Daumen
+ * - Schnelles Ansprechverhalten + Trägheits-Fling bei raschem Wischen
+ * - Federweiches Einrasten (Spring) mit haptischem Klick – KEIN Zurückspringen während des Wischens!
  */
 @Composable
 fun ExposureRotaryDial(
@@ -68,10 +120,42 @@ fun ExposureRotaryDial(
     onSelectValue: (String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val currentIndex = candidates.indexOf(currentValue).coerceAtLeast(0)
-    var dragAccum by remember(label) { mutableFloatStateOf(0f) }
+    if (candidates.isEmpty()) return
 
-    val borderColor = MaterialTheme.colorScheme.outline
+    val scope = rememberCoroutineScope()
+    val haptic = LocalHapticFeedback.current
+    val density = LocalDensity.current
+    val slotWidthPx = with(density) { 64.dp.toPx() }
+    val dragStepPx = with(density) { 34.dp.toPx() } // Angenehm schnell & präzise auf Pixel 7a
+
+    val externalIndex = candidates.indexOf(currentValue).coerceIn(0, candidates.lastIndex)
+    val scrollPos = remember(label, candidates.size) { Animatable(externalIndex.toFloat()) }
+    var isDragging by remember(label) { mutableStateOf(false) }
+    var lastEmittedIdx by remember(label, candidates.size) { mutableIntStateOf(externalIndex) }
+    var boxWidthPx by remember { mutableFloatStateOf(300f) }
+
+    val latestCandidates by rememberUpdatedState(candidates)
+    val latestOnSelect by rememberUpdatedState(onSelectValue)
+
+    // Externe Änderungen (z. B. Pfeiltasten oder Kamera-Feedback) sanft animieren, aber NIE während des Ziehens!
+    LaunchedEffect(externalIndex, label) {
+        if (!isDragging && abs(scrollPos.value - externalIndex.toFloat()) > 0.05f) {
+            lastEmittedIdx = externalIndex
+            scrollPos.animateTo(
+                targetValue = externalIndex.toFloat(),
+                animationSpec = spring(
+                    dampingRatio = Spring.DampingRatioNoBouncy,
+                    stiffness = Spring.StiffnessMediumLow,
+                ),
+            )
+        }
+    }
+
+    val borderColor by animateColorAsState(
+        targetValue = if (isDragging) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline,
+        animationSpec = tween(140),
+        label = "dialBorder",
+    )
     val accentColor = MaterialTheme.colorScheme.primary
     val accentSoft = MaterialTheme.colorScheme.primaryContainer
     val surfaceColor = MaterialTheme.colorScheme.surface
@@ -79,75 +163,194 @@ fun ExposureRotaryDial(
 
     Box(
         modifier = modifier
-            .height(56.dp)
-            .pointerInput(candidates, currentValue) {
-                detectDragGestures(
-                    onDragEnd = { dragAccum = 0f },
-                    onDragCancel = { dragAccum = 0f },
+            .height(60.dp)
+            .clip(RoundedCornerShape(14.dp))
+            .background(surfaceColor)
+            .border(1.2.dp, borderColor, RoundedCornerShape(14.dp))
+            .onSizeChanged { boxWidthPx = it.width.toFloat().coerceAtLeast(1f) }
+            .pointerInput(label, candidates.size) {
+                detectTapGestures { offset ->
+                    val relX = offset.x - (boxWidthPx / 2f)
+                    val deltaSlots = (relX / slotWidthPx).roundToInt()
+                    if (deltaSlots != 0) {
+                        val targetIdx = (scrollPos.value.roundToInt() + deltaSlots)
+                            .coerceIn(0, latestCandidates.lastIndex)
+                        lastEmittedIdx = targetIdx
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        latestOnSelect(latestCandidates[targetIdx])
+                        scope.launch {
+                            scrollPos.animateTo(
+                                targetIdx.toFloat(),
+                                spring(dampingRatio = 0.85f, stiffness = 480f),
+                            )
+                        }
+                    }
+                }
+            }
+            .pointerInput(label, candidates.size) {
+                val velocityTracker = VelocityTracker()
+                detectHorizontalDragGestures(
+                    onDragStart = {
+                        isDragging = true
+                        velocityTracker.resetTracking()
+                        scope.launch { scrollPos.stop() }
+                    },
+                    onDragCancel = {
+                        isDragging = false
+                        val snapIdx = scrollPos.value.roundToInt().coerceIn(0, latestCandidates.lastIndex)
+                        scope.launch {
+                            scrollPos.animateTo(
+                                snapIdx.toFloat(),
+                                spring(dampingRatio = 0.84f, stiffness = 460f),
+                            )
+                        }
+                    },
+                    onDragEnd = {
+                        val vx = velocityTracker.calculateVelocity().x
+                        // Sanfte Trägheit bei schnellem Wischen (bis zu ±6 Stufen pro Schwung)
+                        val momentumSteps = ((-vx / dragStepPx) * 0.14f).coerceIn(-6f, 6f)
+                        val targetIdx = (scrollPos.value + momentumSteps)
+                            .roundToInt()
+                            .coerceIn(0, latestCandidates.lastIndex)
+                        if (targetIdx != lastEmittedIdx) {
+                            lastEmittedIdx = targetIdx
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            latestOnSelect(latestCandidates[targetIdx])
+                        }
+                        scope.launch {
+                            scrollPos.animateTo(
+                                targetValue = targetIdx.toFloat(),
+                                animationSpec = spring(
+                                    dampingRatio = 0.82f,
+                                    stiffness = 440f,
+                                ),
+                            )
+                            isDragging = false
+                        }
+                    },
                 ) { change, dragAmount ->
                     change.consume()
-                    dragAccum -= dragAmount.x
-                    val stepPx = 38f
-                    val steps = (dragAccum / stepPx).toInt()
-                    if (steps != 0) {
-                        dragAccum -= steps * stepPx
-                        val nextIdx = (currentIndex + steps).coerceIn(0, candidates.lastIndex)
-                        if (nextIdx != currentIndex) {
-                            onSelectValue(candidates[nextIdx])
-                        }
+                    velocityTracker.addPosition(change.uptimeMillis, change.position)
+                    // Nach links wischen bewegt Skala nach links -> höherer Index (+1)
+                    val deltaIndex = -dragAmount / dragStepPx
+                    val nextPos = (scrollPos.value + deltaIndex)
+                        .coerceIn(0f, latestCandidates.lastIndex.toFloat())
+                    scope.launch { scrollPos.snapTo(nextPos) }
+                    val nearestIdx = nextPos.roundToInt().coerceIn(0, latestCandidates.lastIndex)
+                    if (nearestIdx != lastEmittedIdx) {
+                        lastEmittedIdx = nearestIdx
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        latestOnSelect(latestCandidates[nearestIdx])
                     }
                 }
             },
         contentAlignment = Alignment.Center,
     ) {
+        val pos = scrollPos.value
+
+        // Bewegliche Rändel-Skala + Mittelmarkierung
         Canvas(modifier = Modifier.fillMaxSize()) {
-            drawRect(color = surfaceColor)
             val centerX = size.width / 2f
+            val highlightHalfW = 35.dp.toPx()
+
+            // Aktives Mittelfeld
             drawRect(
-                color = accentSoft.copy(alpha = 0.72f),
-                topLeft = Offset(centerX - 36.dp.toPx(), 0f),
-                size = Size(72.dp.toPx(), size.height),
+                color = accentSoft.copy(alpha = if (isDragging) 0.9f else 0.72f),
+                topLeft = Offset(centerX - highlightHalfW, 0f),
+                size = Size(highlightHalfW * 2f, size.height),
             )
-            // Knurled horizontal ruler ticks
-            val spacing = 18.dp.toPx()
-            val count = (size.width / spacing).toInt() + 2
-            for (i in -count / 2..count / 2) {
-                val x = centerX + i * spacing
-                val major = i % 4 == 0
+
+            // Gleitende Skalenstriche (4 Unterteilungen pro Stufe)
+            val subTicks = 4
+            val subSpacing = slotWidthPx / subTicks
+            val visibleSlots = ((size.width / slotWidthPx) / 2f).toInt() + 2
+            val minSlot = (pos.toInt() - visibleSlots).coerceAtLeast(0)
+            val maxSlot = (pos.toInt() + visibleSlots).coerceAtMost(candidates.lastIndex)
+
+            for (slot in minSlot..maxSlot) {
+                val baseOffsetX = centerX + (slot - pos) * slotWidthPx
+                val isNearest = abs(slot - pos) < 0.35f
                 drawLine(
-                    color = if (i == 0) accentColor else mutedColor.copy(alpha = 0.45f),
-                    start = Offset(x, 4f),
-                    end = Offset(x, if (major) 20f else 12f),
-                    strokeWidth = if (major) 2.5f else 1.5f,
+                    color = if (isNearest) accentColor else mutedColor.copy(alpha = 0.5f),
+                    start = Offset(baseOffsetX, 3.dp.toPx()),
+                    end = Offset(baseOffsetX, if (isNearest) 13.dp.toPx() else 9.dp.toPx()),
+                    strokeWidth = if (isNearest) 2.2.dp.toPx() else 1.4.dp.toPx(),
                     cap = StrokeCap.Round,
                 )
+                if (slot < candidates.lastIndex) {
+                    for (sub in 1 until subTicks) {
+                        val subX = baseOffsetX + sub * subSpacing
+                        if (subX in 0f..size.width) {
+                            drawLine(
+                                color = mutedColor.copy(alpha = 0.28f),
+                                start = Offset(subX, 3.dp.toPx()),
+                                end = Offset(subX, 7.dp.toPx()),
+                                strokeWidth = 1.dp.toPx(),
+                                cap = StrokeCap.Round,
+                            )
+                        }
+                    }
+                }
             }
-            // Fixed central dark-sage indicator needle
+
+            // Feste salbeigrüne Zeigernadel oben & unten
             drawLine(
                 color = accentColor,
                 start = Offset(centerX, 0f),
-                end = Offset(centerX, 16.dp.toPx()),
-                strokeWidth = 4f,
+                end = Offset(centerX, 11.dp.toPx()),
+                strokeWidth = 3.dp.toPx(),
+                cap = StrokeCap.Round,
             )
-            drawRect(color = borderColor, style = Stroke(width = 2f))
+            drawLine(
+                color = accentColor,
+                start = Offset(centerX, size.height - 8.dp.toPx()),
+                end = Offset(centerX, size.height),
+                strokeWidth = 2.5.dp.toPx(),
+                cap = StrokeCap.Round,
+            )
         }
 
-        Row(
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp),
-            horizontalArrangement = Arrangement.SpaceEvenly,
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            val prevText = candidates.getOrNull(currentIndex - 1)?.let(formatValue).orEmpty()
-            val nextText = candidates.getOrNull(currentIndex + 1)?.let(formatValue).orEmpty()
-            Text(prevText, style = TelemetryTextStyle, color = mutedColor)
-            Text(
-                text = formatValue(currentValue),
-                style = TelemetryTextStyle,
-                color = accentColor,
-                fontWeight = FontWeight.Bold,
-            )
-            Text(nextText, style = TelemetryTextStyle, color = mutedColor)
+        // Flüssig gleitende Werte-Labels direkt synchron zur Scroll-Position
+        val centerIdx = pos.roundToInt().coerceIn(0, candidates.lastIndex)
+        val startIdx = (centerIdx - 3).coerceAtLeast(0)
+        val endIdx = (centerIdx + 3).coerceAtMost(candidates.lastIndex)
+
+        Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+            for (idx in startIdx..endIdx) {
+                val offsetPx = ((idx - pos) * slotWidthPx).roundToInt()
+                val dist = abs(idx - pos)
+                val alpha = (1f - dist * 0.34f).coerceIn(0.18f, 1f)
+                val isCenter = dist < 0.45f
+                Text(
+                    text = formatValue(candidates[idx]),
+                    style = TelemetryTextStyle,
+                    fontSize = if (isCenter) 15.sp else 12.sp,
+                    fontWeight = if (isCenter) FontWeight.Bold else FontWeight.Medium,
+                    color = if (isCenter) accentColor else mutedColor.copy(alpha = alpha),
+                    maxLines = 1,
+                    softWrap = false,
+                    modifier = Modifier
+                        .offset { IntOffset(offsetPx, 4) }
+                        .padding(top = 6.dp),
+                )
+            }
         }
+
+        // Sanfte Rand-Ausblendung links/rechts für hochwertigen Skalen-Look
+        Box(
+            modifier = Modifier
+                .align(Alignment.CenterStart)
+                .fillMaxHeight()
+                .width(26.dp)
+                .background(Brush.horizontalGradient(listOf(surfaceColor, Color.Transparent)))
+        )
+        Box(
+            modifier = Modifier
+                .align(Alignment.CenterEnd)
+                .fillMaxHeight()
+                .width(26.dp)
+                .background(Brush.horizontalGradient(listOf(Color.Transparent, surfaceColor)))
+        )
     }
 }
 
@@ -173,211 +376,642 @@ private fun CachedPhotoImage(
             modifier = modifier,
         )
     } else {
-        Box(modifier = modifier, contentAlignment = Alignment.Center) {
-            Text("Vorschau nicht verfügbar", color = Color.White, fontSize = 12.sp)
+        Box(modifier = modifier.background(Color(0xFF1A1E1C)), contentAlignment = Alignment.Center) {
+            Text("Vorschau lädt…", color = Color.White.copy(alpha = 0.7f), fontSize = 12.sp)
         }
     }
 }
 
 /**
- * Galerie-Ansicht mit 4 umschaltbaren Visualisierungsoptionen:
- * Gitter | Vorschau (mit Filmstreifen) | Einzel (Vollbild) | Liste
+ * Galerie-Ansicht mit 4 Modi (Gitter | Vorschau | Einzel | Liste) +
+ * Long-Press Mehrfachauswahl (lange auf ein Bild drücken -> mehrere antippen -> gesammelt HQ speichern, teilen oder löschen).
  */
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun GalleryBrowserSheet(
     photos: List<CachedPhoto>,
     viewMode: GalleryViewMode,
     onChangeViewMode: (GalleryViewMode) -> Unit,
     onSaveHq: (CachedPhoto) -> Unit,
+    onSaveMultipleHq: (List<CachedPhoto>) -> Unit,
+    onShareMultiple: (List<CachedPhoto>) -> Unit,
     onDeletePhoto: (String) -> Unit,
+    onDeleteMultiple: (Set<String>) -> Unit,
     onClose: () -> Unit,
 ) {
+    val haptic = LocalHapticFeedback.current
     var selectedId by remember(photos) { mutableStateOf(photos.firstOrNull()?.id) }
+    var multiSelectedIds by remember { mutableStateOf<Set<String>>(emptySet()) }
+    val selectionMode = multiSelectedIds.isNotEmpty()
     val activePhoto = photos.firstOrNull { it.id == selectedId } ?: photos.firstOrNull()
 
+    // Bereinige gelöschte IDs aus Auswahl
+    LaunchedEffect(photos) {
+        val validIds = photos.map { it.id }.toSet()
+        multiSelectedIds = multiSelectedIds.intersect(validIds)
+    }
+
+    // Zurück-Button beendet zuerst die Mehrfachauswahl, danach die Galerie
+    BackHandler(enabled = true) {
+        if (selectionMode) {
+            multiSelectedIds = emptySet()
+        } else {
+            onClose()
+        }
+    }
+
+    fun toggleSelect(photoId: String) {
+        multiSelectedIds = if (photoId in multiSelectedIds) {
+            multiSelectedIds - photoId
+        } else {
+            multiSelectedIds + photoId
+        }
+    }
+
+    fun startLongPressSelect(photoId: String) {
+        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+        multiSelectedIds = multiSelectedIds + photoId
+    }
+
     Surface(
-        modifier = Modifier.fillMaxSize(),
+        modifier = Modifier
+            .fillMaxSize()
+            .systemBarsPadding()
+            .displayCutoutPadding(),
         color = MaterialTheme.colorScheme.background,
     ) {
-        Column(modifier = Modifier.fillMaxSize().padding(12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
+        Box(modifier = Modifier.fillMaxSize()) {
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                Text("Galerie (${photos.size}/25)", fontWeight = FontWeight.Bold, fontSize = 16.sp)
-                OutlinedButton(onClick = onClose, modifier = Modifier.heightIn(min = 44.dp)) {
-                    Text("Schließen", fontSize = 12.sp)
-                }
-            }
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                GalleryViewMode.entries.forEach { mode ->
-                    val active = mode == viewMode
-                    OutlinedButton(
-                        onClick = { onChangeViewMode(mode) },
-                        modifier = Modifier.weight(1f).heightIn(min = 44.dp),
-                        colors = ButtonDefaults.outlinedButtonColors(
-                            containerColor = if (active) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surface,
-                            contentColor = if (active) Color.White else MaterialTheme.colorScheme.onSurface,
-                        ),
-                        contentPadding = PaddingValues(horizontal = 6.dp),
-                    ) {
-                        Text(mode.label, fontSize = 12.sp, maxLines = 1)
+                // Header: Wechselt animiert zwischen Normalmodus & Mehrfachauswahl-Leiste
+                AnimatedContent(targetState = selectionMode, label = "galleryHeader") { inSelect ->
+                    if (inSelect) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(MaterialTheme.colorScheme.primaryContainer)
+                                .padding(horizontal = 12.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            IconButton(
+                                onClick = { multiSelectedIds = emptySet() },
+                                modifier = Modifier.size(40.dp),
+                            ) {
+                                Icon(
+                                    Icons.Rounded.Close,
+                                    contentDescription = "Auswahl aufheben",
+                                    tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                                )
+                            }
+                            Text(
+                                text = "${multiSelectedIds.size} ausgewählt",
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 15.sp,
+                                color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                modifier = Modifier.weight(1f),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            OutlinedButton(
+                                onClick = {
+                                    multiSelectedIds = if (multiSelectedIds.size == photos.size) {
+                                        emptySet()
+                                    } else {
+                                        photos.map { it.id }.toSet()
+                                    }
+                                },
+                                modifier = Modifier.heightIn(min = 40.dp),
+                                contentPadding = PaddingValues(horizontal = 10.dp),
+                            ) {
+                                Icon(Icons.Rounded.SelectAll, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text(
+                                    if (multiSelectedIds.size == photos.size) "Keine" else "Alle",
+                                    fontSize = 12.sp,
+                                    maxLines = 1,
+                                )
+                            }
+                        }
+                    } else {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Galerie (${photos.size}/25)",
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 17.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                Text(
+                                    text = "Lange drücken für Mehrfachauswahl",
+                                    fontSize = 11.sp,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            if (photos.isNotEmpty()) {
+                                OutlinedButton(
+                                    onClick = { multiSelectedIds = setOf(photos.first().id) },
+                                    modifier = Modifier.heightIn(min = 42.dp),
+                                    contentPadding = PaddingValues(horizontal = 10.dp),
+                                ) {
+                                    Icon(Icons.Rounded.SelectAll, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(4.dp))
+                                    Text("Auswahl", fontSize = 12.sp, maxLines = 1, softWrap = false)
+                                }
+                            }
+                            OutlinedButton(
+                                onClick = onClose,
+                                modifier = Modifier.heightIn(min = 42.dp),
+                                contentPadding = PaddingValues(horizontal = 12.dp),
+                            ) {
+                                Icon(Icons.Rounded.Close, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("Fertig", fontSize = 12.sp, maxLines = 1, softWrap = false)
+                            }
+                        }
                     }
                 }
-            }
 
-            if (photos.isEmpty()) {
-                Box(modifier = Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
-                    Text(
-                        text = "Noch keine Fotos im Cache. Löse per „Foto“ oder direkt an der ILCE-6600 aus.",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
+                // Segmented View Switcher
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(MaterialTheme.colorScheme.surface)
+                        .border(1.dp, MaterialTheme.colorScheme.outline, RoundedCornerShape(12.dp))
+                        .padding(4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    GalleryViewMode.entries.forEach { mode ->
+                        val active = mode == viewMode
+                        val bg by animateColorAsState(
+                            if (active) MaterialTheme.colorScheme.primary else Color.Transparent,
+                            tween(150),
+                            label = "tabBg",
+                        )
+                        val fg by animateColorAsState(
+                            if (active) Color.White else MaterialTheme.colorScheme.onSurface,
+                            tween(150),
+                            label = "tabFg",
+                        )
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(38.dp)
+                                .clip(RoundedCornerShape(9.dp))
+                                .background(bg)
+                                .combinedClickable(
+                                    onClick = { onChangeViewMode(mode) },
+                                ),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = mode.label,
+                                fontSize = 12.sp,
+                                fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
+                                color = fg,
+                                maxLines = 1,
+                                softWrap = false,
+                            )
+                        }
+                    }
                 }
-                return@Column
-            }
 
-            when (viewMode) {
-                GalleryViewMode.GRID -> {
-                    LazyVerticalGrid(
-                        columns = GridCells.Adaptive(minSize = 170.dp),
-                        verticalArrangement = Arrangement.spacedBy(10.dp),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                        modifier = Modifier.weight(1f),
-                    ) {
-                        items(photos, key = { it.id }) { photo ->
-                            Surface(
-                                shape = RoundedCornerShape(12.dp),
-                                color = MaterialTheme.colorScheme.surface,
-                            ) {
-                                Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                    CachedPhotoImage(
-                                        file = photo.thumbFile,
-                                        contentDescription = photo.filename,
-                                        contentScale = ContentScale.Crop,
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .aspectRatio(1.5f)
-                                            .clip(RoundedCornerShape(8.dp)),
-                                    )
-                                    Text(photo.filename, fontWeight = FontWeight.SemiBold, fontSize = 12.sp)
-                                    Text(
-                                        "${photo.shutterSpeed} · F${photo.fNumber} · ISO ${photo.iso} · ${photo.ev} EV",
-                                        style = TelemetryTextStyle,
-                                    )
-                                    Button(
-                                        onClick = { onSaveHq(photo) },
-                                        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
-                                    ) { Text(if (photo.savedToMediaStore) "Gespeichert" else "HQ speichern") }
+                if (photos.isEmpty()) {
+                    Box(modifier = Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
+                        Text(
+                            text = "Noch keine Fotos im Cache. Löse per „Foto“ oder direkt an der ILCE-6600 aus.",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    return@Column
+                }
+
+                val bottomPad = if (selectionMode) 82.dp else 4.dp
+
+                when (viewMode) {
+                    GalleryViewMode.GRID -> {
+                        LazyVerticalGrid(
+                            columns = GridCells.Adaptive(minSize = 156.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            contentPadding = PaddingValues(bottom = bottomPad),
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            items(photos, key = { it.id }) { photo ->
+                                val isSelected = photo.id in multiSelectedIds
+                                val scale by animateFloatAsState(
+                                    if (isSelected) 0.96f else 1f,
+                                    spring(dampingRatio = 0.78f, stiffness = 500f),
+                                    label = "tileScale",
+                                )
+                                val borderCol by animateColorAsState(
+                                    if (isSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline,
+                                    tween(140),
+                                    label = "tileBorder",
+                                )
+                                Surface(
+                                    shape = RoundedCornerShape(14.dp),
+                                    color = MaterialTheme.colorScheme.surface,
+                                    modifier = Modifier
+                                        .scale(scale)
+                                        .border(
+                                            width = if (isSelected) 2.5.dp else 1.dp,
+                                            color = borderCol,
+                                            shape = RoundedCornerShape(14.dp),
+                                        )
+                                        .clip(RoundedCornerShape(14.dp))
+                                        .combinedClickable(
+                                            onClick = {
+                                                if (selectionMode) {
+                                                    toggleSelect(photo.id)
+                                                } else {
+                                                    selectedId = photo.id
+                                                    onChangeViewMode(GalleryViewMode.SINGLE)
+                                                }
+                                            },
+                                            onLongClick = { startLongPressSelect(photo.id) },
+                                        ),
+                                ) {
+                                    Column(
+                                        modifier = Modifier.padding(8.dp),
+                                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                                    ) {
+                                        Box(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .aspectRatio(1.5f)
+                                                .clip(RoundedCornerShape(10.dp)),
+                                        ) {
+                                            CachedPhotoImage(
+                                                file = photo.thumbFile,
+                                                contentDescription = photo.filename,
+                                                contentScale = ContentScale.Crop,
+                                                modifier = Modifier.fillMaxSize(),
+                                            )
+                                            if (selectionMode || photo.savedToMediaStore) {
+                                                Box(
+                                                    modifier = Modifier
+                                                        .align(Alignment.TopEnd)
+                                                        .padding(6.dp)
+                                                        .size(26.dp)
+                                                        .clip(CircleShape)
+                                                        .background(
+                                                            when {
+                                                                isSelected -> MaterialTheme.colorScheme.primary
+                                                                selectionMode -> Color.Black.copy(alpha = 0.45f)
+                                                                else -> MaterialTheme.colorScheme.primary.copy(alpha = 0.88f)
+                                                            }
+                                                        )
+                                                        .border(1.5.dp, Color.White, CircleShape),
+                                                    contentAlignment = Alignment.Center,
+                                                ) {
+                                                    if (isSelected || (!selectionMode && photo.savedToMediaStore)) {
+                                                        Icon(
+                                                            Icons.Rounded.Check,
+                                                            contentDescription = null,
+                                                            tint = Color.White,
+                                                            modifier = Modifier.size(16.dp),
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        Text(
+                                            text = photo.filename,
+                                            fontWeight = FontWeight.SemiBold,
+                                            fontSize = 11.sp,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                        Text(
+                                            text = "${photo.shutterSpeed} · F${photo.fNumber} · ISO ${photo.iso}",
+                                            style = TelemetryTextStyle,
+                                            fontSize = 11.sp,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                        if (!selectionMode) {
+                                            Button(
+                                                onClick = { onSaveHq(photo) },
+                                                modifier = Modifier.fillMaxWidth().heightIn(min = 42.dp),
+                                                shape = RoundedCornerShape(10.dp),
+                                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                                            ) {
+                                                Icon(
+                                                    if (photo.savedToMediaStore) Icons.Rounded.CheckCircle else Icons.Rounded.Download,
+                                                    contentDescription = null,
+                                                    modifier = Modifier.size(15.dp),
+                                                )
+                                                Spacer(Modifier.width(5.dp))
+                                                Text(
+                                                    if (photo.savedToMediaStore) "Gespeichert" else "HQ speichern",
+                                                    fontSize = 11.sp,
+                                                    maxLines = 1,
+                                                    softWrap = false,
+                                                )
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
                     }
-                }
-                GalleryViewMode.PREVIEW -> {
-                    if (activePhoto != null) {
-                        Surface(
-                            modifier = Modifier.weight(1f).fillMaxWidth(),
-                            shape = RoundedCornerShape(12.dp),
-                            color = Color.Black,
-                        ) {
-                            CachedPhotoImage(
-                                file = activePhoto.previewFile,
-                                contentDescription = activePhoto.filename,
-                                contentScale = ContentScale.Fit,
-                                modifier = Modifier.fillMaxSize(),
-                            )
-                        }
-                        Text(
-                            text = "${activePhoto.filename} · ${activePhoto.shutterSpeed} · F${activePhoto.fNumber} · ISO ${activePhoto.iso} · ${activePhoto.width}×${activePhoto.height}",
-                            style = TelemetryTextStyle,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Button(onClick = { onSaveHq(activePhoto) }, modifier = Modifier.heightIn(min = 48.dp)) {
-                                Text("HQ speichern")
-                            }
-                            OutlinedButton(onClick = { onDeletePhoto(activePhoto.id) }, modifier = Modifier.heightIn(min = 48.dp)) {
-                                Text("Löschen")
-                            }
-                        }
-                        LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            items(photos, key = { it.id }) { p ->
-                                OutlinedButton(
-                                    onClick = { selectedId = p.id },
-                                    modifier = Modifier.width(120.dp).height(54.dp),
-                                ) { Text(p.shutterSpeed, style = TelemetryTextStyle) }
-                            }
-                        }
-                    }
-                }
-                GalleryViewMode.SINGLE -> {
-                    if (activePhoto != null) {
-                        Surface(
-                            modifier = Modifier.weight(1f).fillMaxWidth(),
-                            shape = RoundedCornerShape(12.dp),
-                            color = Color.Black,
-                        ) {
-                            CachedPhotoImage(
-                                file = activePhoto.previewFile,
-                                contentDescription = activePhoto.filename,
-                                contentScale = ContentScale.Fit,
-                                modifier = Modifier.fillMaxSize(),
-                            )
-                        }
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Button(onClick = { onSaveHq(activePhoto) }, modifier = Modifier.heightIn(min = 48.dp)) {
-                                Text("HQ speichern")
-                            }
-                            OutlinedButton(onClick = { onDeletePhoto(activePhoto.id) }, modifier = Modifier.heightIn(min = 48.dp)) {
-                                Text("Löschen")
-                            }
-                        }
-                    }
-                }
-                GalleryViewMode.LIST -> {
-                    LazyColumn(
-                        verticalArrangement = Arrangement.spacedBy(8.dp),
-                        modifier = Modifier.weight(1f),
-                    ) {
-                        items(photos, key = { it.id }) { photo ->
+
+                    GalleryViewMode.PREVIEW -> {
+                        if (activePhoto != null) {
                             Surface(
-                                shape = RoundedCornerShape(12.dp),
-                                color = MaterialTheme.colorScheme.surface,
+                                modifier = Modifier.weight(1f).fillMaxWidth(),
+                                shape = RoundedCornerShape(14.dp),
+                                color = Color.Black,
                             ) {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth().padding(10.dp),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalAlignment = Alignment.CenterVertically,
+                                CachedPhotoImage(
+                                    file = activePhoto.previewFile,
+                                    contentDescription = activePhoto.filename,
+                                    contentScale = ContentScale.Fit,
+                                    modifier = Modifier.fillMaxSize(),
+                                )
+                            }
+                            Text(
+                                text = "${activePhoto.filename} · ${activePhoto.shutterSpeed} · F${activePhoto.fNumber} · ISO ${activePhoto.iso} · ${activePhoto.width}×${activePhoto.height}",
+                                style = TelemetryTextStyle,
+                                fontSize = 12.sp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Button(
+                                    onClick = { onSaveHq(activePhoto) },
+                                    modifier = Modifier.weight(1f).heightIn(min = 46.dp),
+                                    shape = RoundedCornerShape(12.dp),
+                                ) {
+                                    Icon(Icons.Rounded.Download, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(6.dp))
+                                    Text(if (activePhoto.savedToMediaStore) "Erneut speichern" else "HQ speichern", maxLines = 1)
+                                }
+                                OutlinedButton(
+                                    onClick = { onShareMultiple(listOf(activePhoto)) },
+                                    modifier = Modifier.heightIn(min = 46.dp),
+                                    shape = RoundedCornerShape(12.dp),
+                                ) {
+                                    Icon(Icons.Rounded.Share, contentDescription = "Teilen", modifier = Modifier.size(16.dp))
+                                }
+                                OutlinedButton(
+                                    onClick = { onDeletePhoto(activePhoto.id) },
+                                    modifier = Modifier.heightIn(min = 46.dp),
+                                    shape = RoundedCornerShape(12.dp),
+                                ) {
+                                    Icon(Icons.Rounded.Delete, contentDescription = "Löschen", modifier = Modifier.size(16.dp))
+                                }
+                            }
+                            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                items(photos, key = { it.id }) { p ->
+                                    val active = p.id == activePhoto.id
+                                    Box(
+                                        modifier = Modifier
+                                            .width(86.dp)
+                                            .height(58.dp)
+                                            .clip(RoundedCornerShape(10.dp))
+                                            .border(
+                                                if (active) 2.5.dp else 1.dp,
+                                                if (active) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline,
+                                                RoundedCornerShape(10.dp),
+                                            )
+                                            .combinedClickable(
+                                                onClick = { selectedId = p.id },
+                                                onLongClick = { startLongPressSelect(p.id) },
+                                            ),
+                                    ) {
+                                        CachedPhotoImage(
+                                            file = p.thumbFile,
+                                            contentDescription = p.filename,
+                                            contentScale = ContentScale.Crop,
+                                            modifier = Modifier.fillMaxSize(),
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    GalleryViewMode.SINGLE -> {
+                        if (activePhoto != null) {
+                            Surface(
+                                modifier = Modifier.weight(1f).fillMaxWidth(),
+                                shape = RoundedCornerShape(14.dp),
+                                color = Color.Black,
+                            ) {
+                                CachedPhotoImage(
+                                    file = activePhoto.previewFile,
+                                    contentDescription = activePhoto.filename,
+                                    contentScale = ContentScale.Fit,
+                                    modifier = Modifier.fillMaxSize(),
+                                )
+                            }
+                            Text(
+                                text = "${activePhoto.filename} · ${activePhoto.shutterSpeed} · F${activePhoto.fNumber} · ISO ${activePhoto.iso}",
+                                style = TelemetryTextStyle,
+                                fontSize = 12.sp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Button(
+                                    onClick = { onSaveHq(activePhoto) },
+                                    modifier = Modifier.weight(1f).heightIn(min = 48.dp),
+                                    shape = RoundedCornerShape(12.dp),
+                                ) {
+                                    Icon(Icons.Rounded.Download, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(6.dp))
+                                    Text(if (activePhoto.savedToMediaStore) "Gespeichert" else "HQ speichern", maxLines = 1)
+                                }
+                                OutlinedButton(
+                                    onClick = { onShareMultiple(listOf(activePhoto)) },
+                                    modifier = Modifier.heightIn(min = 48.dp),
+                                    shape = RoundedCornerShape(12.dp),
+                                ) {
+                                    Icon(Icons.Rounded.Share, contentDescription = "Teilen", modifier = Modifier.size(18.dp))
+                                }
+                                OutlinedButton(
+                                    onClick = { onDeletePhoto(activePhoto.id) },
+                                    modifier = Modifier.heightIn(min = 48.dp),
+                                    shape = RoundedCornerShape(12.dp),
+                                ) {
+                                    Icon(Icons.Rounded.Delete, contentDescription = "Löschen", modifier = Modifier.size(18.dp))
+                                }
+                            }
+                        }
+                    }
+
+                    GalleryViewMode.LIST -> {
+                        LazyColumn(
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                            contentPadding = PaddingValues(bottom = bottomPad),
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            items(photos, key = { it.id }) { photo ->
+                                val isSelected = photo.id in multiSelectedIds
+                                Surface(
+                                    shape = RoundedCornerShape(14.dp),
+                                    color = if (isSelected) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surface,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .border(
+                                            width = if (isSelected) 2.dp else 1.dp,
+                                            color = if (isSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline,
+                                            shape = RoundedCornerShape(14.dp),
+                                        )
+                                        .clip(RoundedCornerShape(14.dp))
+                                        .combinedClickable(
+                                            onClick = {
+                                                if (selectionMode) {
+                                                    toggleSelect(photo.id)
+                                                } else {
+                                                    selectedId = photo.id
+                                                    onChangeViewMode(GalleryViewMode.SINGLE)
+                                                }
+                                            },
+                                            onLongClick = { startLongPressSelect(photo.id) },
+                                        ),
                                 ) {
                                     Row(
+                                        modifier = Modifier.fillMaxWidth().padding(10.dp),
                                         horizontalArrangement = Arrangement.spacedBy(10.dp),
                                         verticalAlignment = Alignment.CenterVertically,
                                     ) {
-                                        CachedPhotoImage(
-                                            file = photo.thumbFile,
-                                            contentDescription = photo.filename,
-                                            contentScale = ContentScale.Crop,
-                                            modifier = Modifier.size(56.dp).clip(RoundedCornerShape(8.dp)),
-                                        )
-                                        Column {
-                                            Text(photo.filename, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+                                        Box(modifier = Modifier.size(58.dp).clip(RoundedCornerShape(10.dp))) {
+                                            CachedPhotoImage(
+                                                file = photo.thumbFile,
+                                                contentDescription = photo.filename,
+                                                contentScale = ContentScale.Crop,
+                                                modifier = Modifier.fillMaxSize(),
+                                            )
+                                            if (isSelected) {
+                                                Box(
+                                                    modifier = Modifier
+                                                        .fillMaxSize()
+                                                        .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.55f)),
+                                                    contentAlignment = Alignment.Center,
+                                                ) {
+                                                    Icon(Icons.Rounded.Check, contentDescription = null, tint = Color.White)
+                                                }
+                                            }
+                                        }
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(
+                                                photo.filename,
+                                                fontWeight = FontWeight.SemiBold,
+                                                fontSize = 13.sp,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
                                             Text(
                                                 "${photo.shutterSpeed} · F${photo.fNumber} · ISO ${photo.iso} · ${photo.width}×${photo.height}",
                                                 style = TelemetryTextStyle,
+                                                fontSize = 11.sp,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
                                             )
                                         }
-                                    }
-                                    Button(onClick = { onSaveHq(photo) }, modifier = Modifier.heightIn(min = 48.dp)) {
-                                        Text("HQ")
+                                        if (!selectionMode) {
+                                            Button(
+                                                onClick = { onSaveHq(photo) },
+                                                modifier = Modifier.heightIn(min = 42.dp),
+                                                shape = RoundedCornerShape(10.dp),
+                                                contentPadding = PaddingValues(horizontal = 12.dp),
+                                            ) {
+                                                Text(if (photo.savedToMediaStore) "OK" else "HQ", fontSize = 12.sp)
+                                            }
+                                        }
                                     }
                                 }
                             }
+                        }
+                    }
+                }
+            }
+
+            // Schwebende Mehrfachauswahl-Aktionsleiste unten (Speichern / Teilen / Löschen)
+            AnimatedVisibility(
+                visible = selectionMode,
+                enter = slideInVertically { it } + fadeIn(),
+                exit = slideOutVertically { it } + fadeOut(),
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .padding(14.dp),
+            ) {
+                val chosenPhotos = photos.filter { it.id in multiSelectedIds }
+                Surface(
+                    shape = RoundedCornerShape(18.dp),
+                    color = MaterialTheme.colorScheme.surface,
+                    shadowElevation = 8.dp,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .border(1.2.dp, MaterialTheme.colorScheme.primary, RoundedCornerShape(18.dp)),
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(10.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Button(
+                            onClick = {
+                                onSaveMultipleHq(chosenPhotos)
+                                multiSelectedIds = emptySet()
+                            },
+                            modifier = Modifier.weight(1f).heightIn(min = 48.dp),
+                            shape = RoundedCornerShape(12.dp),
+                            contentPadding = PaddingValues(horizontal = 10.dp),
+                        ) {
+                            Icon(Icons.Rounded.Download, contentDescription = null, modifier = Modifier.size(17.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text(
+                                text = "${chosenPhotos.size} HQ speichern",
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 13.sp,
+                                maxLines = 1,
+                                softWrap = false,
+                            )
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                onShareMultiple(chosenPhotos)
+                                multiSelectedIds = emptySet()
+                            },
+                            modifier = Modifier.heightIn(min = 48.dp),
+                            shape = RoundedCornerShape(12.dp),
+                            contentPadding = PaddingValues(horizontal = 12.dp),
+                        ) {
+                            Icon(Icons.Rounded.Share, contentDescription = "Teilen", modifier = Modifier.size(18.dp))
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                onDeleteMultiple(multiSelectedIds)
+                                multiSelectedIds = emptySet()
+                            },
+                            modifier = Modifier.heightIn(min = 48.dp),
+                            shape = RoundedCornerShape(12.dp),
+                            colors = ButtonDefaults.outlinedButtonColors(contentColor = SignalRecRed),
+                            contentPadding = PaddingValues(horizontal = 12.dp),
+                        ) {
+                            Icon(Icons.Rounded.Delete, contentDescription = "Löschen", modifier = Modifier.size(18.dp))
                         }
                     }
                 }

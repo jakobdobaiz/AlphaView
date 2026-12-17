@@ -1,8 +1,9 @@
+import { useRef } from 'react';
 import {
+  BarChart3,
   Camera,
   EyeOff,
   FlipHorizontal2,
-  Focus,
   Grid2x2,
   Images,
   Search,
@@ -14,14 +15,12 @@ import {
   Video,
 } from 'lucide-react';
 import type { AlphaViewSettings, CameraTelemetry } from '../core/types';
-import type { WebShootMode } from './TopStatusBar';
 
-export type ActiveToolPanel = 'none' | 'exposure' | 'focus' | 'overlays';
+export type ActiveToolPanel = 'none' | 'exposure' | 'focus' | 'loupe' | 'overlays';
 
 interface ControlRailProps {
   telemetry: CameraTelemetry;
   settings: AlphaViewSettings;
-  shootMode: WebShootMode;
   activePanel: ActiveToolPanel;
   photoCount: number;
   capturingPhoto: boolean;
@@ -30,8 +29,9 @@ interface ControlRailProps {
   onSelectPanel: (panel: ActiveToolPanel) => void;
   onTogglePeaking: () => void;
   onToggleZebra: () => void;
-  onToggleLoupe: () => void;
+  onToggleHistogram: () => void;
   onToggleMirror: () => void;
+  onQuickToggleGrid: () => void;
   onOpenGallery: () => void;
   onEnterCleanMode: () => void;
   onOpenSettings: () => void;
@@ -40,7 +40,6 @@ interface ControlRailProps {
 export function ControlRail({
   telemetry,
   settings,
-  shootMode,
   activePanel,
   photoCount,
   capturingPhoto,
@@ -49,21 +48,51 @@ export function ControlRail({
   onSelectPanel,
   onTogglePeaking,
   onToggleZebra,
-  onToggleLoupe,
+  onToggleHistogram,
   onToggleMirror,
+  onQuickToggleGrid,
   onOpenGallery,
   onEnterCleanMode,
   onOpenSettings,
 }: ControlRailProps) {
   const anyOverlayActive = Object.values(settings.overlays).some(Boolean);
-  const borderClass =
-    settings.railSide === 'left' ? 'md:border-r' : 'md:border-l';
-  const isVideoPrimary = shootMode === 'movie' || telemetry.isRecording;
+  const borderClass = settings.railSide === 'left' ? 'md:border-r' : 'md:border-l';
+  const isVideoPrimary = telemetry.shootMode === 'movie' || telemetry.isRecording;
+
+  // Long-press handling on Grid icon: short tap toggles grid; long-press (420ms) opens OverlayPanel
+  const gridPressTimerRef = useRef<number | null>(null);
+  const gridLongPressedRef = useRef(false);
+
+  const handleGridPointerDown = () => {
+    gridLongPressedRef.current = false;
+    if (gridPressTimerRef.current !== null) {
+      window.clearTimeout(gridPressTimerRef.current);
+    }
+    gridPressTimerRef.current = window.setTimeout(() => {
+      gridLongPressedRef.current = true;
+      onSelectPanel(activePanel === 'overlays' ? 'none' : 'overlays');
+    }, 420);
+  };
+
+  const handleGridPointerUpOrCancel = () => {
+    if (gridPressTimerRef.current !== null) {
+      window.clearTimeout(gridPressTimerRef.current);
+      gridPressTimerRef.current = null;
+    }
+  };
+
+  const handleGridClick = () => {
+    if (gridLongPressedRef.current) {
+      gridLongPressedRef.current = false;
+      return;
+    }
+    onQuickToggleGrid();
+  };
 
   const tileStyle = (active: boolean, isRedAccent = false): React.CSSProperties => ({
     backgroundColor: active
       ? isRedAccent
-        ? 'rgba(217, 48, 37, 0.12)'
+        ? 'rgba(217, 48, 37, 0.14)'
         : 'var(--av-accent-soft)'
       : 'var(--av-surface)',
     borderColor: active
@@ -78,154 +107,164 @@ export function ControlRail({
       : 'var(--av-text)',
   });
 
+  const renderPrimaryShutter = (testId: string, sizeClass: string) => (
+    <button
+      type="button"
+      onClick={isVideoPrimary ? onToggleRec : onTakePhoto}
+      disabled={!telemetry.connected || (!isVideoPrimary && capturingPhoto)}
+      data-testid={testId}
+      aria-label={
+        isVideoPrimary
+          ? telemetry.isRecording
+            ? 'Videoaufnahme stoppen'
+            : 'Videoaufnahme starten'
+          : 'Foto auslösen'
+      }
+      className={`${sizeClass} rounded-full p-1 border-[3px] flex items-center justify-center transition-transform duration-150 active:scale-90 disabled:opacity-45 shrink-0`}
+      style={{
+        borderColor: isVideoPrimary ? 'var(--av-rec)' : 'var(--av-accent)',
+      }}
+    >
+      <span
+        className="w-full h-full rounded-full flex items-center justify-center text-white transition-colors duration-150"
+        style={{
+          backgroundColor: isVideoPrimary ? 'var(--av-rec)' : 'var(--av-accent)',
+        }}
+      >
+        {telemetry.isRecording ? (
+          <Square className="w-5 h-5 fill-current" aria-hidden="true" />
+        ) : isVideoPrimary ? (
+          <Video className="w-5 h-5" aria-hidden="true" />
+        ) : (
+          <Camera className="w-5 h-5" aria-hidden="true" />
+        )}
+      </span>
+    </button>
+  );
+
   return (
     <>
-      {/* LANDSCAPE / DESKTOP: Narrow 2-column non-scrolling Control-Rail */}
+      {/* LANDSCAPE / DESKTOP: Sleek Icon-Only 2-Column Control Rail */}
       <aside
         aria-label="Kamera-Steuerungsleiste"
-        className={`hidden md:flex flex-col justify-between w-[184px] lg:w-[200px] shrink-0 p-2.5 gap-2 overflow-hidden ${borderClass}`}
+        className={`hidden md:flex flex-col items-center justify-between w-[112px] shrink-0 p-2.5 gap-2.5 overflow-hidden ${borderClass}`}
         style={{
           backgroundColor: 'var(--av-bg)',
           borderColor: 'var(--av-border)',
         }}
       >
-        {/* Primary Capture Actions: REC (Signal Red ONLY when active) + Shutter */}
-        <div className="grid grid-cols-2 gap-2 shrink-0">
-          <button
-            type="button"
-            onClick={onToggleRec}
-            disabled={!telemetry.connected}
-            data-testid="rec-button"
-            aria-pressed={telemetry.isRecording}
-            aria-label={telemetry.isRecording ? 'Videoaufnahme stoppen' : 'Videoaufnahme starten'}
-            className="min-h-[56px] rounded-xl border flex flex-col items-center justify-center gap-0.5 font-semibold text-xs transition-all duration-150 active:scale-[0.96] disabled:opacity-45 whitespace-nowrap"
-            style={
-              telemetry.isRecording
-                ? {
-                    backgroundColor: 'var(--av-rec)',
-                    borderColor: 'var(--av-rec)',
-                    color: '#ffffff',
-                  }
-                : {
-                    backgroundColor: 'var(--av-surface)',
-                    borderColor: 'var(--av-border)',
-                    color: 'var(--av-text)',
-                  }
-            }
-          >
-            {telemetry.isRecording ? (
-              <Square className="w-4 h-4 fill-current" aria-hidden="true" />
-            ) : (
-              <Video className="w-4 h-4" aria-hidden="true" />
-            )}
-            <span>{telemetry.isRecording ? 'STOPP' : 'REC'}</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={onTakePhoto}
-            disabled={!telemetry.connected || capturingPhoto}
-            data-testid="shutter-button"
-            aria-label="Foto auslösen"
-            className="min-h-[56px] rounded-xl border flex flex-col items-center justify-center gap-0.5 font-semibold text-xs transition-all duration-150 active:scale-[0.96] disabled:opacity-45 whitespace-nowrap"
-            style={{
-              backgroundColor: 'var(--av-accent)',
-              borderColor: 'var(--av-accent)',
-              color: 'var(--av-accent-fg)',
-            }}
-          >
-            <Camera className="w-4 h-4" aria-hidden="true" />
-            <span>{capturingPhoto ? 'Lädt…' : 'Foto'}</span>
-          </button>
+        {/* Top Primary Shutter / REC */}
+        <div className="flex flex-col items-center gap-2 shrink-0 pt-0.5">
+          {renderPrimaryShutter('shutter-button', 'w-[58px] h-[58px]')}
         </div>
 
-        {/* 2-Column Tactile Monitor & Control Grid */}
+        {/* Icon-Only Tool Grid */}
         <div
-          className="grid grid-cols-2 grid-rows-4 gap-2 flex-1 py-1 border-y"
+          className="grid grid-cols-2 gap-2 w-full py-2 border-y"
           style={{ borderColor: 'var(--av-border)' }}
         >
           <button
             type="button"
             onClick={() => onSelectPanel(activePanel === 'exposure' ? 'none' : 'exposure')}
             aria-pressed={activePanel === 'exposure'}
+            aria-label="Belichtung"
+            title="Belichtung"
             data-testid="rail-exposure-btn"
-            className="min-h-[50px] px-2 rounded-xl border flex flex-col items-center justify-center gap-1 text-xs font-medium transition-all duration-150 active:scale-[0.97] whitespace-nowrap"
+            className="h-[44px] rounded-xl border flex items-center justify-center transition-all duration-150 active:scale-95"
             style={tileStyle(activePanel === 'exposure')}
           >
-            <SlidersHorizontal className="w-4 h-4" aria-hidden="true" />
-            <span>Belicht.</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => onSelectPanel(activePanel === 'focus' ? 'none' : 'focus')}
-            aria-pressed={activePanel === 'focus'}
-            data-testid="rail-focus-btn"
-            className="min-h-[50px] px-2 rounded-xl border flex flex-col items-center justify-center gap-1 text-xs font-medium transition-all duration-150 active:scale-[0.97] whitespace-nowrap"
-            style={tileStyle(activePanel === 'focus')}
-          >
-            <Focus className="w-4 h-4" aria-hidden="true" />
-            <span>Fokus</span>
+            <SlidersHorizontal className="w-[18px] h-[18px]" aria-hidden="true" />
           </button>
 
           <button
             type="button"
             onClick={onTogglePeaking}
             aria-pressed={settings.peakingEnabled}
+            aria-label="Schärfe-Peaking"
+            title="Schärfe-Peaking"
             data-testid="rail-peaking-btn"
-            className="min-h-[50px] px-2 rounded-xl border flex flex-col items-center justify-center gap-1 text-xs font-medium transition-all duration-150 active:scale-[0.97] whitespace-nowrap"
+            className="h-[44px] rounded-xl border flex items-center justify-center transition-all duration-150 active:scale-95"
             style={tileStyle(settings.peakingEnabled, true)}
           >
-            <Sparkles className="w-4 h-4" aria-hidden="true" />
-            <span>Schärfe</span>
+            <Sparkles className="w-[18px] h-[18px]" aria-hidden="true" />
           </button>
 
           <button
             type="button"
             onClick={onToggleZebra}
             aria-pressed={settings.zebraEnabled}
+            aria-label="Dual-Zebra (Hell & Dunkel)"
+            title="Dual-Zebra (Hell & Dunkel)"
             data-testid="rail-zebra-btn"
-            className="min-h-[50px] px-2 rounded-xl border flex flex-col items-center justify-center gap-1 text-xs font-medium transition-all duration-150 active:scale-[0.97] whitespace-nowrap"
+            className="h-[44px] rounded-xl border flex items-center justify-center transition-all duration-150 active:scale-95"
             style={tileStyle(settings.zebraEnabled)}
           >
-            <SunMedium className="w-4 h-4" aria-hidden="true" />
-            <span>Zebra</span>
+            <SunMedium className="w-[18px] h-[18px]" aria-hidden="true" />
           </button>
 
           <button
             type="button"
-            onClick={onToggleLoupe}
-            aria-pressed={settings.loupeEnabled}
-            data-testid="rail-loupe-btn"
-            className="min-h-[50px] px-2 rounded-xl border flex flex-col items-center justify-center gap-1 text-xs font-medium transition-all duration-150 active:scale-[0.97] whitespace-nowrap"
-            style={tileStyle(settings.loupeEnabled)}
+            onClick={onToggleHistogram}
+            aria-pressed={settings.histogramEnabled}
+            aria-label="Live-Histogramm & Belichtung"
+            title="Live-Histogramm & Belichtung"
+            data-testid="rail-histogram-btn"
+            className="h-[44px] rounded-xl border flex items-center justify-center transition-all duration-150 active:scale-95"
+            style={tileStyle(settings.histogramEnabled)}
           >
-            <Search className="w-4 h-4" aria-hidden="true" />
-            <span>Lupe 2×</span>
+            <BarChart3 className="w-[18px] h-[18px]" aria-hidden="true" />
+          </button>
+
+          <button
+            type="button"
+            onClick={() => onSelectPanel(activePanel === 'loupe' ? 'none' : 'loupe')}
+            aria-pressed={settings.loupeEnabled || activePanel === 'loupe'}
+            aria-label="Lupe Zoomregler"
+            title="Lupe Zoomregler"
+            data-testid="rail-loupe-btn"
+            className="h-[44px] rounded-xl border flex items-center justify-center transition-all duration-150 active:scale-95"
+            style={tileStyle(settings.loupeEnabled || activePanel === 'loupe')}
+          >
+            <Search className="w-[18px] h-[18px]" aria-hidden="true" />
           </button>
 
           <button
             type="button"
             onClick={onToggleMirror}
             aria-pressed={settings.mirrorEnabled}
+            aria-label="Spiegeln"
+            title="Spiegeln"
             data-testid="rail-mirror-btn"
-            className="min-h-[50px] px-2 rounded-xl border flex flex-col items-center justify-center gap-1 text-xs font-medium transition-all duration-150 active:scale-[0.97] whitespace-nowrap"
+            className="h-[44px] rounded-xl border flex items-center justify-center transition-all duration-150 active:scale-95"
             style={tileStyle(settings.mirrorEnabled)}
           >
-            <FlipHorizontal2 className="w-4 h-4" aria-hidden="true" />
-            <span>Spiegel</span>
+            <FlipHorizontal2 className="w-[18px] h-[18px]" aria-hidden="true" />
           </button>
 
           <button
             type="button"
-            onClick={() => onSelectPanel(activePanel === 'overlays' ? 'none' : 'overlays')}
-            aria-pressed={activePanel === 'overlays' || anyOverlayActive}
+            onPointerDown={handleGridPointerDown}
+            onPointerUp={handleGridPointerUpOrCancel}
+            onPointerLeave={handleGridPointerUpOrCancel}
+            onPointerCancel={handleGridPointerUpOrCancel}
+            onContextMenu={(e) => {
+              e.preventDefault();
+              onSelectPanel(activePanel === 'overlays' ? 'none' : 'overlays');
+            }}
+            onClick={handleGridClick}
+            aria-pressed={anyOverlayActive || activePanel === 'overlays'}
+            aria-label="Raster umschalten, lange drücken für Überlagerungen"
+            title="Raster (lange drücken für Auswahl)"
             data-testid="rail-overlays-btn"
-            className="min-h-[50px] px-2 rounded-xl border flex flex-col items-center justify-center gap-1 text-xs font-medium transition-all duration-150 active:scale-[0.97] whitespace-nowrap"
-            style={tileStyle(activePanel === 'overlays' || anyOverlayActive)}
+            className="relative h-[44px] rounded-xl border flex items-center justify-center transition-all duration-150 active:scale-95"
+            style={tileStyle(anyOverlayActive || activePanel === 'overlays')}
           >
-            <Grid2x2 className="w-4 h-4" aria-hidden="true" />
-            <span>Raster</span>
+            <Grid2x2 className="w-[18px] h-[18px]" aria-hidden="true" />
+            <span
+              className="absolute bottom-1.5 right-1.5 w-1 h-1 rounded-full opacity-55"
+              style={{ backgroundColor: 'currentColor' }}
+              aria-hidden="true"
+            />
           </button>
 
           <button
@@ -233,41 +272,51 @@ export function ControlRail({
             onClick={onOpenGallery}
             data-testid="rail-gallery-btn"
             aria-label={`Galerie öffnen (${photoCount} Fotos)`}
-            className="min-h-[50px] px-2 rounded-xl border flex flex-col items-center justify-center gap-1 text-xs font-medium transition-all duration-150 active:scale-[0.97] whitespace-nowrap"
+            title="Galerie"
+            className="relative h-[44px] rounded-xl border flex items-center justify-center transition-all duration-150 active:scale-95"
             style={tileStyle(false)}
           >
-            <Images className="w-4 h-4" aria-hidden="true" />
-            <span>Galerie {photoCount > 0 ? `(${photoCount})` : ''}</span>
+            <Images className="w-[18px] h-[18px]" aria-hidden="true" />
+            {photoCount > 0 && (
+              <span
+                className="absolute top-1 right-1 min-w-[16px] h-[16px] px-1 rounded-full text-[9px] font-bold flex items-center justify-center text-white"
+                style={{ backgroundColor: 'var(--av-accent)' }}
+              >
+                {photoCount > 99 ? '99' : photoCount}
+              </span>
+            )}
           </button>
         </div>
 
-        {/* Bottom Utility Row: Clean Mode + Settings */}
-        <div className="grid grid-cols-2 gap-2 shrink-0">
+        {/* Bottom Utility Row: Clean + Setup */}
+        <div className="grid grid-cols-2 gap-2 w-full shrink-0">
           <button
             type="button"
             onClick={onEnterCleanMode}
             data-testid="rail-clean-btn"
-            className="min-h-[48px] px-2 rounded-xl border flex flex-col items-center justify-center gap-0.5 text-xs font-medium transition-all duration-150 active:scale-[0.97] whitespace-nowrap"
+            aria-label="UI ausblenden"
+            title="UI ausblenden"
+            className="h-[44px] rounded-xl border flex items-center justify-center transition-all duration-150 active:scale-95"
             style={tileStyle(false)}
           >
-            <EyeOff className="w-4 h-4" aria-hidden="true" />
-            <span>Clean</span>
+            <EyeOff className="w-[18px] h-[18px]" aria-hidden="true" />
           </button>
 
           <button
             type="button"
             onClick={onOpenSettings}
             data-testid="rail-settings-btn"
-            className="min-h-[48px] px-2 rounded-xl border flex flex-col items-center justify-center gap-0.5 text-xs font-medium transition-all duration-150 active:scale-[0.97] whitespace-nowrap"
+            aria-label="Einstellungen öffnen"
+            title="Einstellungen"
+            className="h-[44px] rounded-xl border flex items-center justify-center transition-all duration-150 active:scale-95"
             style={tileStyle(false)}
           >
-            <Settings className="w-4 h-4" aria-hidden="true" />
-            <span>Setup</span>
+            <Settings className="w-[18px] h-[18px]" aria-hidden="true" />
           </button>
         </div>
       </aside>
 
-      {/* PORTRAIT / MOBILE (Pixel 7a Hochformat): Symmetrical Modern Camera Bottom Dock */}
+      {/* PORTRAIT / MOBILE: Clean Icon-Only Bottom Dock (ZERO text labels below symbols!) */}
       <nav
         aria-label="Daumen-Steuerungsleiste"
         className="md:hidden shrink-0 border-t px-2.5 pt-2 pb-2.5 space-y-2"
@@ -276,73 +325,106 @@ export function ControlRail({
           borderColor: 'var(--av-border)',
         }}
       >
-        {/* Row 1: 5 Monitor Helpers (Schärfe-Rot, Zebra, Lupe 2×, Spiegel, Raster) */}
-        <div className="grid grid-cols-5 gap-1.5">
+        {/* Row 1: 6 Pure Icon Tool Buttons */}
+        <div className="grid grid-cols-6 gap-1.5">
           <button
             type="button"
             onClick={onTogglePeaking}
             aria-pressed={settings.peakingEnabled}
+            aria-label="Schärfe-Peaking"
             data-testid="portrait-peaking-btn"
-            className="min-h-[44px] rounded-xl border flex flex-col items-center justify-center gap-0.5 text-[10px] font-semibold transition-all duration-150 active:scale-[0.96] whitespace-nowrap"
+            className="h-[44px] rounded-xl border flex items-center justify-center transition-all duration-150 active:scale-95"
             style={tileStyle(settings.peakingEnabled, true)}
           >
-            <Sparkles className="w-3.5 h-3.5" aria-hidden="true" />
-            <span>Schärfe</span>
+            <Sparkles className="w-[19px] h-[19px]" aria-hidden="true" />
           </button>
+
           <button
             type="button"
             onClick={onToggleZebra}
             aria-pressed={settings.zebraEnabled}
-            className="min-h-[44px] rounded-xl border flex flex-col items-center justify-center gap-0.5 text-[10px] font-medium transition-all duration-150 active:scale-[0.96] whitespace-nowrap"
+            aria-label="Dual-Zebra (Hell & Dunkel)"
+            data-testid="portrait-zebra-btn"
+            className="h-[44px] rounded-xl border flex items-center justify-center transition-all duration-150 active:scale-95"
             style={tileStyle(settings.zebraEnabled)}
           >
-            <SunMedium className="w-3.5 h-3.5" aria-hidden="true" />
-            <span>Zebra</span>
+            <SunMedium className="w-[19px] h-[19px]" aria-hidden="true" />
           </button>
+
           <button
             type="button"
-            onClick={onToggleLoupe}
-            aria-pressed={settings.loupeEnabled}
-            className="min-h-[44px] rounded-xl border flex flex-col items-center justify-center gap-0.5 text-[10px] font-medium transition-all duration-150 active:scale-[0.96] whitespace-nowrap"
-            style={tileStyle(settings.loupeEnabled)}
+            onClick={onToggleHistogram}
+            aria-pressed={settings.histogramEnabled}
+            aria-label="Live-Histogramm & Belichtung"
+            data-testid="portrait-histogram-btn"
+            className="h-[44px] rounded-xl border flex items-center justify-center transition-all duration-150 active:scale-95"
+            style={tileStyle(settings.histogramEnabled)}
           >
-            <Search className="w-3.5 h-3.5" aria-hidden="true" />
-            <span>Lupe 2×</span>
+            <BarChart3 className="w-[19px] h-[19px]" aria-hidden="true" />
           </button>
+
+          <button
+            type="button"
+            onClick={() => onSelectPanel(activePanel === 'loupe' ? 'none' : 'loupe')}
+            aria-pressed={settings.loupeEnabled || activePanel === 'loupe'}
+            aria-label="Lupe Zoomregler öffnen"
+            data-testid="portrait-loupe-btn"
+            className="h-[44px] rounded-xl border flex items-center justify-center transition-all duration-150 active:scale-95"
+            style={tileStyle(settings.loupeEnabled || activePanel === 'loupe')}
+          >
+            <Search className="w-[19px] h-[19px]" aria-hidden="true" />
+          </button>
+
           <button
             type="button"
             onClick={onToggleMirror}
             aria-pressed={settings.mirrorEnabled}
+            aria-label="Spiegeln"
             data-testid="portrait-mirror-btn"
-            className="min-h-[44px] rounded-xl border flex flex-col items-center justify-center gap-0.5 text-[10px] font-medium transition-all duration-150 active:scale-[0.96] whitespace-nowrap"
+            className="h-[44px] rounded-xl border flex items-center justify-center transition-all duration-150 active:scale-95"
             style={tileStyle(settings.mirrorEnabled)}
           >
-            <FlipHorizontal2 className="w-3.5 h-3.5" aria-hidden="true" />
-            <span>Spiegel</span>
+            <FlipHorizontal2 className="w-[19px] h-[19px]" aria-hidden="true" />
           </button>
+
           <button
             type="button"
-            onClick={() => onSelectPanel(activePanel === 'overlays' ? 'none' : 'overlays')}
-            aria-pressed={activePanel === 'overlays' || anyOverlayActive}
-            className="min-h-[44px] rounded-xl border flex flex-col items-center justify-center gap-0.5 text-[10px] font-medium transition-all duration-150 active:scale-[0.96] whitespace-nowrap"
-            style={tileStyle(activePanel === 'overlays' || anyOverlayActive)}
+            onPointerDown={handleGridPointerDown}
+            onPointerUp={handleGridPointerUpOrCancel}
+            onPointerLeave={handleGridPointerUpOrCancel}
+            onPointerCancel={handleGridPointerUpOrCancel}
+            onContextMenu={(e) => {
+              e.preventDefault();
+              onSelectPanel(activePanel === 'overlays' ? 'none' : 'overlays');
+            }}
+            onClick={handleGridClick}
+            aria-pressed={anyOverlayActive || activePanel === 'overlays'}
+            aria-label="Raster umschalten, lange drücken für Auswahl"
+            data-testid="portrait-grid-btn"
+            className="relative h-[44px] rounded-xl border flex items-center justify-center transition-all duration-150 active:scale-95"
+            style={tileStyle(anyOverlayActive || activePanel === 'overlays')}
           >
-            <Grid2x2 className="w-3.5 h-3.5" aria-hidden="true" />
-            <span>Raster</span>
+            <Grid2x2 className="w-[19px] h-[19px]" aria-hidden="true" />
+            <span
+              className="absolute bottom-1.5 right-1.5 w-1 h-1 rounded-full opacity-55"
+              style={{ backgroundColor: 'currentColor' }}
+              aria-hidden="true"
+            />
           </button>
         </div>
 
-        {/* Row 2: Symmetrical Main Camera Bar with Central Shutter / REC Button */}
-        <div className="grid grid-cols-[1fr_1fr_auto_1fr_1fr] items-center gap-1.5">
+        {/* Row 2: Symmetrical Main Camera Bar (Icon-Only + Centered Shutter) */}
+        <div className="grid grid-cols-[1fr_1fr_auto_1fr_1fr] items-center gap-2">
           <button
             type="button"
             onClick={() => onSelectPanel(activePanel === 'exposure' ? 'none' : 'exposure')}
             aria-pressed={activePanel === 'exposure'}
-            className="min-h-[52px] rounded-xl border flex flex-col items-center justify-center gap-0.5 text-[11px] font-medium transition-all duration-150 active:scale-[0.96] whitespace-nowrap"
+            aria-label="Belichtung"
+            data-testid="portrait-exposure-btn"
+            className="h-[50px] rounded-xl border flex items-center justify-center transition-all duration-150 active:scale-95"
             style={tileStyle(activePanel === 'exposure')}
           >
-            <SlidersHorizontal className="w-4 h-4" aria-hidden="true" />
-            <span>Belicht.</span>
+            <SlidersHorizontal className="w-5 h-5" aria-hidden="true" />
           </button>
 
           <button
@@ -350,60 +432,42 @@ export function ControlRail({
             onClick={onOpenGallery}
             data-testid="portrait-gallery-btn"
             aria-label={`Galerie öffnen (${photoCount} Fotos)`}
-            className="min-h-[52px] rounded-xl border flex flex-col items-center justify-center gap-0.5 text-[11px] font-medium transition-all duration-150 active:scale-[0.96] whitespace-nowrap"
+            className="relative h-[50px] rounded-xl border flex items-center justify-center transition-all duration-150 active:scale-95"
             style={tileStyle(false)}
           >
-            <Images className="w-4 h-4" aria-hidden="true" />
-            <span>{photoCount > 0 ? `Fotos (${photoCount})` : 'Galerie'}</span>
+            <Images className="w-5 h-5" aria-hidden="true" />
+            {photoCount > 0 && (
+              <span
+                className="absolute top-1.5 right-1.5 min-w-[16px] h-[16px] px-1 rounded-full text-[9px] font-bold flex items-center justify-center text-white"
+                style={{ backgroundColor: 'var(--av-accent)' }}
+              >
+                {photoCount > 99 ? '99' : photoCount}
+              </span>
+            )}
           </button>
 
-          {/* Centered Modern Double-Ring Circular Shutter / REC Button */}
-          <button
-            type="button"
-            onClick={isVideoPrimary ? onToggleRec : onTakePhoto}
-            disabled={!telemetry.connected || (!isVideoPrimary && capturingPhoto)}
-            data-testid="portrait-primary-shutter"
-            aria-label={isVideoPrimary ? (telemetry.isRecording ? 'Aufnahme stoppen' : 'Video starten') : 'Foto auslösen'}
-            className="w-[60px] h-[60px] rounded-full p-1 border-[3px] flex items-center justify-center transition-transform duration-150 active:scale-90 disabled:opacity-45 shrink-0"
-            style={{
-              borderColor: isVideoPrimary ? 'var(--av-rec)' : 'var(--av-accent)',
-            }}
-          >
-            <span
-              className="w-full h-full rounded-full flex items-center justify-center text-white transition-colors duration-150"
-              style={{
-                backgroundColor: isVideoPrimary ? 'var(--av-rec)' : 'var(--av-accent)',
-              }}
-            >
-              {telemetry.isRecording ? (
-                <Square className="w-5 h-5 fill-current" aria-hidden="true" />
-              ) : isVideoPrimary ? (
-                <Video className="w-5 h-5" aria-hidden="true" />
-              ) : (
-                <Camera className="w-5 h-5" aria-hidden="true" />
-              )}
-            </span>
-          </button>
+          {renderPrimaryShutter('portrait-primary-shutter', 'w-[60px] h-[60px]')}
 
           <button
             type="button"
             onClick={onEnterCleanMode}
-            className="min-h-[52px] rounded-xl border flex flex-col items-center justify-center gap-0.5 text-[11px] font-medium transition-all duration-150 active:scale-[0.96] whitespace-nowrap"
+            data-testid="portrait-clean-btn"
+            aria-label="UI ausblenden"
+            className="h-[50px] rounded-xl border flex items-center justify-center transition-all duration-150 active:scale-95"
             style={tileStyle(false)}
           >
-            <EyeOff className="w-4 h-4" aria-hidden="true" />
-            <span>Clean</span>
+            <EyeOff className="w-5 h-5" aria-hidden="true" />
           </button>
 
           <button
             type="button"
             onClick={onOpenSettings}
+            data-testid="portrait-settings-btn"
             aria-label="Einstellungen öffnen"
-            className="min-h-[52px] rounded-xl border flex flex-col items-center justify-center gap-0.5 text-[11px] font-medium transition-all duration-150 active:scale-[0.96] whitespace-nowrap"
+            className="h-[50px] rounded-xl border flex items-center justify-center transition-all duration-150 active:scale-95"
             style={tileStyle(false)}
           >
-            <Settings className="w-4 h-4" aria-hidden="true" />
-            <span>Setup</span>
+            <Settings className="w-5 h-5" aria-hidden="true" />
           </button>
         </div>
       </nav>

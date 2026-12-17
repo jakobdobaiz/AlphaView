@@ -45,7 +45,11 @@ function createInitialTelemetry(kind: ActiveTransportKind): CameraTelemetry {
     connected: kind === 'demo',
     statusMessage: kind === 'demo' ? 'Demo-Generator aktiv' : 'Nicht verbunden',
     fps: kind === 'demo' ? 30 : 0,
+    wifiSignalBars: kind === 'demo' ? 4 : 0,
+    latencyMs: kind === 'demo' ? 12 : null,
     batteryPercent: 84,
+    shootMode: 'still',
+    cameraModeLabel: 'M',
     exposureMode: 'M',
     shutterSpeed: '1/125',
     fNumber: '2.8',
@@ -82,6 +86,7 @@ export class SonyWifiTransport implements CameraTransport {
   private async callRpc(method: string, params: unknown[] = []): Promise<unknown> {
     const controller = new AbortController();
     const timer = window.setTimeout(() => controller.abort(), 1600);
+    const t0 = performance.now();
     try {
       const response = await fetch(this.endpointUrl, {
         method: 'POST',
@@ -101,6 +106,12 @@ export class SonyWifiTransport implements CameraTransport {
       if (json.error) {
         throw new Error(`RPC ${json.error[0]}: ${json.error[1]}`);
       }
+      const rtt = Math.max(1, Math.round(performance.now() - t0));
+      this.telemetry.latencyMs =
+        this.telemetry.latencyMs === null
+          ? rtt
+          : Math.round(this.telemetry.latencyMs * 0.65 + rtt * 0.35);
+      this.telemetry.wifiSignalBars = rtt < 45 ? 4 : rtt < 110 ? 3 : rtt < 220 ? 2 : 1;
       return json.result;
     } finally {
       window.clearTimeout(timer);

@@ -50,7 +50,11 @@ class DemoCameraTransport(
             connected = true,
             statusText = "Demo-Generator aktiv",
             fps = 30,
+            wifiSignalBars = 4,
+            wifiRssiDbm = -48,
+            latencyMs = 12,
             batteryPercent = 84,
+            cameraModeLabel = "M",
             supportsFocusPull = true,
         )
     )
@@ -75,6 +79,10 @@ class DemoCameraTransport(
             connected = true,
             statusText = "Demo-Generator aktiv",
             fps = 30,
+            wifiSignalBars = 4,
+            wifiRssiDbm = -48,
+            latencyMs = 12,
+            cameraModeLabel = _state.value.exposureMode.code,
             supportsFocusPull = true,
         )
         onLog(LogTag.SYS, "Demo-Generator gestartet (30 FPS, Fokus-Ebene & Belichtungsphysik).", false)

@@ -3,6 +3,7 @@ package de.alphaview.monitor.data
 import android.content.Context
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.floatPreferencesKey
 import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
@@ -10,6 +11,7 @@ import de.alphaview.monitor.model.AlphaViewThemeMode
 import de.alphaview.monitor.model.OverlaySettings
 import de.alphaview.monitor.model.PeakingColor
 import de.alphaview.monitor.model.PeakingSensitivity
+import de.alphaview.monitor.model.PostviewTransferQuality
 import de.alphaview.monitor.model.RailSide
 import de.alphaview.monitor.model.TransportMode
 import de.alphaview.monitor.model.UserSettings
@@ -34,8 +36,12 @@ class SettingsRepository(private val context: Context) {
         val PEAKING_SENS = stringPreferencesKey("peaking_sens")
         val ZEBRA_ENABLED = booleanPreferencesKey("zebra_enabled")
         val ZEBRA_LEVEL = intPreferencesKey("zebra_level")
+        val ZEBRA_SHADOWS = booleanPreferencesKey("zebra_shadows")
+        val HISTOGRAM_ENABLED = booleanPreferencesKey("histogram_enabled")
         val MIRROR = booleanPreferencesKey("mirror")
         val LOUPE = booleanPreferencesKey("loupe")
+        val LOUPE_ZOOM = floatPreferencesKey("loupe_zoom")
+        val POSTVIEW_QUALITY = stringPreferencesKey("postview_quality")
         val OV_REELS = booleanPreferencesKey("ov_reels")
         val OV_PHI = booleanPreferencesKey("ov_phi")
         val OV_THIRDS = booleanPreferencesKey("ov_thirds")
@@ -63,8 +69,13 @@ class SettingsRepository(private val context: Context) {
             zebraEnabled = p[Keys.ZEBRA_ENABLED] ?: false,
             zebraLevel = ZebraLevel.entries.firstOrNull { it.percent == p[Keys.ZEBRA_LEVEL] }
                 ?: ZebraLevel.Z90,
+            zebraShadowsEnabled = p[Keys.ZEBRA_SHADOWS] ?: true,
+            histogramEnabled = p[Keys.HISTOGRAM_ENABLED] ?: false,
             mirrorEnabled = p[Keys.MIRROR] ?: false,
             loupeEnabled = p[Keys.LOUPE] ?: false,
+            loupeZoom = (p[Keys.LOUPE_ZOOM] ?: 2.0f).coerceIn(1.0f, 4.0f),
+            postviewQuality = p[Keys.POSTVIEW_QUALITY]?.let { runCatching { PostviewTransferQuality.valueOf(it) }.getOrNull() }
+                ?: PostviewTransferQuality.FAST_2M,
             overlays = OverlaySettings(
                 reels916 = p[Keys.OV_REELS] ?: false,
                 goldenRatio = p[Keys.OV_PHI] ?: false,
@@ -91,8 +102,12 @@ class SettingsRepository(private val context: Context) {
             p[Keys.PEAKING_SENS] = next.peakingSensitivity.name
             p[Keys.ZEBRA_ENABLED] = next.zebraEnabled
             p[Keys.ZEBRA_LEVEL] = next.zebraLevel.percent
+            p[Keys.ZEBRA_SHADOWS] = next.zebraShadowsEnabled
+            p[Keys.HISTOGRAM_ENABLED] = next.histogramEnabled
             p[Keys.MIRROR] = next.mirrorEnabled
             p[Keys.LOUPE] = next.loupeEnabled
+            p[Keys.LOUPE_ZOOM] = next.loupeZoom.coerceIn(1.0f, 4.0f)
+            p[Keys.POSTVIEW_QUALITY] = next.postviewQuality.name
             p[Keys.OV_REELS] = next.overlays.reels916
             p[Keys.OV_PHI] = next.overlays.goldenRatio
             p[Keys.OV_THIRDS] = next.overlays.ruleOfThirds

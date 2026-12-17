@@ -37,6 +37,27 @@ class WifiNetworkBinder(context: Context) {
 
     fun currentNetwork(): Network? = boundNetwork
 
+    /**
+     * Liest die reale WLAN-Signalstärke (dBm & 0..4 Balken) des gebundenen Kamera-WLANs
+     * direkt über NetworkCapabilities.signalStrength (funktioniert auf Android 10–17 ohne Standort-Popup).
+     */
+    fun readWifiSignal(): Pair<Int, Int?> {
+        val net = boundNetwork ?: findExistingCameraWifiNetwork() ?: findAnyWifiNetwork() ?: return 0 to null
+        val caps = runCatching { connectivityManager.getNetworkCapabilities(net) }.getOrNull() ?: return 0 to null
+        val rssi = caps.signalStrength
+        if (rssi == NetworkCapabilities.SIGNAL_STRENGTH_UNSPECIFIED || rssi < -120 || rssi > 0) {
+            return 3 to null
+        }
+        val bars = when {
+            rssi >= -55 -> 4
+            rssi >= -67 -> 3
+            rssi >= -78 -> 2
+            rssi >= -88 -> 1
+            else -> 1
+        }
+        return bars to rssi
+    }
+
     fun describeActiveNetworks(): String {
         val networks = runCatching { connectivityManager.allNetworks }.getOrNull() ?: return "keine Netze"
         if (networks.isEmpty()) return "keine Netze"

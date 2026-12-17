@@ -332,12 +332,108 @@ export function SettingsSheet({
                 </div>
               </section>
 
-              {/* Zebra Threshold */}
+              {/* Raster, Überlagerungen & Histogramm */}
+              <section className="space-y-3">
+                <div className="flex items-center justify-between gap-2">
+                  <h3 className="text-sm font-bold">Raster, Überlagerungen &amp; Histogramm</h3>
+                  {Object.values(settings.overlays).some(Boolean) && (
+                    <button
+                      type="button"
+                      data-testid="settings-overlays-clear"
+                      onClick={() =>
+                        onUpdateSettings({
+                          overlays: {
+                            reels916: false,
+                            goldenRatio: false,
+                            ruleOfThirds: false,
+                            centerSafe90: false,
+                            cinema239: false,
+                          },
+                        })
+                      }
+                      className="min-h-[34px] px-2.5 rounded-lg border text-xs font-semibold"
+                      style={{
+                        backgroundColor: 'var(--av-surface)',
+                        borderColor: 'var(--av-border)',
+                      }}
+                    >
+                      Alle aus
+                    </button>
+                  )}
+                </div>
+
+                <button
+                  type="button"
+                  aria-pressed={settings.histogramEnabled}
+                  data-testid="settings-histogram-toggle"
+                  onClick={() => onUpdateSettings({ histogramEnabled: !settings.histogramEnabled })}
+                  className="w-full min-h-[52px] px-3.5 py-2.5 rounded-xl border flex items-center justify-between gap-3 text-left transition-colors"
+                  style={{
+                    backgroundColor: settings.histogramEnabled ? 'var(--av-accent-soft)' : 'var(--av-surface)',
+                    borderColor: settings.histogramEnabled ? 'var(--av-accent)' : 'var(--av-border)',
+                  }}
+                >
+                  <div>
+                    <div className="text-sm font-semibold">Live-Histogramm &amp; Belichtungswaage</div>
+                    <div className="text-xs" style={{ color: 'var(--av-text-muted)' }}>
+                      Zeigt RGB-Verteilung sowie Über-/Unterbelichtung in Echtzeit im Livebild.
+                    </div>
+                  </div>
+                  <span
+                    className="px-2.5 py-1 rounded-lg text-xs font-bold shrink-0"
+                    style={{
+                      backgroundColor: settings.histogramEnabled ? 'var(--av-accent)' : 'var(--av-bg)',
+                      color: settings.histogramEnabled ? 'var(--av-accent-fg)' : 'var(--av-text-muted)',
+                    }}
+                  >
+                    {settings.histogramEnabled ? 'AN' : 'AUS'}
+                  </span>
+                </button>
+
+                <p className="text-xs" style={{ color: 'var(--av-text-muted)' }}>
+                  Tipp: Im Monitor das Raster-Symbol lange gedrückt halten für die Schnellauswahl.
+                </p>
+                <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
+                  {(
+                    [
+                      ['ruleOfThirds', 'Drittel-Regel'],
+                      ['goldenRatio', 'Goldener Schnitt'],
+                      ['reels916', '9:16 Reels'],
+                      ['centerSafe90', '90% Safe'],
+                      ['cinema239', '2.39:1 Cinema'],
+                    ] as const
+                  ).map(([key, label]) => {
+                    const active = settings.overlays[key];
+                    return (
+                      <button
+                        key={key}
+                        type="button"
+                        aria-pressed={active}
+                        onClick={() =>
+                          onUpdateSettings({
+                            overlays: { ...settings.overlays, [key]: !active },
+                          })
+                        }
+                        className="min-h-[44px] px-3 rounded-xl border text-xs font-semibold transition-colors"
+                        style={{
+                          backgroundColor: active ? 'var(--av-accent)' : 'var(--av-surface)',
+                          borderColor: active ? 'var(--av-accent)' : 'var(--av-border)',
+                          color: active ? 'var(--av-accent-fg)' : 'var(--av-text)',
+                        }}
+                      >
+                        {label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </section>
+
+              {/* Dual-Zebra (Hell & Dunkel) */}
               <section className="space-y-2.5">
-                <h3 className="text-sm font-bold">Zebra-Überbelichtungswarnung</h3>
+                <h3 className="text-sm font-bold">Dual-Zebra (Hell &amp; Dunkel)</h3>
                 <p className="text-xs leading-relaxed" style={{ color: 'var(--av-text-muted)' }}>
-                  Zebra schraffiert <strong>nur überbelichtete (zu helle)</strong> Bildstellen ab dem gewählten
-                  Schwellwert – dunkle Bereiche werden nicht markiert.
+                  <strong>Weiß/Schwarz schraffiert</strong> = überbelichtet (zu hell ab Schwellwert).{' '}
+                  <strong>Blau schraffiert</strong> = abgesoffene Schatten (zu dunkel).
                 </p>
                 <div className="grid grid-cols-3 gap-2.5 max-w-sm">
                   {ZEBRA_LEVELS.map((lvl) => {
@@ -360,6 +456,38 @@ export function SettingsSheet({
                     );
                   })}
                 </div>
+                <button
+                  type="button"
+                  aria-pressed={settings.zebraShadowsEnabled}
+                  data-testid="settings-zebra-shadows-toggle"
+                  onClick={() =>
+                    onUpdateSettings({ zebraShadowsEnabled: !settings.zebraShadowsEnabled })
+                  }
+                  className="min-h-[46px] px-3.5 rounded-xl border text-xs font-semibold flex items-center gap-3"
+                  style={{
+                    backgroundColor: settings.zebraShadowsEnabled
+                      ? 'var(--av-accent-soft)'
+                      : 'var(--av-surface)',
+                    borderColor: settings.zebraShadowsEnabled
+                      ? 'var(--av-accent)'
+                      : 'var(--av-border)',
+                  }}
+                >
+                  <span>Dunkle Stellen blau markieren (Schatten)</span>
+                  <span
+                    className="px-2 py-0.5 rounded-md font-bold"
+                    style={{
+                      backgroundColor: settings.zebraShadowsEnabled
+                        ? 'var(--av-accent)'
+                        : 'var(--av-bg)',
+                      color: settings.zebraShadowsEnabled
+                        ? 'var(--av-accent-fg)'
+                        : 'var(--av-text-muted)',
+                    }}
+                  >
+                    {settings.zebraShadowsEnabled ? 'AN' : 'AUS'}
+                  </span>
+                </button>
               </section>
             </>
           )}

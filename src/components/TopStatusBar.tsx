@@ -1,16 +1,12 @@
-import { BatteryMedium, Camera, Radio, SlidersHorizontal, Usb, Video } from 'lucide-react';
+import { BatteryMedium, Camera, SlidersHorizontal, Video } from 'lucide-react';
 import { formatRecTimer } from '../core/monitorMath';
 import type { CameraTelemetry } from '../core/types';
 import { PWAInstallButton } from './PWAInstallButton';
 
-export type WebShootMode = 'still' | 'movie';
-
 interface TopStatusBarProps {
   telemetry: CameraTelemetry;
   cameraDeviceName: string;
-  shootMode: WebShootMode;
   exposureOpen: boolean;
-  onSelectShootMode: (mode: WebShootMode) => void;
   onToggleExposure: () => void;
   onOpenQuickConnect: () => void;
   onOpenAndroidExport?: () => void;
@@ -20,170 +16,154 @@ interface TopStatusBarProps {
 export function TopStatusBar({
   telemetry,
   cameraDeviceName,
-  shootMode,
   exposureOpen,
-  onSelectShootMode,
   onToggleExposure,
   onOpenQuickConnect,
   onOpenAndroidExport,
   onDownloadAndroidZip,
 }: TopStatusBarProps) {
-  const transportLabel =
-    telemetry.transportKind === 'wifi'
-      ? 'WLAN'
+  const isVideo = telemetry.shootMode === 'movie' || telemetry.isRecording;
+  const bars = telemetry.connected ? telemetry.wifiSignalBars : 0;
+  const barColor = !telemetry.connected
+    ? 'rgba(217, 48, 37, 0.65)'
+    : bars >= 3
+      ? 'var(--av-accent)'
+      : bars === 2
+        ? '#C4861C'
+        : 'var(--av-rec)';
+
+  const latencyLabel = !telemetry.connected
+    ? 'Getrennt'
+    : telemetry.latencyMs !== null
+      ? `${telemetry.latencyMs}ms`
       : telemetry.transportKind === 'usb'
-        ? 'USB-OTG'
-        : telemetry.transportKind === 'demo'
-          ? 'DEMO'
-          : 'GETRENNT';
+        ? 'USB'
+        : 'Live';
 
   return (
     <header
-      className="flex items-center justify-between gap-1.5 sm:gap-3 px-2 sm:px-4 h-12 shrink-0 border-b"
+      className="flex items-center justify-between gap-1.5 sm:gap-3 px-2.5 sm:px-4 h-11 shrink-0 border-b"
       style={{
         backgroundColor: 'var(--av-bg)',
         borderColor: 'var(--av-border)',
         color: 'var(--av-text)',
       }}
     >
-      {/* Left: Compact Foto / Video Icon Sliding Toggle + Camera Status */}
-      <div className="flex items-center gap-1.5 sm:gap-2.5 shrink-0">
+      {/* Left: Auto-Detected Camera Mode + Ultra-Subtle Signal Strength & Latency */}
+      <div className="flex items-center gap-1.5 sm:gap-2.5 shrink-0 min-w-0">
         <div
-          role="group"
-          aria-label="Aufnahmemodus Foto oder Video"
-          data-testid="shoot-mode-slider"
-          className="relative grid grid-cols-2 w-[66px] h-8 p-0.5 rounded-lg border shrink-0"
+          data-testid="detected-camera-mode"
+          aria-label={`Erkannter Kameramodus: ${telemetry.cameraModeLabel}`}
+          className="flex items-center gap-1.5 h-7 px-2 rounded-lg border shrink-0 whitespace-nowrap"
           style={{
-            backgroundColor: 'var(--av-surface)',
-            borderColor: 'var(--av-border)',
+            backgroundColor: telemetry.isRecording ? 'var(--av-rec)' : 'var(--av-surface)',
+            borderColor: telemetry.isRecording ? 'var(--av-rec)' : 'var(--av-border)',
+            color: telemetry.isRecording ? '#ffffff' : 'var(--av-text)',
           }}
         >
-          <span
-            aria-hidden="true"
-            className="absolute top-0.5 bottom-0.5 left-0.5 w-[calc(50%-2px)] rounded-md transition-transform duration-200 ease-out"
-            style={{
-              backgroundColor:
-                shootMode === 'movie' && telemetry.isRecording ? 'var(--av-rec)' : 'var(--av-accent)',
-              transform: shootMode === 'movie' ? 'translateX(100%)' : 'translateX(0%)',
-            }}
-          />
-          <button
-            type="button"
-            disabled={telemetry.isRecording}
-            onClick={() => onSelectShootMode('still')}
-            aria-label="Fotomodus"
-            aria-pressed={shootMode === 'still'}
-            data-testid="shoot-mode-still"
-            className="relative z-10 flex items-center justify-center rounded-md transition-colors"
-            style={{
-              color: shootMode === 'still' ? 'var(--av-accent-fg)' : 'var(--av-text-muted)',
-            }}
-          >
-            <Camera className="w-3.5 h-3.5" aria-hidden="true" />
-          </button>
-          <button
-            type="button"
-            disabled={telemetry.isRecording}
-            onClick={() => onSelectShootMode('movie')}
-            aria-label="Videomodus"
-            aria-pressed={shootMode === 'movie'}
-            data-testid="shoot-mode-movie"
-            className="relative z-10 flex items-center justify-center rounded-md transition-colors"
-            style={{
-              color: shootMode === 'movie' ? '#ffffff' : 'var(--av-text-muted)',
-            }}
-          >
-            <Video className="w-3.5 h-3.5" aria-hidden="true" />
-          </button>
+          {isVideo ? (
+            <Video
+              className="w-3.5 h-3.5 shrink-0"
+              style={{ color: telemetry.isRecording ? '#ffffff' : 'var(--av-accent)' }}
+              aria-hidden="true"
+            />
+          ) : (
+            <Camera
+              className="w-3.5 h-3.5 shrink-0"
+              style={{ color: telemetry.isRecording ? '#ffffff' : 'var(--av-accent)' }}
+              aria-hidden="true"
+            />
+          )}
+          <span className="font-telemetry text-[11px] font-bold tracking-tight">
+            {telemetry.cameraModeLabel}
+          </span>
         </div>
 
+        {/* Very subtle Wi-Fi signal strength (4 bars) & real-time latency */}
         <button
           type="button"
           onClick={onOpenQuickConnect}
-          data-testid="quick-connect-trigger"
-          aria-label="Kamera schnell verbinden"
-          className="flex items-center gap-1.5 min-h-[38px] px-1.5 rounded-lg transition-colors hover:bg-black/5 focus-visible:outline-2 focus-visible:outline-offset-1 whitespace-nowrap shrink-0"
+          data-testid="wifi-signal-latency"
+          aria-label={`Verbindungsstatus ${cameraDeviceName || telemetry.modelName}: ${latencyLabel}`}
+          className="flex items-center gap-1.5 min-h-[34px] px-1.5 rounded-lg transition-colors hover:bg-black/5 whitespace-nowrap shrink-0"
         >
-          {telemetry.transportKind === 'usb' ? (
-            <Usb className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--av-accent)' }} aria-hidden="true" />
-          ) : (
-            <Radio className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--av-accent)' }} aria-hidden="true" />
-          )}
-          <span className="hidden sm:inline font-semibold text-xs sm:text-sm tracking-tight">
-            {cameraDeviceName || telemetry.modelName}
-          </span>
-          <span className="sm:hidden font-telemetry text-[11px] font-semibold">
-            {telemetry.fps} FPS
-          </span>
-          <span className="hidden sm:inline text-xs" style={{ color: 'var(--av-text-muted)' }} aria-hidden="true">
-            ·
-          </span>
-          <span className="hidden sm:inline text-xs font-medium" style={{ color: 'var(--av-text-muted)' }}>
-            {transportLabel}
-          </span>
-          <span className="hidden md:inline text-xs" style={{ color: 'var(--av-text-muted)' }} aria-hidden="true">
-            ·
+          <span className="inline-flex items-end gap-[2px] h-[11px]" aria-hidden="true">
+            {[4, 6, 8.5, 11].map((h, idx) => (
+              <span
+                key={idx}
+                className="w-[2.2px] rounded-[1px] transition-colors duration-200"
+                style={{
+                  height: `${h}px`,
+                  backgroundColor:
+                    telemetry.connected && bars > idx ? barColor : 'var(--av-border)',
+                  opacity: telemetry.connected && bars > idx ? 0.78 : 0.7,
+                }}
+              />
+            ))}
           </span>
           <span
-            className="hidden md:inline font-telemetry text-xs font-semibold"
+            className="font-telemetry text-[10.5px] font-medium opacity-75"
+            style={{ color: 'var(--av-text-muted)' }}
+          >
+            {latencyLabel}
+          </span>
+          <span
+            className="hidden sm:inline font-telemetry text-[10.5px] opacity-60"
             style={{ color: 'var(--av-text-muted)' }}
             data-testid="fps-readout"
           >
-            {telemetry.fps} FPS
+            · {telemetry.fps}fps
+          </span>
+          <span
+            className="hidden lg:inline text-[11px] font-medium opacity-70"
+            style={{ color: 'var(--av-text-muted)' }}
+          >
+            · {cameraDeviceName || telemetry.modelName}
           </span>
         </button>
       </div>
 
-      {/* Center: Tappable Exposure Readout */}
-      <button
-        type="button"
-        onClick={onToggleExposure}
-        aria-expanded={exposureOpen}
-        aria-label="Belichtungssteuerung öffnen"
-        data-testid="exposure-status-trigger"
-        className="flex items-center gap-1.5 sm:gap-3.5 min-h-[38px] px-2 sm:px-3.5 rounded-xl border transition-all duration-150 whitespace-nowrap shrink-0 active:scale-[0.98]"
-        style={{
-          backgroundColor: exposureOpen ? 'var(--av-accent-soft)' : 'var(--av-surface)',
-          borderColor: exposureOpen ? 'var(--av-accent)' : 'var(--av-border)',
-          color: 'var(--av-text)',
-        }}
-      >
-        <span
-          className="font-telemetry text-[11px] sm:text-sm font-bold"
-          style={{ color: 'var(--av-accent)' }}
+      {/* Right / Center: Exposure Telemetry Readout (tappable for Exposure Dial) */}
+      <div className="flex items-center gap-1.5 sm:gap-2.5 shrink-0">
+        <button
+          type="button"
+          onClick={onToggleExposure}
+          aria-expanded={exposureOpen}
+          aria-label="Belichtungssteuerung öffnen"
+          data-testid="exposure-status-trigger"
+          className="flex items-center gap-2 sm:gap-3 min-h-[34px] px-2.5 sm:px-3 rounded-lg border transition-all duration-150 whitespace-nowrap shrink-0 active:scale-[0.98]"
+          style={{
+            backgroundColor: exposureOpen ? 'var(--av-accent-soft)' : 'var(--av-surface)',
+            borderColor: exposureOpen ? 'var(--av-accent)' : 'var(--av-border)',
+            color: 'var(--av-text)',
+          }}
         >
-          {telemetry.exposureMode}
-        </span>
-        <span className="font-telemetry text-[11px] sm:text-sm font-semibold">
-          {telemetry.shutterSpeed}
-        </span>
-        <span className="font-telemetry text-[11px] sm:text-sm font-semibold">
-          F{telemetry.fNumber}
-        </span>
-        <span className="font-telemetry text-[11px] sm:text-sm font-semibold">
-          ISO {telemetry.iso}
-        </span>
-        <span
-          className="hidden sm:inline font-telemetry text-xs sm:text-sm font-semibold"
-          style={{ color: 'var(--av-text-muted)' }}
-        >
-          {telemetry.ev} EV
-        </span>
-        <SlidersHorizontal
-          className="w-3.5 h-3.5 hidden lg:block"
-          style={{ color: 'var(--av-text-muted)' }}
-          aria-hidden="true"
-        />
-      </button>
+          <span className="font-telemetry text-[11px] sm:text-xs font-semibold">
+            {telemetry.shutterSpeed}
+          </span>
+          <span className="font-telemetry text-[11px] sm:text-xs font-semibold">
+            F{telemetry.fNumber}
+          </span>
+          <span className="font-telemetry text-[11px] sm:text-xs font-semibold">
+            ISO {telemetry.iso}
+          </span>
+          <span
+            className="hidden sm:inline font-telemetry text-xs font-semibold"
+            style={{ color: 'var(--av-text-muted)' }}
+          >
+            {telemetry.ev} EV
+          </span>
+          <SlidersHorizontal
+            className="w-3.5 h-3.5 hidden lg:block"
+            style={{ color: 'var(--av-text-muted)' }}
+            aria-hidden="true"
+          />
+        </button>
 
-      {/* Right: REC Timer + Smartphone Install + Battery */}
-      <div
-        className={`${telemetry.isRecording ? 'flex' : 'hidden sm:flex'} items-center gap-1.5 sm:gap-3 shrink-0 whitespace-nowrap`}
-      >
         {telemetry.isRecording && (
           <div
             data-testid="rec-timer-badge"
-            className="flex items-center gap-1.5 px-2 py-1 rounded-lg font-telemetry text-[11px] sm:text-sm font-bold text-white"
+            className="flex items-center gap-1.5 px-2 py-1 rounded-lg font-telemetry text-[11px] sm:text-xs font-bold text-white"
             style={{ backgroundColor: 'var(--av-rec)' }}
             aria-live="polite"
           >
@@ -201,7 +181,7 @@ export function TopStatusBar({
         </div>
 
         <div
-          className="hidden sm:flex items-center gap-1.5 text-xs font-telemetry font-semibold"
+          className="hidden sm:flex items-center gap-1 text-xs font-telemetry font-semibold opacity-75"
           style={{ color: 'var(--av-text-muted)' }}
           aria-label={`Akku ${telemetry.batteryPercent} Prozent`}
         >

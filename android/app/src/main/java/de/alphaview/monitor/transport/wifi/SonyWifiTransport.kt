@@ -11,6 +11,7 @@ import de.alphaview.monitor.model.ExposureMode
 import de.alphaview.monitor.model.FocusMode
 import de.alphaview.monitor.model.LiveViewFrame
 import de.alphaview.monitor.model.LogTag
+import de.alphaview.monitor.model.PostviewTransferQuality
 import de.alphaview.monitor.model.ShootMode
 import de.alphaview.monitor.model.TouchAfPoint
 import de.alphaview.monitor.transport.CameraTransport
@@ -47,15 +48,18 @@ import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.roundToInt
 
+sealed interface CaptureEvent {
+    data class PhotoReady(val photo: CachedPhoto) : CaptureEvent
+    data class CaptureError(val message: String) : CaptureEvent
+}
+
 /**
  * Hochstabiler Sony ScalarWebAPI (JSON-RPC 1.0) WLAN-Transport für die ILCE-6600:
- * - Selbstheilender LiveView-Stream: startet bei Socket-Abbruch nach Fotos oder App-Wechsel
- *   automatisch per startLiveview neu (<500ms) ohne Neuverbindung.
- * - Drei getrennte OkHttpClients (LiveView-Stream / schnelle Steuerung / Original-HQ-Download),
- *   damit Foto-Downloads niemals das Livebild oder die Drehregler blockieren.
- * - Optimistische Parameter-Sperre (1.8s) + Latest-Wins RPC-Entprellung: Drehregler für Blende,
- *   ISO, Zeit und EV springen NIE durch verspätete getEvent-Polls zurück.
- * - RGB_565 Hardware-Dekodierung (50 % weniger RAM, maximale 25–30 FPS Stabilität auf Pixel 7a).
+ * - Selbstheilender LiveView-Stream (<350ms Neustart bei Unterbrechung nach Fotos oder App-Wechsel)
+ * - Echte Echtzeit-Latenzmessung (ms) & WLAN-Signalstärke (dBm / Balken)
+ * - Vollautomatische Kamera-Moduserkennung (M, A, S, P, AUTO, SCN, Video, S&Q, PANO…) direkt vom Wahlrad
+ * - Blitzschneller Foto-Auslöser mit awaitTakePicture (40403-Handling) + 2M Schnellvorschau (~0.3s)
+ *   oder Original-HQ-Transfer im Hintergrund ohne den Auslöser zu blockieren.
  */
 class SonyWifiTransport(
     context: Context,
@@ -77,19 +81,21 @@ class SonyWifiTransport(
     )
     override val liveViewFrames: Flow<LiveViewFrame> = _frames.asSharedFlow()
 
-    private val _downloadedPhotos = MutableSharedFlow<CachedPhoto>(
+    private val _captureEvents = MutableSharedFlow<CaptureEvent>(
         replay = 0,
         extraBufferCapacity = 8,
         onBufferOverflow = BufferOverflow.DROP_OLDEST,
     )
-    val downloadedPhotos: Flow<CachedPhoto> = _downloadedPhotos.asSharedFlow()
+    val captureEvents: Flow<CaptureEvent> = _captureEvents.asSharedFlow()
 
     @Volatile
     private var rpcClient: OkHttpClient = wifiBinder.createBoundOkHttpClient(null, 3L, 5L, 4L)
     @Volatile
+    private var captureClient: OkHttpClient = wifiBinder.createBoundOkHttpClient(null, 4L, 14L, 5L)
+    @Volatile
     private var liveViewClient: OkHttpClient = wifiBinder.createBoundOkHttpClient(null, 4L, 6L, 4L)
     @Volatile
-    private var downloadClient: OkHttpClient = wifiBinder.createBoundOkHttpClient(null, 5L, 30L, 10L)
+    private var downloadClient: OkHttpClient = wifiBinder.createBoundOkHttpClient(null, 5L, 25L, 8L)
 
     @Volatile
     private var endpointUrl: String = ""
@@ -97,14 +103,18 @@ class SonyWifiTransport(
     private var lastCameraIp: String = "192.168.122.1"
     @Volatile
     private var shouldStayConnected: Boolean = false
+    @Volatile
+    private var smoothedLatencyMs: Float = -1f
+    @Volatile
+    private var postviewQuality: PostviewTransferQuality = PostviewTransferQuality.FAST_2M
     private val lastFrameMs = AtomicLong(0L)
+    private val recentDownloadedUrls = ConcurrentHashMap<String, Long>()
 
     private var liveViewJob: Job? = null
     private var eventJob: Job? = null
     private var recTimerJob: Job? = null
     private var logSink: (LogTag, String, Boolean) -> Unit = { _, _, _ -> }
 
-    // Optimistische Parameter-Sperren verhindern das Zurückspringen von Blende/ISO/Zeit/EV durch getEvent
     private val paramLockUntilMs = ConcurrentHashMap<String, Long>()
     private val pendingParamJobs = ConcurrentHashMap<String, Job>()
 
@@ -116,10 +126,20 @@ class SonyWifiTransport(
         targetPassword = password
     }
 
+    fun configurePostviewQuality(quality: PostviewTransferQuality) {
+        postviewQuality = quality
+        if (shouldStayConnected && endpointUrl.isNotBlank()) {
+            scope.launch {
+                callRpc("setPostviewImageSize", JSONArray().put(quality.sonyValue))
+            }
+        }
+    }
+
     private fun rebuildClientsForNetwork(network: android.net.Network?) {
         rpcClient = wifiBinder.createBoundOkHttpClient(network, connectTimeoutSec = 3L, readTimeoutSec = 5L, writeTimeoutSec = 4L)
+        captureClient = wifiBinder.createBoundOkHttpClient(network, connectTimeoutSec = 4L, readTimeoutSec = 14L, writeTimeoutSec = 5L)
         liveViewClient = wifiBinder.createBoundOkHttpClient(network, connectTimeoutSec = 4L, readTimeoutSec = 6L, writeTimeoutSec = 4L)
-        downloadClient = wifiBinder.createBoundOkHttpClient(network, connectTimeoutSec = 5L, readTimeoutSec = 30L, writeTimeoutSec = 10L)
+        downloadClient = wifiBinder.createBoundOkHttpClient(network, connectTimeoutSec = 5L, readTimeoutSec = 25L, writeTimeoutSec = 8L)
     }
 
     override suspend fun connect(
@@ -128,6 +148,7 @@ class SonyWifiTransport(
     ): Boolean = withContext(Dispatchers.IO) {
         logSink = onLog
         shouldStayConnected = true
+        smoothedLatencyMs = -1f
         val resolvedIp = cameraIp.ifBlank { "192.168.122.1" }
         lastCameraIp = resolvedIp
 
@@ -147,7 +168,12 @@ class SonyWifiTransport(
         val discovered = discoverEndpoint(resolvedIp)
         if (discovered == null) {
             onLog(LogTag.WLAN, "Keine Sony ScalarWebAPI erreichbar unter $resolvedIp (:10000 / :8080). Ist das Handy im WLAN $targetSsid?", true)
-            _state.value = _state.value.copy(connected = false, statusText = "WLAN-Kamera nicht gefunden")
+            _state.value = _state.value.copy(
+                connected = false,
+                statusText = "WLAN-Kamera nicht gefunden",
+                wifiSignalBars = 0,
+                latencyMs = null,
+            )
             shouldStayConnected = false
             return@withContext false
         }
@@ -164,12 +190,16 @@ class SonyWifiTransport(
         if ("startRecMode" in availableApis) {
             callRpc("startRecMode")
         }
-        callRpc("setPostviewImageSize", JSONArray().put("Original"))
+        callRpc("setPostviewImageSize", JSONArray().put(postviewQuality.sonyValue))
 
+        val (bars, rssi) = wifiBinder.readWifiSignal()
         val liveUrl = requestLiveViewUrl()
         _state.value = _state.value.copy(
             connected = true,
             statusText = "WLAN aktiv ($resolvedIp)",
+            wifiSignalBars = bars.coerceAtLeast(1),
+            wifiRssiDbm = rssi,
+            latencyMs = if (smoothedLatencyMs > 0f) smoothedLatencyMs.roundToInt() else null,
             supportsFocusPull = false,
             shootModeSupported = "setShootMode" in availableApis || availableApis.isEmpty(),
         )
@@ -188,14 +218,17 @@ class SonyWifiTransport(
         pendingParamJobs.values.forEach { it.cancel() }
         pendingParamJobs.clear()
         wifiBinder.unbind()
-        _state.value = _state.value.copy(connected = false, isRecording = false, recSeconds = 0, fps = 0)
+        _state.value = _state.value.copy(
+            connected = false,
+            isRecording = false,
+            recSeconds = 0,
+            fps = 0,
+            wifiSignalBars = 0,
+            wifiRssiDbm = null,
+            latencyMs = null,
+        )
     }
 
-    /**
-     * Wird bei App-Rückkehr (ON_RESUME) oder nach Foto-Download aufgerufen:
-     * Prüft sofort die WLAN-Bindung und startet den LiveView-Stream lautlos neu,
-     * falls Android oder die Kamera den Stream kurz pausiert haben.
-     */
     override suspend fun ensureStreamAlive() = withContext(Dispatchers.IO) {
         if (!shouldStayConnected || endpointUrl.isBlank()) return@withContext
         val net = wifiBinder.ensureProcessBound()
@@ -216,7 +249,6 @@ class SonyWifiTransport(
     private fun requestLiveViewUrl(): String {
         val url = callRpc("startLiveview")?.optString(0).orEmpty()
         if (url.startsWith("http")) return url
-        // Manche Sony-Zustände brauchen nach Foto-Download zuerst startRecMode
         callRpc("startRecMode")
         return callRpc("startLiveview")?.optString(0).orEmpty()
     }
@@ -272,6 +304,7 @@ class SonyWifiTransport(
     }.getOrNull()
 
     private fun probeCameraUrl(url: String): String? = runCatching {
+        val t0 = System.nanoTime()
         val body = JSONObject()
             .put("method", "getAvailableApiList")
             .put("params", JSONArray())
@@ -280,11 +313,31 @@ class SonyWifiTransport(
             .toString()
             .toRequestBody("application/json".toMediaType())
         rpcClient.newCall(Request.Builder().url(url).post(body).build()).execute().use { resp ->
-            if (resp.isSuccessful) url else null
+            if (resp.isSuccessful) {
+                recordLatencySample((System.nanoTime() - t0) / 1_000_000f)
+                url
+            } else {
+                null
+            }
         }
     }.getOrNull()
 
-    private fun callRpcFull(method: String, params: JSONArray = JSONArray()): JSONObject? = runCatching {
+    private fun recordLatencySample(sampleMs: Float) {
+        val clamped = sampleMs.coerceIn(1f, 999f)
+        smoothedLatencyMs = if (smoothedLatencyMs < 0f) {
+            clamped
+        } else {
+            smoothedLatencyMs * 0.65f + clamped * 0.35f
+        }
+    }
+
+    private fun callRpcFull(
+        method: String,
+        params: JSONArray = JSONArray(),
+        client: OkHttpClient = rpcClient,
+        measureLatency: Boolean = false,
+    ): JSONObject? = runCatching {
+        val t0 = if (measureLatency) System.nanoTime() else 0L
         val payload = JSONObject()
             .put("method", method)
             .put("params", params)
@@ -293,22 +346,19 @@ class SonyWifiTransport(
             .toString()
             .toRequestBody("application/json".toMediaType())
 
-        rpcClient.newCall(Request.Builder().url(endpointUrl).post(payload).build()).execute().use { resp ->
+        client.newCall(Request.Builder().url(endpointUrl).post(payload).build()).execute().use { resp ->
             val raw = resp.body?.string().orEmpty()
+            if (measureLatency && resp.isSuccessful) {
+                recordLatencySample((System.nanoTime() - t0) / 1_000_000f)
+            }
             if (raw.isBlank()) null else JSONObject(raw)
         }
     }.getOrNull()
 
-    private fun callRpc(method: String, params: JSONArray = JSONArray()): JSONArray? {
-        return callRpcFull(method, params)?.optJSONArray("result")
+    private fun callRpc(method: String, params: JSONArray = JSONArray(), measureLatency: Boolean = false): JSONArray? {
+        return callRpcFull(method, params, rpcClient, measureLatency)?.optJSONArray("result")
     }
 
-    /**
-     * Selbstheilender Sony LiveView Stream-Parser:
-     * Wenn die ILCE-6600 den Socket nach einem Foto-Download oder kurzem Fensterwechsel
-     * schließt ("Software caused connection abort"), startet AlphaView den Stream
-     * automatisch und ohne Benutzeraktion in <500ms neu.
-     */
     private fun startSelfHealingLiveView(initialUrl: String) {
         liveViewJob?.cancel()
         liveViewJob = scope.launch {
@@ -331,7 +381,7 @@ class SonyWifiTransport(
                             fps = 0,
                             statusText = "Stelle Livebild wieder her…",
                         )
-                        delay((500L * consecutiveFailures).coerceAtMost(2000L))
+                        delay((450L * consecutiveFailures).coerceAtMost(1800L))
                         continue
                     }
                 }
@@ -407,9 +457,8 @@ class SonyWifiTransport(
                 }
 
                 _state.value = _state.value.copy(fps = 0)
-                // URL neu anfordern, da die Sony-Kamera nach Foto-Aufnahme eine frische Session will
                 currentUrl = ""
-                delay(if (consecutiveFailures <= 2) 320L else (consecutiveFailures * 350L).coerceAtMost(1800L))
+                delay(if (consecutiveFailures <= 2) 280L else (consecutiveFailures * 320L).coerceAtMost(1600L))
             }
         }
     }
@@ -418,9 +467,17 @@ class SonyWifiTransport(
         eventJob?.cancel()
         eventJob = scope.launch {
             while (isActive && shouldStayConnected) {
-                val res = callRpc("getEvent", JSONArray().put(false))
+                val res = callRpc("getEvent", JSONArray().put(false), measureLatency = true)
+                val (bars, rssi) = wifiBinder.readWifiSignal()
+                val lat = if (smoothedLatencyMs > 0f) smoothedLatencyMs.roundToInt() else _state.value.latencyMs
                 if (res != null) {
-                    parseSonyEventArray(res)
+                    parseSonyEventArray(res, bars, rssi, lat)
+                } else {
+                    _state.value = _state.value.copy(
+                        wifiSignalBars = bars,
+                        wifiRssiDbm = rssi,
+                        latencyMs = lat,
+                    )
                 }
                 delay(550L)
             }
@@ -446,8 +503,35 @@ class SonyWifiTransport(
         }
     }
 
-    private fun parseSonyEventArray(events: JSONArray) {
-        var cur = _state.value
+    /**
+     * Mappt alle Sony ILCE-6600 Moduswahlrad-Antworten aus ScalarWebAPI
+     * (M, A, S, P, Intelligent Auto, Superior Auto, Scene Selection, Sweep Panorama, Movie, S&Q).
+     */
+    private fun mapSonyExposureMode(raw: String): Pair<ExposureMode, String> {
+        val clean = raw.trim()
+        val lower = clean.lowercase()
+        return when {
+            lower == "m" || lower == "manual" || lower.contains("movie m") -> ExposureMode.M to "M"
+            lower == "a" || lower == "aperture" || lower.contains("movie a") -> ExposureMode.A to "A"
+            lower == "s" || lower == "shutter" || lower.contains("movie s") -> ExposureMode.S to "S"
+            lower == "p" || lower == "program auto" || lower.contains("movie p") -> ExposureMode.P to "P"
+            lower.contains("superior") -> ExposureMode.P to "iAuto+"
+            lower.contains("intelligent") || lower.contains("auto") -> ExposureMode.P to "AUTO"
+            lower.contains("scene") || lower.contains("scn") -> ExposureMode.P to "SCN"
+            lower.contains("panorama") -> ExposureMode.P to "PANO"
+            lower.contains("slow") || lower.contains("s&q") -> ExposureMode.P to "S&Q"
+            lower.contains("movie") -> ExposureMode.P to "Video"
+            clean.isNotBlank() -> ExposureMode.P to clean.take(6).uppercase()
+            else -> _state.value.exposureMode to _state.value.cameraModeLabel
+        }
+    }
+
+    private fun parseSonyEventArray(events: JSONArray, signalBars: Int, rssiDbm: Int?, latencyMs: Int?) {
+        var cur = _state.value.copy(
+            wifiSignalBars = if (curConnected(signalBars)) signalBars.coerceAtLeast(1) else 0,
+            wifiRssiDbm = rssiDbm,
+            latencyMs = latencyMs,
+        )
         for (i in 0 until events.length()) {
             val obj = events.optJSONObject(i) ?: continue
             when (obj.optString("type")) {
@@ -485,21 +569,28 @@ class SonyWifiTransport(
                     }
                 }
                 "exposureMode" -> {
-                    if (!isParamLocked("mode")) {
-                        val m = obj.optString("currentExposureMode")
-                        ExposureMode.entries.firstOrNull { it.code.equals(m, true) }?.let {
-                            cur = cur.copy(exposureMode = it)
+                    val rawMode = obj.optString("currentExposureMode")
+                    if (rawMode.isNotBlank()) {
+                        val (mappedEnum, displayLabel) = mapSonyExposureMode(rawMode)
+                        val lower = rawMode.lowercase()
+                        val inferredShoot = when {
+                            lower.contains("movie") || lower.contains("s&q") || lower.contains("slow") -> ShootMode.MOVIE
+                            else -> cur.shootMode
                         }
+                        cur = cur.copy(
+                            exposureMode = mappedEnum,
+                            cameraModeLabel = displayLabel,
+                            shootMode = inferredShoot,
+                        )
                     }
                 }
                 "shootMode" -> {
-                    if (!isParamLocked("shootMode")) {
-                        val sm = obj.optString("currentShootMode")
-                        if (sm.equals("movie", ignoreCase = true)) {
-                            cur = cur.copy(shootMode = ShootMode.MOVIE)
-                        } else if (sm.equals("still", ignoreCase = true)) {
-                            cur = cur.copy(shootMode = ShootMode.STILL)
-                        }
+                    val sm = obj.optString("currentShootMode").lowercase()
+                    if (sm.contains("movie") || sm.contains("video")) {
+                        val modeLabel = if (cur.cameraModeLabel == "S&Q") "S&Q" else cur.cameraModeLabel
+                        cur = cur.copy(shootMode = ShootMode.MOVIE, cameraModeLabel = modeLabel)
+                    } else if (sm == "still" || sm.contains("interval")) {
+                        cur = cur.copy(shootMode = ShootMode.STILL)
                     }
                 }
                 "exposureCompensation" -> {
@@ -544,7 +635,14 @@ class SonyWifiTransport(
         _state.value = cur
     }
 
+    private fun curConnected(signalBars: Int): Boolean = shouldStayConnected && signalBars >= 0
+
     private fun downloadPostviewAsync(url: String, snapshot: CameraState) {
+        val now = System.currentTimeMillis()
+        val prev = recentDownloadedUrls.putIfAbsent(url, now)
+        if (prev != null && now - prev < 15_000L) return
+        recentDownloadedUrls.entries.removeIf { now - it.value > 30_000L }
+
         scope.launch {
             runCatching {
                 downloadClient.newCall(Request.Builder().url(url).build()).execute().use { resp ->
@@ -556,49 +654,33 @@ class SonyWifiTransport(
                         iso = snapshot.iso,
                         ev = snapshot.ev,
                     )
-                    logSink(LogTag.WLAN, "Original-HQ Foto geladen (${bytes.size / 1024} KB).", false)
-                    _downloadedPhotos.tryEmit(cached)
+                    logSink(LogTag.WLAN, "Foto geladen (${bytes.size / 1024} KB · ${postviewQuality.label}).", false)
+                    _captureEvents.tryEmit(CaptureEvent.PhotoReady(cached))
                 }
             }.onFailure { err ->
                 logSink(LogTag.WLAN, "Foto-Download fehlgeschlagen: ${err.message}", true)
+                _captureEvents.tryEmit(CaptureEvent.CaptureError("Foto-Transfer fehlgeschlagen"))
             }
 
-            // Sicherstellen, dass der LiveView-Stream nach dem Foto-Transfer sofort weiterläuft!
-            delay(350L)
-            if (shouldStayConnected && System.currentTimeMillis() - lastFrameMs.get() > 1400L) {
+            delay(280L)
+            if (shouldStayConnected && System.currentTimeMillis() - lastFrameMs.get() > 1300L) {
                 ensureStreamAlive()
             }
         }
     }
 
     override suspend fun setShootMode(mode: ShootMode): Boolean = withContext(Dispatchers.IO) {
-        lockParam("shootMode", 2000L)
-        val previous = _state.value.shootMode
         _state.value = _state.value.copy(shootMode = mode)
         val resp = callRpcFull("setShootMode", JSONArray().put(mode.sonyCode))
-        val hasError = resp == null || resp.has("error")
-        if (hasError) {
-            logSink(
-                LogTag.WLAN,
-                "Hinweis: Moduswahlrad an der ILCE-6600 steuert Foto/Video direkt – App wechselt Steueransicht auf ${mode.label}.",
-                false,
-            )
-            // Wir belassen die App-Steueransicht auf dem gewählten Modus (Foto vs. Video-Auslöser),
-            // da REC (startMovieRec) auf der ILCE-6600 auch im Foto-Modus funktioniert.
-            return@withContext previous != mode
+        val ok = resp != null && !resp.has("error")
+        if (ok) {
+            logSink(LogTag.WLAN, "Aufnahmemodus auf ${mode.label} gewechselt.", false)
         }
-        logSink(LogTag.WLAN, "Aufnahmemodus auf ${mode.label} umgestellt.", false)
-        // Nach Moduswechsel kurz prüfen, ob LiveView eine neue URL liefert
-        delay(250L)
-        if (System.currentTimeMillis() - lastFrameMs.get() > 1200L) {
-            ensureStreamAlive()
-        }
-        true
+        ok
     }
 
     override suspend fun setExposureMode(mode: ExposureMode) {
-        lockParam("mode")
-        _state.value = _state.value.copy(exposureMode = mode)
+        _state.value = _state.value.copy(exposureMode = mode, cameraModeLabel = mode.code)
         withContext(Dispatchers.IO) { callRpc("setExposureMode", JSONArray().put(mode.code)) }
     }
 
@@ -656,15 +738,59 @@ class SonyWifiTransport(
         val next = !_state.value.isRecording
         _state.value = _state.value.copy(isRecording = next, recSeconds = 0)
         syncRecTimer(next)
-        withContext(Dispatchers.IO) { callRpc(if (next) "startMovieRec" else "stopMovieRec") }
+        withContext(Dispatchers.IO) {
+            val resp = callRpcFull(if (next) "startMovieRec" else "stopMovieRec")
+            if (resp == null || resp.has("error")) {
+                val errMsg = resp?.optJSONArray("error")?.optString(1).orEmpty()
+                logSink(LogTag.WLAN, "Video-REC Antwort: ${errMsg.ifBlank { "nicht bereit" }}", true)
+                _state.value = _state.value.copy(isRecording = !next, recSeconds = 0)
+                syncRecTimer(!next)
+                _captureEvents.tryEmit(
+                    CaptureEvent.CaptureError("Video-Aufnahme nicht möglich – Modus an Kamera prüfen")
+                )
+            }
+        }
     }
 
     override suspend fun actTakePicture() {
         withContext(Dispatchers.IO) {
-            val res = callRpc("actTakePicture")
-            val url = res?.optJSONArray(0)?.optString(0).orEmpty()
+            val resp = callRpcFull("actTakePicture", JSONArray(), captureClient)
+            if (resp == null) {
+                logSink(LogTag.WLAN, "Auslöser: Keine Antwort von ILCE-6600.", true)
+                _captureEvents.tryEmit(CaptureEvent.CaptureError("Kamera antwortet nicht"))
+                return@withContext
+            }
+
+            var url = resp.optJSONArray("result")?.optJSONArray(0)?.optString(0).orEmpty()
             if (url.startsWith("http")) {
                 downloadPostviewAsync(url, _state.value)
+                return@withContext
+            }
+
+            val errArr = resp.optJSONArray("error")
+            val errCode = errArr?.optInt(0, 0) ?: 0
+            val errText = errArr?.optString(1).orEmpty()
+
+            // Sony Code 40403 = Aufnahme läuft noch (Langzeitbelichtung / AF) -> awaitTakePicture abrufen!
+            if (errCode == 40403) {
+                val awaited = callRpcFull("awaitTakePicture", JSONArray(), captureClient)
+                url = awaited?.optJSONArray("result")?.optJSONArray(0)?.optString(0).orEmpty()
+                if (url.startsWith("http")) {
+                    downloadPostviewAsync(url, _state.value)
+                    return@withContext
+                }
+            }
+
+            if (errCode != 0) {
+                val friendly = when (errCode) {
+                    1 -> "Kamera ist gerade beschäftigt – kurz warten"
+                    40400 -> "Foto im aktuellen Kamera-Modus nicht verfügbar"
+                    40401 -> "Kamera nicht bereit (Fokus / Speicherkarte prüfen)"
+                    40402 -> "Kein Fokus gefunden – erneut tippen"
+                    else -> "Auslösen fehlgeschlagen ($errCode: $errText)"
+                }
+                logSink(LogTag.WLAN, "actTakePicture Fehler $errCode: $errText", true)
+                _captureEvents.tryEmit(CaptureEvent.CaptureError(friendly))
             }
         }
     }

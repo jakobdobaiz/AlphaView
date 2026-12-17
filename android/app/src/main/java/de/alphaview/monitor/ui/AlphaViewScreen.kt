@@ -4,8 +4,7 @@ import android.content.res.Configuration
 import android.os.Build
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
-import androidx.compose.animation.core.Spring
-import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
@@ -16,15 +15,17 @@ import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.displayCutoutPadding
@@ -32,12 +33,11 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.systemBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -46,6 +46,7 @@ import androidx.compose.material.icons.rounded.CenterFocusStrong
 import androidx.compose.material.icons.rounded.ChevronLeft
 import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Equalizer
 import androidx.compose.material.icons.rounded.Flip
 import androidx.compose.material.icons.rounded.GridOn
 import androidx.compose.material.icons.rounded.PhotoLibrary
@@ -53,14 +54,14 @@ import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material.icons.rounded.Videocam
+import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material.icons.rounded.WbSunny
 import androidx.compose.material.icons.rounded.ZoomIn
-import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -73,12 +74,15 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.asComposeRenderEffect
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
@@ -93,16 +97,23 @@ import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import de.alphaview.monitor.gpu.MonitorAgslShaders
+import de.alphaview.monitor.model.ActiveTransportKind
 import de.alphaview.monitor.model.CameraState
 import de.alphaview.monitor.model.ExposureMode
 import de.alphaview.monitor.model.ExposureParam
+import de.alphaview.monitor.model.LiveHistogramMetrics
 import de.alphaview.monitor.model.LiveViewFrame
+import de.alphaview.monitor.model.OverlaySettings
 import de.alphaview.monitor.model.RailSide
 import de.alphaview.monitor.model.ShootMode
 import de.alphaview.monitor.model.UserSettings
 import de.alphaview.monitor.ui.theme.SignalRecRed
 import de.alphaview.monitor.ui.theme.TelemetryTextStyle
 import kotlinx.coroutines.delay
+import kotlin.math.abs
+import kotlin.math.roundToInt
+
+private enum class ActiveDockSheet { NONE, EXPOSURE, LOUPE, OVERLAYS }
 
 @Composable
 fun AlphaViewScreen(
@@ -112,24 +123,46 @@ fun AlphaViewScreen(
     photoCount: Int,
     cleanMode: Boolean,
     showExposurePanel: Boolean,
+    shutterFlashTick: Int,
     onSetCleanMode: (Boolean) -> Unit,
     onSetShowExposurePanel: (Boolean) -> Unit,
-    onSelectShootMode: (ShootMode) -> Unit,
     onToggleRec: () -> Unit,
     onTakePhoto: () -> Unit,
     onSelectExposureValue: (ExposureParam, String) -> Unit,
-    onSelectExposureMode: (ExposureMode) -> Unit,
     onTouchAf: (Float, Float) -> Unit,
     onTogglePeaking: () -> Unit,
     onToggleZebra: () -> Unit,
+    onToggleHistogram: () -> Unit,
     onToggleMirror: () -> Unit,
-    onToggleLoupe: () -> Unit,
-    onToggleGrid: () -> Unit,
+    onSetLoupeZoom: (Float) -> Unit,
+    onToggleGridQuick: () -> Unit,
+    onUpdateOverlays: (OverlaySettings) -> Unit,
     onOpenGallery: () -> Unit,
     onOpenSettings: () -> Unit,
 ) {
     val isLandscape = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
     var selectedParam by remember { mutableStateOf(ExposureParam.ISO) }
+    var activeSheet by remember { mutableStateOf(ActiveDockSheet.NONE) }
+
+    // Synchronisiert extern gesteuertes showExposurePanel (z. B. BackHandler)
+    LaunchedEffect(showExposurePanel) {
+        if (showExposurePanel && activeSheet != ActiveDockSheet.EXPOSURE) {
+            activeSheet = ActiveDockSheet.EXPOSURE
+        } else if (!showExposurePanel && activeSheet == ActiveDockSheet.EXPOSURE) {
+            activeSheet = ActiveDockSheet.NONE
+        }
+    }
+
+    fun setSheet(next: ActiveDockSheet) {
+        activeSheet = next
+        onSetShowExposurePanel(next == ActiveDockSheet.EXPOSURE)
+    }
+
+    fun toggleSheet(target: ActiveDockSheet) {
+        setSheet(if (activeSheet == target) ActiveDockSheet.NONE else target)
+    }
+
+    val isVideoPrimary = cameraState.shootMode == ShootMode.MOVIE || cameraState.isRecording
 
     Column(
         modifier = Modifier
@@ -138,7 +171,6 @@ fun AlphaViewScreen(
             .systemBarsPadding()
             .displayCutoutPadding()
     ) {
-        // Kompakte obere Statusleiste mit Foto/Video-Schieber ganz oben links
         AnimatedVisibility(
             visible = !cleanMode,
             enter = expandVertically(tween(180)) + fadeIn(tween(180)),
@@ -147,10 +179,9 @@ fun AlphaViewScreen(
             TopTelemetryBar(
                 state = cameraState,
                 isPortrait = !isLandscape,
-                exposureOpen = showExposurePanel,
-                onSelectShootMode = onSelectShootMode,
+                exposureOpen = activeSheet == ActiveDockSheet.EXPOSURE,
                 onTapConnect = onOpenSettings,
-                onTapExposure = { onSetShowExposurePanel(!showExposurePanel) },
+                onTapExposure = { toggleSheet(ActiveDockSheet.EXPOSURE) },
             )
         }
 
@@ -161,17 +192,24 @@ fun AlphaViewScreen(
                         state = cameraState,
                         settings = settings,
                         photoCount = photoCount,
-                        exposureOpen = showExposurePanel,
+                        exposureOpen = activeSheet == ActiveDockSheet.EXPOSURE,
+                        loupeOpen = activeSheet == ActiveDockSheet.LOUPE,
+                        overlaysOpen = activeSheet == ActiveDockSheet.OVERLAYS,
                         onToggleRec = onToggleRec,
                         onTakePhoto = onTakePhoto,
-                        onToggleExposure = { onSetShowExposurePanel(!showExposurePanel) },
+                        onToggleExposure = { toggleSheet(ActiveDockSheet.EXPOSURE) },
                         onTogglePeaking = onTogglePeaking,
                         onToggleZebra = onToggleZebra,
+                        onToggleHistogram = onToggleHistogram,
+                        onToggleLoupePanel = { toggleSheet(ActiveDockSheet.LOUPE) },
                         onToggleMirror = onToggleMirror,
-                        onToggleLoupe = onToggleLoupe,
-                        onToggleGrid = onToggleGrid,
+                        onTapGrid = onToggleGridQuick,
+                        onLongPressGrid = { setSheet(ActiveDockSheet.OVERLAYS) },
                         onOpenGallery = onOpenGallery,
-                        onEnterCleanMode = { onSetCleanMode(true) },
+                        onEnterCleanMode = {
+                            setSheet(ActiveDockSheet.NONE)
+                            onSetCleanMode(true)
+                        },
                         onOpenSettings = onOpenSettings,
                     )
                 }
@@ -182,24 +220,25 @@ fun AlphaViewScreen(
                         cameraState = cameraState,
                         settings = settings,
                         cleanMode = cleanMode,
+                        isLandscape = true,
+                        shutterFlashTick = shutterFlashTick,
                         onTouchAf = onTouchAf,
+                        onPrimaryTrigger = { if (isVideoPrimary) onToggleRec() else onTakePhoto() },
                         onExitCleanMode = { onSetCleanMode(false) },
                         modifier = Modifier.weight(1f).fillMaxWidth(),
                     )
-                    AnimatedVisibility(
-                        visible = !cleanMode && showExposurePanel,
-                        enter = slideInVertically { it } + fadeIn(tween(160)),
-                        exit = slideOutVertically { it } + fadeOut(tween(140)),
-                    ) {
-                        ImagingEdgeExposurePanel(
-                            state = cameraState,
-                            selectedParam = selectedParam,
-                            onSelectParam = { selectedParam = it },
-                            onSelectMode = onSelectExposureMode,
-                            onSelectValue = onSelectExposureValue,
-                            onClose = { onSetShowExposurePanel(false) },
-                        )
-                    }
+                    DockSubPanels(
+                        visible = !cleanMode,
+                        activeSheet = activeSheet,
+                        cameraState = cameraState,
+                        settings = settings,
+                        selectedParam = selectedParam,
+                        onSelectParam = { selectedParam = it },
+                        onSelectExposureValue = onSelectExposureValue,
+                        onSetLoupeZoom = onSetLoupeZoom,
+                        onUpdateOverlays = onUpdateOverlays,
+                        onCloseSheet = { setSheet(ActiveDockSheet.NONE) },
+                    )
                 }
 
                 if (!cleanMode && settings.railSide == RailSide.RIGHT) {
@@ -207,47 +246,54 @@ fun AlphaViewScreen(
                         state = cameraState,
                         settings = settings,
                         photoCount = photoCount,
-                        exposureOpen = showExposurePanel,
+                        exposureOpen = activeSheet == ActiveDockSheet.EXPOSURE,
+                        loupeOpen = activeSheet == ActiveDockSheet.LOUPE,
+                        overlaysOpen = activeSheet == ActiveDockSheet.OVERLAYS,
                         onToggleRec = onToggleRec,
                         onTakePhoto = onTakePhoto,
-                        onToggleExposure = { onSetShowExposurePanel(!showExposurePanel) },
+                        onToggleExposure = { toggleSheet(ActiveDockSheet.EXPOSURE) },
                         onTogglePeaking = onTogglePeaking,
                         onToggleZebra = onToggleZebra,
+                        onToggleHistogram = onToggleHistogram,
+                        onToggleLoupePanel = { toggleSheet(ActiveDockSheet.LOUPE) },
                         onToggleMirror = onToggleMirror,
-                        onToggleLoupe = onToggleLoupe,
-                        onToggleGrid = onToggleGrid,
+                        onTapGrid = onToggleGridQuick,
+                        onLongPressGrid = { setSheet(ActiveDockSheet.OVERLAYS) },
                         onOpenGallery = onOpenGallery,
-                        onEnterCleanMode = { onSetCleanMode(true) },
+                        onEnterCleanMode = {
+                            setSheet(ActiveDockSheet.NONE)
+                            onSetCleanMode(true)
+                        },
                         onOpenSettings = onOpenSettings,
                     )
                 }
             }
         } else {
-            // Google Pixel 7a Hochformat: Symmetrisches, modernes Kamera-Monitor-Layout
             LiveViewStage(
                 frame = currentFrame,
                 cameraState = cameraState,
                 settings = settings,
                 cleanMode = cleanMode,
+                isLandscape = false,
+                shutterFlashTick = shutterFlashTick,
                 onTouchAf = onTouchAf,
+                onPrimaryTrigger = { if (isVideoPrimary) onToggleRec() else onTakePhoto() },
                 onExitCleanMode = { onSetCleanMode(false) },
                 modifier = Modifier.weight(1f).fillMaxWidth(),
             )
 
-            AnimatedVisibility(
-                visible = !cleanMode && showExposurePanel,
-                enter = slideInVertically { it } + fadeIn(tween(180)),
-                exit = slideOutVertically { it } + fadeOut(tween(150)),
-            ) {
-                ImagingEdgeExposurePanel(
-                    state = cameraState,
-                    selectedParam = selectedParam,
-                    onSelectParam = { selectedParam = it },
-                    onSelectMode = onSelectExposureMode,
-                    onSelectValue = onSelectExposureValue,
-                    onClose = { onSetShowExposurePanel(false) },
-                )
-            }
+            DockSubPanels(
+                visible = !cleanMode,
+                activeSheet = activeSheet,
+                cameraState = cameraState,
+                settings = settings,
+                selectedParam = selectedParam,
+                onSelectParam = { selectedParam = it },
+                onSelectExposureValue = onSelectExposureValue,
+                onSetLoupeZoom = onSetLoupeZoom,
+                onUpdateOverlays = onUpdateOverlays,
+                onCloseSheet = { setSheet(ActiveDockSheet.NONE) },
+            )
 
             AnimatedVisibility(
                 visible = !cleanMode,
@@ -258,17 +304,24 @@ fun AlphaViewScreen(
                     state = cameraState,
                     settings = settings,
                     photoCount = photoCount,
-                    exposureOpen = showExposurePanel,
+                    exposureOpen = activeSheet == ActiveDockSheet.EXPOSURE,
+                    loupeOpen = activeSheet == ActiveDockSheet.LOUPE,
+                    overlaysOpen = activeSheet == ActiveDockSheet.OVERLAYS,
                     onToggleRec = onToggleRec,
                     onTakePhoto = onTakePhoto,
-                    onToggleExposure = { onSetShowExposurePanel(!showExposurePanel) },
+                    onToggleExposure = { toggleSheet(ActiveDockSheet.EXPOSURE) },
                     onTogglePeaking = onTogglePeaking,
                     onToggleZebra = onToggleZebra,
-                    onToggleLoupe = onToggleLoupe,
+                    onToggleHistogram = onToggleHistogram,
+                    onToggleLoupePanel = { toggleSheet(ActiveDockSheet.LOUPE) },
                     onToggleMirror = onToggleMirror,
-                    onToggleGrid = onToggleGrid,
+                    onTapGrid = onToggleGridQuick,
+                    onLongPressGrid = { setSheet(ActiveDockSheet.OVERLAYS) },
                     onOpenGallery = onOpenGallery,
-                    onEnterCleanMode = { onSetCleanMode(true) },
+                    onEnterCleanMode = {
+                        setSheet(ActiveDockSheet.NONE)
+                        onSetCleanMode(true)
+                    },
                     onOpenSettings = onOpenSettings,
                 )
             }
@@ -276,81 +329,121 @@ fun AlphaViewScreen(
     }
 }
 
+@Composable
+private fun DockSubPanels(
+    visible: Boolean,
+    activeSheet: ActiveDockSheet,
+    cameraState: CameraState,
+    settings: UserSettings,
+    selectedParam: ExposureParam,
+    onSelectParam: (ExposureParam) -> Unit,
+    onSelectExposureValue: (ExposureParam, String) -> Unit,
+    onSetLoupeZoom: (Float) -> Unit,
+    onUpdateOverlays: (OverlaySettings) -> Unit,
+    onCloseSheet: () -> Unit,
+) {
+    AnimatedVisibility(
+        visible = visible && activeSheet == ActiveDockSheet.EXPOSURE,
+        enter = slideInVertically { it / 2 } + fadeIn(tween(160)),
+        exit = slideOutVertically { it / 2 } + fadeOut(tween(130)),
+    ) {
+        ImagingEdgeExposurePanel(
+            state = cameraState,
+            selectedParam = selectedParam,
+            onSelectParam = onSelectParam,
+            onSelectValue = onSelectExposureValue,
+            onClose = onCloseSheet,
+        )
+    }
+
+    AnimatedVisibility(
+        visible = visible && activeSheet == ActiveDockSheet.LOUPE,
+        enter = slideInVertically { it / 2 } + fadeIn(tween(170)),
+        exit = slideOutVertically { it / 2 } + fadeOut(tween(130)),
+    ) {
+        LoupeZoomPanel(
+            zoom = if (settings.loupeEnabled) settings.loupeZoom else 1.0f,
+            onChangeZoom = onSetLoupeZoom,
+            onClose = onCloseSheet,
+        )
+    }
+
+    AnimatedVisibility(
+        visible = visible && activeSheet == ActiveDockSheet.OVERLAYS,
+        enter = slideInVertically { it / 2 } + fadeIn(tween(170)),
+        exit = slideOutVertically { it / 2 } + fadeOut(tween(130)),
+    ) {
+        OverlayPickerPanel(
+            overlays = settings.overlays,
+            onUpdate = onUpdateOverlays,
+            onClose = onCloseSheet,
+        )
+    }
+}
+
 /**
- * Kompakter Foto/Video-Schieber (📷 | 🎬) für oben links.
+ * Sehr dezenter WLAN-Signalstärke- & Latenz-Indikator für die obere Statusleiste.
  */
 @Composable
-private fun CompactShootModeSlider(
-    mode: ShootMode,
-    isRecording: Boolean,
-    onSelect: (ShootMode) -> Unit,
+private fun SubtleWifiSignalLatency(
+    connected: Boolean,
+    transportKind: ActiveTransportKind,
+    signalBars: Int,
+    latencyMs: Int?,
+    fps: Int,
+    showFps: Boolean,
+    onClick: () -> Unit,
 ) {
-    val haptic = LocalHapticFeedback.current
-    val thumbOffset by animateDpAsState(
-        targetValue = if (mode == ShootMode.STILL) 0.dp else 32.dp,
-        animationSpec = spring(dampingRatio = 0.8f, stiffness = 520f),
-        label = "shootSlider",
-    )
-    val thumbColor by animateColorAsState(
-        targetValue = if (mode == ShootMode.MOVIE && isRecording) SignalRecRed else MaterialTheme.colorScheme.primary,
-        animationSpec = tween(160),
-        label = "shootThumbColor",
-    )
+    val barActiveColor = when {
+        !connected -> SignalRecRed.copy(alpha = 0.65f)
+        signalBars >= 3 -> MaterialTheme.colorScheme.primary.copy(alpha = 0.72f)
+        signalBars == 2 -> Color(0xFFC4861C)
+        else -> SignalRecRed.copy(alpha = 0.78f)
+    }
+    val barInactiveColor = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.20f)
+    val mutedText = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.78f)
 
-    Box(
+    Row(
         modifier = Modifier
-            .width(68.dp)
-            .height(32.dp)
-            .clip(RoundedCornerShape(10.dp))
-            .background(MaterialTheme.colorScheme.surface)
-            .border(1.dp, MaterialTheme.colorScheme.outline, RoundedCornerShape(10.dp))
-            .padding(2.dp),
+            .clip(RoundedCornerShape(9.dp))
+            .clickable(onClick = onClick)
+            .padding(horizontal = 6.dp, vertical = 5.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(5.dp),
     ) {
-        // Gleitender Hintergrund-Schieber
-        Box(
-            modifier = Modifier
-                .offset(x = thumbOffset)
-                .width(32.dp)
-                .fillMaxHeight()
-                .clip(RoundedCornerShape(8.dp))
-                .background(thumbColor)
-        )
-        Row(modifier = Modifier.fillMaxSize()) {
-            Box(
-                modifier = Modifier
-                    .weight(1f)
-                    .fillMaxHeight()
-                    .clickable(enabled = !isRecording) {
-                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                        onSelect(ShootMode.STILL)
-                    },
-                contentAlignment = Alignment.Center,
-            ) {
-                Icon(
-                    imageVector = Icons.Rounded.CameraAlt,
-                    contentDescription = "Fotomodus",
-                    tint = if (mode == ShootMode.STILL) Color.White else MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.size(16.dp),
-                )
-            }
-            Box(
-                modifier = Modifier
-                    .weight(1f)
-                    .fillMaxHeight()
-                    .clickable(enabled = !isRecording) {
-                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                        onSelect(ShootMode.MOVIE)
-                    },
-                contentAlignment = Alignment.Center,
-            ) {
-                Icon(
-                    imageVector = Icons.Rounded.Videocam,
-                    contentDescription = "Videomodus",
-                    tint = if (mode == ShootMode.MOVIE) Color.White else MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.size(16.dp),
+        // 4 dezente Mini-Signalbalken
+        Row(
+            verticalAlignment = Alignment.Bottom,
+            horizontalArrangement = Arrangement.spacedBy(1.6.dp),
+            modifier = Modifier.height(11.dp),
+        ) {
+            val heights = listOf(3.5.dp, 5.8.dp, 8.2.dp, 10.6.dp)
+            heights.forEachIndexed { idx, h ->
+                val active = connected && signalBars > idx
+                Box(
+                    modifier = Modifier
+                        .width(2.2.dp)
+                        .height(h)
+                        .clip(RoundedCornerShape(1.dp))
+                        .background(if (active) barActiveColor else barInactiveColor)
                 )
             }
         }
+
+        val latencyLabel = when {
+            !connected -> "Getrennt"
+            latencyMs != null -> "${latencyMs}ms"
+            transportKind == ActiveTransportKind.USB -> "USB"
+            else -> "Live"
+        }
+        Text(
+            text = if (showFps && connected && fps > 0) "$latencyLabel · ${fps}fps" else latencyLabel,
+            style = TelemetryTextStyle,
+            fontSize = 10.sp,
+            color = mutedText,
+            maxLines = 1,
+            softWrap = false,
+        )
     }
 }
 
@@ -359,10 +452,11 @@ private fun TopTelemetryBar(
     state: CameraState,
     isPortrait: Boolean,
     exposureOpen: Boolean,
-    onSelectShootMode: (ShootMode) -> Unit,
     onTapConnect: () -> Unit,
     onTapExposure: () -> Unit,
 ) {
+    val isVideo = state.shootMode == ShootMode.MOVIE || state.isRecording
+
     Surface(
         color = MaterialTheme.colorScheme.background,
         tonalElevation = 0.dp,
@@ -371,50 +465,58 @@ private fun TopTelemetryBar(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(48.dp)
+                    .height(44.dp)
                     .padding(horizontal = 10.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                // Oben links: Kleiner Foto / Video Schieber
-                CompactShootModeSlider(
-                    mode = state.shootMode,
-                    isRecording = state.isRecording,
-                    onSelect = onSelectShootMode,
-                )
-
-                // Kamera-Status (antippbar für Schnellverbindung/Setup)
+                // Oben links: Automatisch erkannter Kameramodus (Foto/Video + M/A/S/P/AUTO/SCN/S&Q)
                 Row(
                     modifier = Modifier
-                        .clip(RoundedCornerShape(10.dp))
-                        .background(MaterialTheme.colorScheme.surface)
-                        .border(1.dp, MaterialTheme.colorScheme.outline, RoundedCornerShape(10.dp))
-                        .clickable(onClick = onTapConnect)
-                        .padding(horizontal = 8.dp, vertical = 6.dp),
+                        .clip(RoundedCornerShape(9.dp))
+                        .background(
+                            if (state.isRecording) SignalRecRed else MaterialTheme.colorScheme.surface
+                        )
+                        .border(
+                            1.dp,
+                            if (state.isRecording) SignalRecRed else MaterialTheme.colorScheme.outline,
+                            RoundedCornerShape(9.dp),
+                        )
+                        .padding(horizontal = 7.dp, vertical = 5.dp),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
-                    Box(
-                        modifier = Modifier
-                            .size(7.dp)
-                            .clip(CircleShape)
-                            .background(
-                                if (state.connected) MaterialTheme.colorScheme.primary else SignalRecRed
-                            )
+                    Icon(
+                        imageVector = if (isVideo) Icons.Rounded.Videocam else Icons.Rounded.CameraAlt,
+                        contentDescription = if (isVideo) "Videomodus erkannt" else "Fotomodus erkannt",
+                        tint = if (state.isRecording) Color.White else MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(13.dp),
                     )
                     Text(
-                        text = if (isPortrait) "${state.fps} FPS" else "${state.modelName} · ${state.activeTransport.name} · ${state.fps} FPS",
+                        text = state.cameraModeLabel,
                         style = TelemetryTextStyle,
                         fontSize = 11.sp,
-                        color = MaterialTheme.colorScheme.onSurface,
+                        fontWeight = FontWeight.Bold,
+                        color = if (state.isRecording) Color.White else MaterialTheme.colorScheme.onSurface,
                         maxLines = 1,
                         softWrap = false,
                     )
                 }
 
+                // Sehr dezenter WLAN-Signal- & Latenz-Indikator
+                SubtleWifiSignalLatency(
+                    connected = state.connected,
+                    transportKind = state.activeTransport,
+                    signalBars = state.wifiSignalBars,
+                    latencyMs = state.latencyMs,
+                    fps = state.fps,
+                    showFps = !isPortrait,
+                    onClick = onTapConnect,
+                )
+
                 Spacer(Modifier.weight(1f))
 
-                // Belichtungs-Auslesung (antippbar für Drehregler)
+                // Belichtungswerte (antippbar für Drehregler)
                 val expBg by animateColorAsState(
                     if (exposureOpen) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surface,
                     tween(140),
@@ -427,32 +529,29 @@ private fun TopTelemetryBar(
                 )
                 Row(
                     modifier = Modifier
-                        .clip(RoundedCornerShape(10.dp))
+                        .clip(RoundedCornerShape(9.dp))
                         .background(expBg)
-                        .border(1.dp, expBorder, RoundedCornerShape(10.dp))
+                        .border(1.dp, expBorder, RoundedCornerShape(9.dp))
                         .clickable(onClick = onTapExposure)
-                        .padding(horizontal = 9.dp, vertical = 6.dp),
+                        .padding(horizontal = 8.dp, vertical = 5.dp),
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Text(
-                        state.exposureMode.code,
-                        style = TelemetryTextStyle,
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.Bold,
-                        color = MaterialTheme.colorScheme.primary,
-                        maxLines = 1,
-                        softWrap = false,
-                    )
                     Text(state.shutterSpeed, style = TelemetryTextStyle, fontSize = 11.sp, maxLines = 1, softWrap = false)
                     Text("F${state.fNumber}", style = TelemetryTextStyle, fontSize = 11.sp, maxLines = 1, softWrap = false)
                     Text("ISO ${state.iso}", style = TelemetryTextStyle, fontSize = 11.sp, maxLines = 1, softWrap = false)
                     if (!isPortrait) {
-                        Text("${state.ev} EV", style = TelemetryTextStyle, fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, softWrap = false)
+                        Text(
+                            "${state.ev} EV",
+                            style = TelemetryTextStyle,
+                            fontSize = 11.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            softWrap = false,
+                        )
                     }
                 }
 
-                // REC-Timer (nur bei Aufnahme in Signalrot) oder kompakter Akku-Wert
                 if (state.isRecording) {
                     val hrs = state.recSeconds / 3600
                     val mins = (state.recSeconds % 3600) / 60
@@ -462,26 +561,17 @@ private fun TopTelemetryBar(
                         modifier = Modifier
                             .clip(RoundedCornerShape(8.dp))
                             .background(SignalRecRed)
-                            .padding(horizontal = 8.dp, vertical = 5.dp)
+                            .padding(horizontal = 7.dp, vertical = 4.dp)
                     ) {
-                        Text(timer, style = TelemetryTextStyle, fontSize = 11.sp, color = Color.White, maxLines = 1, softWrap = false)
+                        Text(timer, style = TelemetryTextStyle, fontSize = 10.sp, color = Color.White, maxLines = 1, softWrap = false)
                     }
-                } else if (!isPortrait) {
-                    Text(
-                        "${state.batteryPercent}%",
-                        style = TelemetryTextStyle,
-                        fontSize = 11.sp,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                        softWrap = false,
-                    )
                 }
             }
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(1.dp)
-                    .background(MaterialTheme.colorScheme.outline.copy(alpha = 0.65f))
+                    .background(MaterialTheme.colorScheme.outline.copy(alpha = 0.55f))
             )
         }
     }
@@ -493,15 +583,27 @@ private fun LiveViewStage(
     cameraState: CameraState,
     settings: UserSettings,
     cleanMode: Boolean,
+    isLandscape: Boolean,
+    shutterFlashTick: Int,
     onTouchAf: (Float, Float) -> Unit,
+    onPrimaryTrigger: () -> Unit,
     onExitCleanMode: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val haptic = LocalHapticFeedback.current
     var stageSize by remember { mutableStateOf(IntSize.Zero) }
     var visibleAfTimestamp by remember { mutableStateOf(0L) }
     val afPoint = cameraState.touchAf
 
-    // Blendet den Fokusrahmen sanft nach 2.2 Sekunden aus
+    // Kurzes Auslöse-Aufblitzen beim Fotografieren
+    val flashAlpha = remember { Animatable(0f) }
+    LaunchedEffect(shutterFlashTick) {
+        if (shutterFlashTick > 0) {
+            flashAlpha.snapTo(0.45f)
+            flashAlpha.animateTo(0f, tween(160))
+        }
+    }
+
     LaunchedEffect(afPoint?.timestampMs) {
         if (afPoint != null) {
             visibleAfTimestamp = afPoint.timestampMs
@@ -512,11 +614,23 @@ private fun LiveViewStage(
         }
     }
 
+    val targetZoom = if (settings.loupeEnabled) settings.loupeZoom.coerceIn(1.0f, 4.0f) else 1.0f
     val loupeScale by animateFloatAsState(
-        targetValue = if (settings.loupeEnabled) 2.0f else 1.0f,
-        animationSpec = spring(dampingRatio = 0.82f, stiffness = 360f),
+        targetValue = targetZoom,
+        animationSpec = spring(dampingRatio = 0.84f, stiffness = 420f),
         label = "loupeScale",
     )
+
+    // Echtzeit-Histogramm alle 4 Frames aus aktuellem LiveView-Frame berechnen
+    val histogramMetrics = remember(frame?.sequence?.div(4), settings.histogramEnabled) {
+        if (settings.histogramEnabled && frame != null) {
+            MonitorAgslShaders.computeLiveHistogram(frame.bitmap)
+        } else {
+            null
+        }
+    }
+
+    val isVideoPrimary = cameraState.shootMode == ShootMode.MOVIE || cameraState.isRecording
 
     Box(
         modifier = modifier
@@ -524,9 +638,7 @@ private fun LiveViewStage(
             .onSizeChanged { stageSize = it }
             .pointerInput(settings.mirrorEnabled, cleanMode, frame) {
                 detectTapGestures { offset ->
-                    if (cleanMode) {
-                        onExitCleanMode()
-                    } else if (frame != null) {
+                    if (frame != null) {
                         val rect = MonitorAgslShaders.computeFitImageRect(
                             Size(stageSize.width.toFloat(), stageSize.height.toFloat()),
                             frame.bitmap.width,
@@ -548,6 +660,7 @@ private fun LiveViewStage(
                 settings.peakingSensitivity,
                 settings.zebraEnabled,
                 settings.zebraLevel,
+                settings.zebraShadowsEnabled,
             ) {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                     MonitorAgslShaders.buildRenderEffectOrNull(
@@ -559,6 +672,7 @@ private fun LiveViewStage(
                         peakingSensitivity = settings.peakingSensitivity,
                         zebraEnabled = settings.zebraEnabled,
                         zebraLevel = settings.zebraLevel,
+                        zebraShadowsEnabled = settings.zebraShadowsEnabled,
                     )?.asComposeRenderEffect()
                 } else {
                     null
@@ -578,39 +692,95 @@ private fun LiveViewStage(
                     },
             )
 
-            // Kompositionsraster & Touch-AF Sucherrahmen exakt auf imageRect
+            // Alle 5 Kompositions-Überlagerungen & Touch-AF exakt auf imageRect
             Canvas(modifier = Modifier.fillMaxSize()) {
                 val rect = MonitorAgslShaders.computeFitImageRect(size, frame.bitmap.width, frame.bitmap.height)
-                if (settings.overlays.ruleOfThirds && rect.width > 0f) {
+                if (rect.width > 0f && rect.height > 0f) {
+                    val ov = settings.overlays
+                    val lineCol = Color.White.copy(alpha = 0.44f)
+                    val subtleCol = Color.White.copy(alpha = 0.28f)
                     val stroke = 1.4f
-                    val col = Color.White.copy(alpha = 0.42f)
-                    for (i in 1..2) {
-                        val x = rect.left + rect.width * (i / 3f)
-                        val y = rect.top + rect.height * (i / 3f)
-                        drawLine(col, Offset(x, rect.top), Offset(x, rect.bottom), stroke)
-                        drawLine(col, Offset(rect.left, y), Offset(rect.right, y), stroke)
+
+                    if (ov.ruleOfThirds) {
+                        for (i in 1..2) {
+                            val x = rect.left + rect.width * (i / 3f)
+                            val y = rect.top + rect.height * (i / 3f)
+                            drawLine(lineCol, Offset(x, rect.top), Offset(x, rect.bottom), stroke)
+                            drawLine(lineCol, Offset(rect.left, y), Offset(rect.right, y), stroke)
+                        }
                     }
-                }
 
-                // Touch-AF Fokusrahmen
-                if (afPoint != null && afPoint.timestampMs == visibleAfTimestamp && rect.width > 0f) {
-                    val nx = if (settings.mirrorEnabled) 1f - afPoint.x else afPoint.x
-                    val cx = rect.left + rect.width * nx
-                    val cy = rect.top + rect.height * afPoint.y
-                    val half = 26.dp.toPx()
-                    val arm = 10.dp.toPx()
-                    val afCol = Color(0xFF8BE2A8)
-                    val sw = 2.4.dp.toPx()
+                    if (ov.goldenRatio) {
+                        val phiA = 0.382f
+                        val phiB = 0.618f
+                        val goldCol = Color(0xFFFFD87A).copy(alpha = 0.48f)
+                        for (f in listOf(phiA, phiB)) {
+                            val x = rect.left + rect.width * f
+                            val y = rect.top + rect.height * f
+                            drawLine(goldCol, Offset(x, rect.top), Offset(x, rect.bottom), stroke)
+                            drawLine(goldCol, Offset(rect.left, y), Offset(rect.right, y), stroke)
+                        }
+                    }
 
-                    drawLine(afCol, Offset(cx - half, cy - half), Offset(cx - half + arm, cy - half), sw, StrokeCap.Round)
-                    drawLine(afCol, Offset(cx - half, cy - half), Offset(cx - half, cy - half + arm), sw, StrokeCap.Round)
-                    drawLine(afCol, Offset(cx + half, cy - half), Offset(cx + half - arm, cy - half), sw, StrokeCap.Round)
-                    drawLine(afCol, Offset(cx + half, cy - half), Offset(cx + half, cy - half + arm), sw, StrokeCap.Round)
-                    drawLine(afCol, Offset(cx - half, cy + half), Offset(cx - half + arm, cy + half), sw, StrokeCap.Round)
-                    drawLine(afCol, Offset(cx - half, cy + half), Offset(cx - half, cy + half - arm), sw, StrokeCap.Round)
-                    drawLine(afCol, Offset(cx + half, cy + half), Offset(cx + half - arm, cy + half), sw, StrokeCap.Round)
-                    drawLine(afCol, Offset(cx + half, cy + half), Offset(cx + half, cy + half - arm), sw, StrokeCap.Round)
-                    drawCircle(afCol, radius = 2.5.dp.toPx(), center = Offset(cx, cy))
+                    if (ov.reels916) {
+                        val targetW = (rect.height * (9f / 16f)).coerceAtMost(rect.width)
+                        val left = rect.left + (rect.width - targetW) / 2f
+                        val right = left + targetW
+                        drawRect(Color.Black.copy(alpha = 0.38f), Offset(rect.left, rect.top), Size(left - rect.left, rect.height))
+                        drawRect(Color.Black.copy(alpha = 0.38f), Offset(right, rect.top), Size(rect.right - right, rect.height))
+                        drawRect(
+                            color = Color.White.copy(alpha = 0.7f),
+                            topLeft = Offset(left, rect.top),
+                            size = Size(targetW, rect.height),
+                            style = Stroke(width = 1.8f),
+                        )
+                    }
+
+                    if (ov.cinema239) {
+                        val targetH = (rect.width / 2.39f).coerceAtMost(rect.height)
+                        val top = rect.top + (rect.height - targetH) / 2f
+                        val bottom = top + targetH
+                        drawRect(Color.Black.copy(alpha = 0.48f), Offset(rect.left, rect.top), Size(rect.width, top - rect.top))
+                        drawRect(Color.Black.copy(alpha = 0.48f), Offset(rect.left, bottom), Size(rect.width, rect.bottom - bottom))
+                        drawLine(Color.White.copy(alpha = 0.6f), Offset(rect.left, top), Offset(rect.right, top), 1.4f)
+                        drawLine(Color.White.copy(alpha = 0.6f), Offset(rect.left, bottom), Offset(rect.right, bottom), 1.4f)
+                    }
+
+                    if (ov.centerSafe90) {
+                        val insetX = rect.width * 0.05f
+                        val insetY = rect.height * 0.05f
+                        drawRect(
+                            color = subtleCol,
+                            topLeft = Offset(rect.left + insetX, rect.top + insetY),
+                            size = Size(rect.width - insetX * 2f, rect.height - insetY * 2f),
+                            style = Stroke(width = 1.4f),
+                        )
+                        val cx = rect.left + rect.width / 2f
+                        val cy = rect.top + rect.height / 2f
+                        drawLine(lineCol, Offset(cx - 8.dp.toPx(), cy), Offset(cx + 8.dp.toPx(), cy), 1.4f)
+                        drawLine(lineCol, Offset(cx, cy - 8.dp.toPx()), Offset(cx, cy + 8.dp.toPx()), 1.4f)
+                    }
+
+                    // Touch-AF Fokusrahmen
+                    if (afPoint != null && afPoint.timestampMs == visibleAfTimestamp) {
+                        val nx = if (settings.mirrorEnabled) 1f - afPoint.x else afPoint.x
+                        val cx = rect.left + rect.width * nx
+                        val cy = rect.top + rect.height * afPoint.y
+                        val half = 26.dp.toPx()
+                        val arm = 10.dp.toPx()
+                        val afCol = Color(0xFF8BE2A8)
+                        val sw = 2.4.dp.toPx()
+
+                        drawLine(afCol, Offset(cx - half, cy - half), Offset(cx - half + arm, cy - half), sw, StrokeCap.Round)
+                        drawLine(afCol, Offset(cx - half, cy - half), Offset(cx - half, cy - half + arm), sw, StrokeCap.Round)
+                        drawLine(afCol, Offset(cx + half, cy - half), Offset(cx + half - arm, cy - half), sw, StrokeCap.Round)
+                        drawLine(afCol, Offset(cx + half, cy - half), Offset(cx + half, cy - half + arm), sw, StrokeCap.Round)
+                        drawLine(afCol, Offset(cx - half, cy + half), Offset(cx - half + arm, cy + half), sw, StrokeCap.Round)
+                        drawLine(afCol, Offset(cx - half, cy + half), Offset(cx - half, cy + half - arm), sw, StrokeCap.Round)
+                        drawLine(afCol, Offset(cx + half, cy + half), Offset(cx + half - arm, cy + half), sw, StrokeCap.Round)
+                        drawLine(afCol, Offset(cx + half, cy + half), Offset(cx + half, cy + half - arm), sw, StrokeCap.Round)
+                        drawCircle(afCol, radius = 2.5.dp.toPx(), center = Offset(cx, cy))
+                    }
                 }
             }
         } else {
@@ -625,14 +795,23 @@ private fun LiveViewStage(
                     fontSize = 14.sp,
                 )
                 Text(
-                    text = "Tippe oben links auf Status oder unten auf Setup",
+                    text = "Tippe oben auf Signal oder unten auf Setup",
                     color = Color.White.copy(alpha = 0.65f),
                     fontSize = 12.sp,
                 )
             }
         }
 
-        // Dezenter Hinweis-Indikator für aktive Monitor-Helfer (Schärfe-Rot / Zebra-Überbelichtung)
+        // Sofortiges Auslöser-Feedback (sanftes weißes Aufblitzen)
+        if (flashAlpha.value > 0.01f) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color.White.copy(alpha = flashAlpha.value))
+            )
+        }
+
+        // Dezente aktive Helfer-Badges oben links
         if (!cleanMode && (settings.peakingEnabled || settings.zebraEnabled || settings.loupeEnabled)) {
             Row(
                 modifier = Modifier
@@ -642,35 +821,237 @@ private fun LiveViewStage(
             ) {
                 if (settings.peakingEnabled) {
                     LiveViewOverlayTag(
-                        text = "Schärfe ${settings.peakingColor.label}",
+                        text = "Schärfe",
                         accentDot = Color(settings.peakingColor.argb),
                     )
                 }
                 if (settings.zebraEnabled) {
                     LiveViewOverlayTag(
-                        text = "Zebra ${settings.zebraLevel.percent}% (Überbelichtung)",
+                        text = if (settings.zebraShadowsEnabled) "Zebra ±${settings.zebraLevel.percent}%" else "Zebra ${settings.zebraLevel.percent}%",
                         accentDot = Color.White,
                     )
                 }
                 if (settings.loupeEnabled) {
                     LiveViewOverlayTag(
-                        text = "Lupe 2×",
+                        text = "${"%.1f".format(settings.loupeZoom)}×",
                         accentDot = Color(0xFF8BE2A8),
                     )
                 }
             }
         }
 
+        // Einblendbares Echtzeit-Histogramm + Live-Belichtungsbalance (unten links: kollidiert nie mit Bannern oben!)
+        AnimatedVisibility(
+            visible = histogramMetrics != null,
+            enter = fadeIn(tween(180)),
+            exit = fadeOut(tween(150)),
+            modifier = Modifier
+                .align(Alignment.BottomStart)
+                .padding(10.dp),
+        ) {
+            histogramMetrics?.let { metrics ->
+                LiveHistogramHud(
+                    metrics = metrics,
+                    cameraEv = cameraState.ev,
+                )
+            }
+        }
+
+        // Clean Mode: Schwebender Auslöser + EIN einziger kompakter Einblenden-Button (kein langer Text!)
         if (cleanMode) {
-            Button(
-                onClick = onExitCleanMode,
-                shape = RoundedCornerShape(14.dp),
+            var pressed by remember { mutableStateOf(false) }
+            val btnScale by animateFloatAsState(
+                targetValue = if (pressed) 0.90f else 1f,
+                animationSpec = spring(dampingRatio = 0.65f, stiffness = 580f),
+                label = "cleanShutterScale",
+            )
+            LaunchedEffect(pressed) {
+                if (pressed) {
+                    delay(120L)
+                    pressed = false
+                }
+            }
+
+            // Auslöser bleibt im Clean Mode voll nutzbar!
+            Box(
+                modifier = Modifier
+                    .align(if (isLandscape) Alignment.CenterEnd else Alignment.BottomCenter)
+                    .padding(if (isLandscape) 18.dp else 22.dp)
+                    .size(62.dp)
+                    .scale(btnScale)
+                    .clip(CircleShape)
+                    .background(Color.Black.copy(alpha = 0.34f))
+                    .border(
+                        width = 2.8.dp,
+                        color = if (isVideoPrimary) SignalRecRed else Color.White.copy(alpha = 0.92f),
+                        shape = CircleShape,
+                    )
+                    .padding(6.dp)
+                    .clip(CircleShape)
+                    .background(
+                        when {
+                            cameraState.isRecording -> SignalRecRed
+                            isVideoPrimary -> SignalRecRed.copy(alpha = 0.92f)
+                            else -> Color.White.copy(alpha = 0.92f)
+                        }
+                    )
+                    .clickable {
+                        pressed = true
+                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                        onPrimaryTrigger()
+                    },
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    imageVector = when {
+                        cameraState.isRecording -> Icons.Rounded.Stop
+                        isVideoPrimary -> Icons.Rounded.Videocam
+                        else -> Icons.Rounded.CameraAlt
+                    },
+                    contentDescription = if (isVideoPrimary) "Videoaufnahme starten oder stoppen" else "Foto auslösen",
+                    tint = if (isVideoPrimary) Color.White else Color(0xFF141816),
+                    modifier = Modifier.size(23.dp),
+                )
+            }
+
+            // Kompakter, dezenter UI-Einblenden-Button (nur Symbol, kein langer Text)
+            Box(
                 modifier = Modifier
                     .align(Alignment.BottomEnd)
                     .padding(16.dp)
-                    .heightIn(min = 46.dp),
+                    .size(44.dp)
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(Color.Black.copy(alpha = 0.54f))
+                    .border(1.dp, Color.White.copy(alpha = 0.28f), RoundedCornerShape(14.dp))
+                    .clickable(onClick = onExitCleanMode),
+                contentAlignment = Alignment.Center,
             ) {
-                Text("UI einblenden", fontWeight = FontWeight.SemiBold)
+                Icon(
+                    imageVector = Icons.Rounded.Visibility,
+                    contentDescription = "UI einblenden",
+                    tint = Color.White,
+                    modifier = Modifier.size(20.dp),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun LiveHistogramHud(
+    metrics: LiveHistogramMetrics,
+    cameraEv: String,
+) {
+    val ev = metrics.exposureBalanceEv
+    val (statusText, statusColor) = when {
+        ev > 0.75f -> "Überbelichtet" to Color(0xFFFF6B57)
+        ev < -0.75f -> "Unterbelichtet" to Color(0xFF5FB3FF)
+        metrics.highlightClipPct > 6.5f -> "Lichter clippen" to Color(0xFFF5B041)
+        metrics.shadowClipPct > 8.5f -> "Schatten clippen" to Color(0xFF5FB3FF)
+        else -> "Ausgewogen" to Color(0xFF8BE2A8)
+    }
+    val evFormatted = if (ev >= 0f) "+${"%.1f".format(ev)}" else "${"%.1f".format(ev)}"
+
+    Column(
+        modifier = Modifier
+            .width(156.dp)
+            .clip(RoundedCornerShape(11.dp))
+            .background(Color(0xB80E1210))
+            .border(1.dp, Color.White.copy(alpha = 0.16f), RoundedCornerShape(11.dp))
+            .padding(horizontal = 8.dp, vertical = 6.dp),
+        verticalArrangement = Arrangement.spacedBy(5.dp),
+    ) {
+        // RGB + Luma Histogramm-Grafik
+        Canvas(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(44.dp)
+        ) {
+            val w = size.width
+            val h = size.height
+            val n = metrics.bins.size
+            if (n < 2) return@Canvas
+
+            // Dezente Vertikal-Hilfslinien
+            for (i in 1..3) {
+                val gx = w * (i / 4f)
+                drawLine(Color.White.copy(alpha = 0.12f), Offset(gx, 0f), Offset(gx, h), 1f)
+            }
+
+            fun drawChannel(bins: FloatArray, fill: Color, stroke: Color) {
+                val path = Path().apply {
+                    moveTo(0f, h)
+                    for (i in bins.indices) {
+                        val x = (i.toFloat() / (n - 1)) * w
+                        val y = h - (bins[i].coerceIn(0f, 1f) * (h - 2f))
+                        lineTo(x, y)
+                    }
+                    lineTo(w, h)
+                    close()
+                }
+                drawPath(path, color = fill)
+                drawPath(path, color = stroke, style = Stroke(width = 1.1f))
+            }
+
+            drawChannel(metrics.redBins, Color(0x40FF4D42), Color(0xAAFF5E54))
+            drawChannel(metrics.greenBins, Color(0x3857E389), Color(0xAA6BF09A))
+            drawChannel(metrics.blueBins, Color(0x404AA3FF), Color(0xAA5DB4FF))
+            drawChannel(metrics.bins, Color(0x45FFFFFF), Color(0xDDF4F7F5))
+        }
+
+        // Live-Belichtungswaage (-2 .. 0 .. +2 EV)
+        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Canvas(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(10.dp)
+            ) {
+                val midY = size.height / 2f
+                drawRoundRect(
+                    color = Color.White.copy(alpha = 0.18f),
+                    topLeft = Offset(0f, midY - 1.5f),
+                    size = Size(size.width, 3f),
+                    cornerRadius = CornerRadius(2f, 2f),
+                )
+                // 5 Markierungen (-2, -1, 0, +1, +2)
+                for (i in 0..4) {
+                    val tx = size.width * (i / 4f)
+                    val tickH = if (i == 2) 8f else 5f
+                    drawLine(
+                        color = Color.White.copy(alpha = if (i == 2) 0.7f else 0.35f),
+                        start = Offset(tx, midY - tickH / 2f),
+                        end = Offset(tx, midY + tickH / 2f),
+                        strokeWidth = if (i == 2) 1.6f else 1f,
+                    )
+                }
+                val norm = ((ev + 2f) / 4f).coerceIn(0.03f, 0.97f)
+                drawCircle(
+                    color = statusColor,
+                    radius = 4.2f,
+                    center = Offset(size.width * norm, midY),
+                )
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = statusText,
+                    color = statusColor,
+                    fontSize = 9.5.sp,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    softWrap = false,
+                )
+                Text(
+                    text = "$evFormatted · EV $cameraEv",
+                    style = TelemetryTextStyle,
+                    color = Color.White.copy(alpha = 0.78f),
+                    fontSize = 9.sp,
+                    maxLines = 1,
+                    softWrap = false,
+                )
             }
         }
     }
@@ -681,173 +1062,204 @@ private fun LiveViewOverlayTag(text: String, accentDot: Color) {
     Row(
         modifier = Modifier
             .clip(RoundedCornerShape(8.dp))
-            .background(Color.Black.copy(alpha = 0.62f))
-            .padding(horizontal = 8.dp, vertical = 4.dp),
+            .background(Color.Black.copy(alpha = 0.60f))
+            .padding(horizontal = 7.dp, vertical = 3.5.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(5.dp),
     ) {
-        Box(modifier = Modifier.size(7.dp).clip(CircleShape).background(accentDot))
+        Box(modifier = Modifier.size(6.dp).clip(CircleShape).background(accentDot))
         Text(text, color = Color.White, fontSize = 10.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, softWrap = false)
     }
 }
 
+/**
+ * Icon-Only Werkzeug-Button (kein Text unterhalb der Symbole!) mit optionalem Long-Press & Zähler-Badge.
+ */
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun IconOnlyTile(
+    icon: ImageVector,
+    contentDescription: String,
+    active: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    onLongClick: (() -> Unit)? = null,
+    highlightColor: Color = MaterialTheme.colorScheme.primary,
+    badgeCount: Int = 0,
+    hasSubmenuDot: Boolean = false,
+) {
+    val haptic = LocalHapticFeedback.current
+    val bg by animateColorAsState(
+        if (active) highlightColor.copy(alpha = 0.14f) else MaterialTheme.colorScheme.surface,
+        tween(150),
+        label = "iconTileBg",
+    )
+    val border by animateColorAsState(
+        if (active) highlightColor else MaterialTheme.colorScheme.outline,
+        tween(150),
+        label = "iconTileBorder",
+    )
+    val fg by animateColorAsState(
+        if (active) highlightColor else MaterialTheme.colorScheme.onSurface,
+        tween(150),
+        label = "iconTileFg",
+    )
+
+    Box(
+        modifier = modifier
+            .clip(RoundedCornerShape(13.dp))
+            .background(bg)
+            .border(if (active) 1.4.dp else 1.dp, border, RoundedCornerShape(13.dp))
+            .combinedClickable(
+                onClick = {
+                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    onClick()
+                },
+                onLongClick = if (onLongClick != null) {
+                    {
+                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                        onLongClick()
+                    }
+                } else null,
+            ),
+        contentAlignment = Alignment.Center,
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = contentDescription,
+            tint = fg,
+            modifier = Modifier.size(21.dp),
+        )
+        if (badgeCount > 0) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(4.dp)
+                    .clip(CircleShape)
+                    .background(MaterialTheme.colorScheme.primary)
+                    .padding(horizontal = 4.dp, vertical = 1.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    text = if (badgeCount > 99) "99" else badgeCount.toString(),
+                    color = Color.White,
+                    fontSize = 8.5.sp,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                )
+            }
+        } else if (hasSubmenuDot) {
+            // Dezenter Eck-Hinweis für Long-Press-Auswahl (Raster)
+            Box(
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .padding(5.dp)
+                    .size(4.5.dp)
+                    .clip(CircleShape)
+                    .background(fg.copy(alpha = 0.55f))
+            )
+        }
+    }
+}
+
+/**
+ * Schlanke Icon-Only Seitenleiste für Querformat (mehr Platz für das Livebild!).
+ */
 @Composable
 private fun LandscapeControlRail(
     state: CameraState,
     settings: UserSettings,
     photoCount: Int,
     exposureOpen: Boolean,
+    loupeOpen: Boolean,
+    overlaysOpen: Boolean,
     onToggleRec: () -> Unit,
     onTakePhoto: () -> Unit,
     onToggleExposure: () -> Unit,
     onTogglePeaking: () -> Unit,
     onToggleZebra: () -> Unit,
+    onToggleHistogram: () -> Unit,
+    onToggleLoupePanel: () -> Unit,
     onToggleMirror: () -> Unit,
-    onToggleLoupe: () -> Unit,
-    onToggleGrid: () -> Unit,
+    onTapGrid: () -> Unit,
+    onLongPressGrid: () -> Unit,
     onOpenGallery: () -> Unit,
     onEnterCleanMode: () -> Unit,
     onOpenSettings: () -> Unit,
 ) {
+    val haptic = LocalHapticFeedback.current
+    val isVideoPrimary = state.shootMode == ShootMode.MOVIE || state.isRecording
+
     Column(
         modifier = Modifier
-            .width(188.dp)
+            .width(104.dp)
             .fillMaxHeight()
             .background(MaterialTheme.colorScheme.background)
-            .padding(8.dp),
+            .padding(horizontal = 8.dp, vertical = 8.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(7.dp),
     ) {
-        Row(horizontalArrangement = Arrangement.spacedBy(7.dp)) {
-            Button(
-                onClick = onToggleRec,
-                shape = RoundedCornerShape(12.dp),
-                modifier = Modifier.weight(1f).height(50.dp),
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = if (state.isRecording) SignalRecRed else MaterialTheme.colorScheme.surface,
-                    contentColor = if (state.isRecording) Color.White else MaterialTheme.colorScheme.onSurface,
-                ),
-                contentPadding = PaddingValues(4.dp),
-            ) {
-                Icon(
-                    if (state.isRecording) Icons.Rounded.Stop else Icons.Rounded.Videocam,
-                    contentDescription = null,
-                    modifier = Modifier.size(16.dp),
-                )
-                Spacer(Modifier.width(4.dp))
-                Text(if (state.isRecording) "STOPP" else "REC", fontWeight = FontWeight.Bold, fontSize = 12.sp, maxLines = 1, softWrap = false)
-            }
-            Button(
-                onClick = onTakePhoto,
-                shape = RoundedCornerShape(12.dp),
-                modifier = Modifier.weight(1f).height(50.dp),
-                contentPadding = PaddingValues(4.dp),
-            ) {
-                Icon(Icons.Rounded.CameraAlt, contentDescription = null, modifier = Modifier.size(16.dp))
-                Spacer(Modifier.width(4.dp))
-                Text("Foto", fontWeight = FontWeight.Bold, fontSize = 12.sp, maxLines = 1, softWrap = false)
-            }
-        }
-
-        RailRow("Belicht.", Icons.Rounded.Tune, onToggleExposure, "Schärfe", Icons.Rounded.CenterFocusStrong, onTogglePeaking, leftActive = exposureOpen, rightActive = settings.peakingEnabled)
-        RailRow("Zebra", Icons.Rounded.WbSunny, onToggleZebra, "Lupe 2×", Icons.Rounded.ZoomIn, onToggleLoupe, leftActive = settings.zebraEnabled, rightActive = settings.loupeEnabled)
-        RailRow("Spiegel", Icons.Rounded.Flip, onToggleMirror, "Raster", Icons.Rounded.GridOn, onToggleGrid, leftActive = settings.mirrorEnabled, rightActive = settings.overlays.ruleOfThirds)
-        Spacer(Modifier.weight(1f))
-        RailRow("Galerie ($photoCount)", Icons.Rounded.PhotoLibrary, onOpenGallery, "Clean", Icons.Rounded.VisibilityOff, onEnterCleanMode)
-        OutlinedButton(
-            onClick = onOpenSettings,
-            shape = RoundedCornerShape(12.dp),
-            modifier = Modifier.fillMaxWidth().height(44.dp),
-            contentPadding = PaddingValues(horizontal = 8.dp),
+        // Zentraler Auslöser / REC
+        Box(
+            modifier = Modifier
+                .size(56.dp)
+                .clip(CircleShape)
+                .border(2.8.dp, if (isVideoPrimary) SignalRecRed else MaterialTheme.colorScheme.primary, CircleShape)
+                .padding(4.dp)
+                .clip(CircleShape)
+                .background(if (isVideoPrimary) SignalRecRed else MaterialTheme.colorScheme.primary)
+                .clickable {
+                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                    if (isVideoPrimary) onToggleRec() else onTakePhoto()
+                },
+            contentAlignment = Alignment.Center,
         ) {
-            Icon(Icons.Rounded.Settings, contentDescription = null, modifier = Modifier.size(16.dp))
-            Spacer(Modifier.width(6.dp))
-            Text("Verbindung & Setup", fontSize = 12.sp, maxLines = 1, softWrap = false)
+            Icon(
+                imageVector = when {
+                    state.isRecording -> Icons.Rounded.Stop
+                    isVideoPrimary -> Icons.Rounded.Videocam
+                    else -> Icons.Rounded.CameraAlt
+                },
+                contentDescription = if (isVideoPrimary) "Videoaufnahme" else "Foto auslösen",
+                tint = Color.White,
+                modifier = Modifier.size(22.dp),
+            )
         }
-    }
-}
 
-@Composable
-private fun RailRow(
-    leftLabel: String,
-    leftIcon: ImageVector,
-    onLeft: () -> Unit,
-    rightLabel: String,
-    rightIcon: ImageVector,
-    onRight: () -> Unit,
-    leftActive: Boolean = false,
-    rightActive: Boolean = false,
-) {
-    Row(horizontalArrangement = Arrangement.spacedBy(7.dp)) {
-        ToolTile(
-            label = leftLabel,
-            icon = leftIcon,
-            active = leftActive,
-            onClick = onLeft,
-            modifier = Modifier.weight(1f).height(46.dp),
-        )
-        ToolTile(
-            label = rightLabel,
-            icon = rightIcon,
-            active = rightActive,
-            onClick = onRight,
-            modifier = Modifier.weight(1f).height(46.dp),
-        )
-    }
-}
-
-@Composable
-private fun ToolTile(
-    label: String,
-    icon: ImageVector,
-    active: Boolean,
-    onClick: () -> Unit,
-    modifier: Modifier = Modifier,
-    highlightColor: Color = MaterialTheme.colorScheme.primary,
-) {
-    val bg by animateColorAsState(
-        if (active) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surface,
-        tween(150),
-        label = "toolBg",
-    )
-    val border by animateColorAsState(
-        if (active) highlightColor else MaterialTheme.colorScheme.outline,
-        tween(150),
-        label = "toolBorder",
-    )
-    val fg by animateColorAsState(
-        if (active) highlightColor else MaterialTheme.colorScheme.onSurface,
-        tween(150),
-        label = "toolFg",
-    )
-
-    Column(
-        modifier = modifier
-            .clip(RoundedCornerShape(12.dp))
-            .background(bg)
-            .border(1.dp, border, RoundedCornerShape(12.dp))
-            .clickable(onClick = onClick)
-            .padding(horizontal = 4.dp, vertical = 4.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.Center,
-    ) {
-        Icon(icon, contentDescription = null, tint = fg, modifier = Modifier.size(16.dp))
-        Spacer(Modifier.height(2.dp))
-        Text(
-            text = label,
-            fontSize = 10.sp,
-            fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
-            color = fg,
-            maxLines = 1,
-            softWrap = false,
-            overflow = TextOverflow.Ellipsis,
-        )
+        Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+            IconOnlyTile(Icons.Rounded.Tune, "Belichtung", exposureOpen, onToggleExposure, Modifier.weight(1f).height(42.dp))
+            IconOnlyTile(Icons.Rounded.CenterFocusStrong, "Schärfe-Peaking", settings.peakingEnabled, onTogglePeaking, Modifier.weight(1f).height(42.dp), highlightColor = Color(0xFFD93025))
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+            IconOnlyTile(Icons.Rounded.WbSunny, "Zebra", settings.zebraEnabled, onToggleZebra, Modifier.weight(1f).height(42.dp))
+            IconOnlyTile(Icons.Rounded.Equalizer, "Histogramm", settings.histogramEnabled, onToggleHistogram, Modifier.weight(1f).height(42.dp))
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+            IconOnlyTile(Icons.Rounded.ZoomIn, "Lupe Zoom", settings.loupeEnabled || loupeOpen, onToggleLoupePanel, Modifier.weight(1f).height(42.dp))
+            IconOnlyTile(Icons.Rounded.Flip, "Spiegeln", settings.mirrorEnabled, onToggleMirror, Modifier.weight(1f).height(42.dp))
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+            IconOnlyTile(
+                icon = Icons.Rounded.GridOn,
+                contentDescription = "Raster und Überlagerungen (lange drücken für Auswahl)",
+                active = settings.overlays.anyEnabled() || overlaysOpen,
+                onClick = onTapGrid,
+                onLongClick = onLongPressGrid,
+                hasSubmenuDot = true,
+                modifier = Modifier.weight(1f).height(42.dp),
+            )
+            IconOnlyTile(Icons.Rounded.PhotoLibrary, "Galerie", false, onOpenGallery, Modifier.weight(1f).height(42.dp), badgeCount = photoCount)
+        }
+        Spacer(Modifier.weight(1f))
+        Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+            IconOnlyTile(Icons.Rounded.VisibilityOff, "UI ausblenden", false, onEnterCleanMode, Modifier.weight(1f).height(42.dp))
+            IconOnlyTile(Icons.Rounded.Settings, "Einstellungen", false, onOpenSettings, Modifier.weight(1f).height(42.dp))
+        }
     }
 }
 
 /**
- * Modernes, symmetrisches Hochformat-Bedienfeld für das Google Pixel 7a:
- * - Zeile 1: Alle 5 Monitor-Helfer direkt erreichbar (Schärfe-Rot, Zebra, Lupe 2×, Spiegel, Raster)
- * - Zeile 2: Daumenfreundliche Hauptleiste mit zentralem, modernem Auslöser (passt sich Foto/Video-Schieber an)
+ * Hochformat-Dock (Icon-Only ohne überflüssigen Text unter Symbolen).
  */
 @Composable
 private fun PortraitBottomDock(
@@ -855,14 +1267,18 @@ private fun PortraitBottomDock(
     settings: UserSettings,
     photoCount: Int,
     exposureOpen: Boolean,
+    loupeOpen: Boolean,
+    overlaysOpen: Boolean,
     onToggleRec: () -> Unit,
     onTakePhoto: () -> Unit,
     onToggleExposure: () -> Unit,
     onTogglePeaking: () -> Unit,
     onToggleZebra: () -> Unit,
-    onToggleLoupe: () -> Unit,
+    onToggleHistogram: () -> Unit,
+    onToggleLoupePanel: () -> Unit,
     onToggleMirror: () -> Unit,
-    onToggleGrid: () -> Unit,
+    onTapGrid: () -> Unit,
+    onLongPressGrid: () -> Unit,
     onOpenGallery: () -> Unit,
     onEnterCleanMode: () -> Unit,
     onOpenSettings: () -> Unit,
@@ -886,14 +1302,13 @@ private fun PortraitBottomDock(
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .background(MaterialTheme.colorScheme.background)
-            .border(width = 0.dp, color = Color.Transparent),
+            .background(MaterialTheme.colorScheme.background),
     ) {
         Box(
             modifier = Modifier
                 .fillMaxWidth()
                 .height(1.dp)
-                .background(MaterialTheme.colorScheme.outline.copy(alpha = 0.7f))
+                .background(MaterialTheme.colorScheme.outline.copy(alpha = 0.65f))
         )
         Column(
             modifier = Modifier
@@ -901,71 +1316,81 @@ private fun PortraitBottomDock(
                 .padding(horizontal = 10.dp, vertical = 8.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            // Zeile 1: 5 Monitor-Helfer (inkl. Schärfe-Rot direkt im Hochformat!)
+            // Zeile 1: 6 reine Symbol-Tasten (Schärfe, Zebra, Histogramm, Lupe, Spiegel, Raster[Long-Press])
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                ToolTile(
-                    label = "Schärfe",
+                IconOnlyTile(
                     icon = Icons.Rounded.CenterFocusStrong,
+                    contentDescription = "Schärfe-Peaking",
                     active = settings.peakingEnabled,
                     highlightColor = Color(0xFFD93025),
                     onClick = onTogglePeaking,
-                    modifier = Modifier.weight(1f).height(46.dp),
+                    modifier = Modifier.weight(1f).height(44.dp),
                 )
-                ToolTile(
-                    label = "Zebra",
+                IconOnlyTile(
                     icon = Icons.Rounded.WbSunny,
+                    contentDescription = "Dual-Zebra (Hell & Dunkel)",
                     active = settings.zebraEnabled,
                     onClick = onToggleZebra,
-                    modifier = Modifier.weight(1f).height(46.dp),
+                    modifier = Modifier.weight(1f).height(44.dp),
                 )
-                ToolTile(
-                    label = "Lupe 2×",
+                IconOnlyTile(
+                    icon = Icons.Rounded.Equalizer,
+                    contentDescription = "Live-Histogramm & Belichtungswaage",
+                    active = settings.histogramEnabled,
+                    onClick = onToggleHistogram,
+                    modifier = Modifier.weight(1f).height(44.dp),
+                )
+                IconOnlyTile(
                     icon = Icons.Rounded.ZoomIn,
-                    active = settings.loupeEnabled,
-                    onClick = onToggleLoupe,
-                    modifier = Modifier.weight(1f).height(46.dp),
+                    contentDescription = "Lupe Zoomregler öffnen",
+                    active = settings.loupeEnabled || loupeOpen,
+                    onClick = onToggleLoupePanel,
+                    modifier = Modifier.weight(1f).height(44.dp),
                 )
-                ToolTile(
-                    label = "Spiegel",
+                IconOnlyTile(
                     icon = Icons.Rounded.Flip,
+                    contentDescription = "Bild spiegeln",
                     active = settings.mirrorEnabled,
                     onClick = onToggleMirror,
-                    modifier = Modifier.weight(1f).height(46.dp),
+                    modifier = Modifier.weight(1f).height(44.dp),
                 )
-                ToolTile(
-                    label = "Raster",
+                IconOnlyTile(
                     icon = Icons.Rounded.GridOn,
-                    active = settings.overlays.ruleOfThirds,
-                    onClick = onToggleGrid,
-                    modifier = Modifier.weight(1f).height(46.dp),
+                    contentDescription = "Raster an/aus, lange drücken für Auswahl",
+                    active = settings.overlays.anyEnabled() || overlaysOpen,
+                    onClick = onTapGrid,
+                    onLongClick = onLongPressGrid,
+                    hasSubmenuDot = true,
+                    modifier = Modifier.weight(1f).height(44.dp),
                 )
             }
 
-            // Zeile 2: Symmetrische Hauptleiste mit zentralem Auslöser
+            // Zeile 2: Symmetrische Hauptleiste mit zentralem Auslöser (Icon-Only)
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                horizontalArrangement = Arrangement.spacedBy(7.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                ToolTile(
-                    label = "Belicht.",
+                IconOnlyTile(
                     icon = Icons.Rounded.Tune,
+                    contentDescription = "Belichtung",
                     active = exposureOpen,
                     onClick = onToggleExposure,
-                    modifier = Modifier.weight(1f).height(54.dp),
+                    modifier = Modifier.weight(1f).height(50.dp),
                 )
-                ToolTile(
-                    label = if (photoCount > 0) "Fotos ($photoCount)" else "Galerie",
+                IconOnlyTile(
                     icon = Icons.Rounded.PhotoLibrary,
+                    contentDescription = "Galerie",
                     active = false,
+                    badgeCount = photoCount,
                     onClick = onOpenGallery,
-                    modifier = Modifier.weight(1f).height(54.dp),
+                    modifier = Modifier.weight(1f).height(50.dp),
                 )
 
-                // Zentraler moderner Kamera-Auslöser (passt sich Foto / Video Modus an)
+                // Zentraler Auslöser (passt sich automatisch dem erkannten Foto/Video-Modus an)
                 Box(
                     modifier = Modifier
                         .size(62.dp)
@@ -1004,31 +1429,272 @@ private fun PortraitBottomDock(
                     )
                 }
 
-                ToolTile(
-                    label = "Clean",
+                IconOnlyTile(
                     icon = Icons.Rounded.VisibilityOff,
+                    contentDescription = "UI ausblenden",
                     active = false,
                     onClick = onEnterCleanMode,
-                    modifier = Modifier.weight(1f).height(54.dp),
+                    modifier = Modifier.weight(1f).height(50.dp),
                 )
-                ToolTile(
-                    label = "Setup",
+                IconOnlyTile(
                     icon = Icons.Rounded.Settings,
+                    contentDescription = "Einstellungen",
                     active = false,
                     onClick = onOpenSettings,
-                    modifier = Modifier.weight(1f).height(54.dp),
+                    modifier = Modifier.weight(1f).height(50.dp),
                 )
             }
         }
     }
 }
 
+/**
+ * Animierter Lupen-Zoom-Regler (1.0× – 4.0×) mit Schnellstufen.
+ */
+@Composable
+private fun LoupeZoomPanel(
+    zoom: Float,
+    onChangeZoom: (Float) -> Unit,
+    onClose: () -> Unit,
+) {
+    val haptic = LocalHapticFeedback.current
+    val presets = listOf(1.0f, 1.5f, 2.0f, 3.0f, 4.0f)
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(MaterialTheme.colorScheme.background),
+    ) {
+        Box(Modifier.fillMaxWidth().height(1.dp).background(MaterialTheme.colorScheme.outline))
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Icon(
+                        Icons.Rounded.ZoomIn,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(18.dp),
+                    )
+                    Text(
+                        text = "${"%.1f".format(zoom)}×",
+                        style = TelemetryTextStyle,
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                    presets.forEach { p ->
+                        val active = abs(zoom - p) < 0.08f
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(9.dp))
+                                .background(if (active) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surface)
+                                .border(
+                                    1.dp,
+                                    if (active) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline,
+                                    RoundedCornerShape(9.dp),
+                                )
+                                .clickable {
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    onChangeZoom(p)
+                                }
+                                .padding(horizontal = 9.dp, vertical = 5.dp),
+                        ) {
+                            Text(
+                                text = if (p == p.roundToInt().toFloat()) "${p.roundToInt()}×" else "${"%.1f".format(p)}×",
+                                style = TelemetryTextStyle,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = if (active) Color.White else MaterialTheme.colorScheme.onSurface,
+                            )
+                        }
+                    }
+                    Box(
+                        modifier = Modifier
+                            .size(32.dp)
+                            .clip(RoundedCornerShape(9.dp))
+                            .background(MaterialTheme.colorScheme.surface)
+                            .border(1.dp, MaterialTheme.colorScheme.outline, RoundedCornerShape(9.dp))
+                            .clickable(onClick = onClose),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(Icons.Rounded.Close, contentDescription = "Lupe schließen", modifier = Modifier.size(16.dp))
+                    }
+                }
+            }
+
+            Slider(
+                value = zoom.coerceIn(1.0f, 4.0f),
+                onValueChange = { raw ->
+                    val snapped = (raw * 10f).roundToInt() / 10f
+                    if (abs(snapped - zoom) >= 0.09f) {
+                        onChangeZoom(snapped)
+                    }
+                },
+                valueRange = 1.0f..4.0f,
+                colors = SliderDefaults.colors(
+                    thumbColor = MaterialTheme.colorScheme.primary,
+                    activeTrackColor = MaterialTheme.colorScheme.primary,
+                    inactiveTrackColor = MaterialTheme.colorScheme.outline,
+                ),
+                modifier = Modifier.fillMaxWidth().height(34.dp),
+            )
+        }
+    }
+}
+
+/**
+ * Saubere Auswahlleiste für Raster & vorgefertigte Überlagerungen (per Long-Press auf Raster-Symbol).
+ */
+@Composable
+private fun OverlayPickerPanel(
+    overlays: OverlaySettings,
+    onUpdate: (OverlaySettings) -> Unit,
+    onClose: () -> Unit,
+) {
+    val haptic = LocalHapticFeedback.current
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(MaterialTheme.colorScheme.background),
+    ) {
+        Box(Modifier.fillMaxWidth().height(1.dp).background(MaterialTheme.colorScheme.outline))
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Text(
+                    text = "Raster & Überlagerungen",
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = MaterialTheme.colorScheme.onSurface,
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                    if (overlays.anyEnabled()) {
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(9.dp))
+                                .background(MaterialTheme.colorScheme.surface)
+                                .border(1.dp, MaterialTheme.colorScheme.outline, RoundedCornerShape(9.dp))
+                                .clickable {
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    onUpdate(
+                                        OverlaySettings(
+                                            reels916 = false,
+                                            goldenRatio = false,
+                                            ruleOfThirds = false,
+                                            centerSafe90 = false,
+                                            cinema239 = false,
+                                        )
+                                    )
+                                }
+                                .padding(horizontal = 9.dp, vertical = 5.dp),
+                        ) {
+                            Text("Alle aus", fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                        }
+                    }
+                    Box(
+                        modifier = Modifier
+                            .size(32.dp)
+                            .clip(RoundedCornerShape(9.dp))
+                            .background(MaterialTheme.colorScheme.surface)
+                            .border(1.dp, MaterialTheme.colorScheme.outline, RoundedCornerShape(9.dp))
+                            .clickable(onClick = onClose),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(Icons.Rounded.Close, contentDescription = "Schließen", modifier = Modifier.size(16.dp))
+                    }
+                }
+            }
+
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(7.dp),
+            ) {
+                OverlayToggleChip("Drittel-Regel", overlays.ruleOfThirds) {
+                    onUpdate(overlays.copy(ruleOfThirds = !overlays.ruleOfThirds))
+                }
+                OverlayToggleChip("Goldener Schnitt", overlays.goldenRatio) {
+                    onUpdate(overlays.copy(goldenRatio = !overlays.goldenRatio))
+                }
+                OverlayToggleChip("9:16 Reels", overlays.reels916) {
+                    onUpdate(overlays.copy(reels916 = !overlays.reels916))
+                }
+                OverlayToggleChip("90% Safe", overlays.centerSafe90) {
+                    onUpdate(overlays.copy(centerSafe90 = !overlays.centerSafe90))
+                }
+                OverlayToggleChip("2.39:1 Cinema", overlays.cinema239) {
+                    onUpdate(overlays.copy(cinema239 = !overlays.cinema239))
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun OverlayToggleChip(
+    label: String,
+    active: Boolean,
+    onClick: () -> Unit,
+) {
+    val bg by animateColorAsState(
+        if (active) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surface,
+        tween(140),
+        label = "ovChipBg",
+    )
+    Box(
+        modifier = Modifier
+            .clip(RoundedCornerShape(10.dp))
+            .background(bg)
+            .border(
+                1.dp,
+                if (active) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline,
+                RoundedCornerShape(10.dp),
+            )
+            .clickable(onClick = onClick)
+            .padding(horizontal = 11.dp, vertical = 8.dp),
+    ) {
+        Text(
+            text = label,
+            fontSize = 12.sp,
+            fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
+            color = if (active) Color.White else MaterialTheme.colorScheme.onSurface,
+            maxLines = 1,
+            softWrap = false,
+        )
+    }
+}
+
+/**
+ * Belichtungs-Panel OHNE M/A/S/P-Umschaltbuttons (Modus wird automatisch vom Kamera-Wahlrad erkannt!).
+ */
 @Composable
 private fun ImagingEdgeExposurePanel(
     state: CameraState,
     selectedParam: ExposureParam,
     onSelectParam: (ExposureParam) -> Unit,
-    onSelectMode: (ExposureMode) -> Unit,
     onSelectValue: (ExposureParam, String) -> Unit,
     onClose: () -> Unit,
 ) {
@@ -1048,8 +1714,7 @@ private fun ImagingEdgeExposurePanel(
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .background(MaterialTheme.colorScheme.background)
-            .border(0.dp, Color.Transparent),
+            .background(MaterialTheme.colorScheme.background),
     ) {
         Box(
             modifier = Modifier
@@ -1068,37 +1733,43 @@ private fun ImagingEdgeExposurePanel(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween,
             ) {
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    ExposureMode.entries.forEach { m ->
-                        val active = state.exposureMode == m
-                        Box(
-                            modifier = Modifier
-                                .height(36.dp)
-                                .width(42.dp)
-                                .clip(RoundedCornerShape(10.dp))
-                                .background(if (active) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surface)
-                                .border(1.dp, if (active) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline, RoundedCornerShape(10.dp))
-                                .clickable { onSelectMode(m) },
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Text(
-                                m.code,
-                                style = TelemetryTextStyle,
-                                color = if (active) Color.White else MaterialTheme.colorScheme.onSurface,
-                            )
-                        }
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        text = "Belichtung",
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.onSurface,
+                    )
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(MaterialTheme.colorScheme.primaryContainer)
+                            .padding(horizontal = 8.dp, vertical = 3.dp),
+                    ) {
+                        Text(
+                            text = "Kamera: ${state.cameraModeLabel}",
+                            style = TelemetryTextStyle,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.primary,
+                            maxLines = 1,
+                            softWrap = false,
+                        )
                     }
                 }
                 Box(
                     modifier = Modifier
-                        .size(36.dp)
+                        .size(34.dp)
                         .clip(RoundedCornerShape(10.dp))
                         .background(MaterialTheme.colorScheme.surface)
                         .border(1.dp, MaterialTheme.colorScheme.outline, RoundedCornerShape(10.dp))
                         .clickable(onClick = onClose),
                     contentAlignment = Alignment.Center,
                 ) {
-                    Icon(Icons.Rounded.Close, contentDescription = "Belichtung schließen", modifier = Modifier.size(18.dp))
+                    Icon(Icons.Rounded.Close, contentDescription = "Belichtung schließen", modifier = Modifier.size(17.dp))
                 }
             }
 
@@ -1146,36 +1817,28 @@ private fun ImagingEdgeExposurePanel(
                 }
             }
 
+            val modeCode = state.cameraModeLabel.uppercase()
             val isAuto = (state.exposureMode == ExposureMode.A && selectedParam == ExposureParam.SHUTTER) ||
                 (state.exposureMode == ExposureMode.S && selectedParam == ExposureParam.APERTURE) ||
-                (state.exposureMode == ExposureMode.P && (selectedParam == ExposureParam.SHUTTER || selectedParam == ExposureParam.APERTURE))
+                ((state.exposureMode == ExposureMode.P || modeCode.contains("AUTO") || modeCode == "SCN") &&
+                    (selectedParam == ExposureParam.SHUTTER || selectedParam == ExposureParam.APERTURE))
 
             if (isAuto) {
-                Row(
+                Box(
                     modifier = Modifier
                         .fillMaxWidth()
                         .clip(RoundedCornerShape(12.dp))
                         .background(MaterialTheme.colorScheme.surface)
                         .border(1.dp, MaterialTheme.colorScheme.outline, RoundedCornerShape(12.dp))
-                        .padding(horizontal = 12.dp, vertical = 10.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
+                        .padding(horizontal = 12.dp, vertical = 11.dp),
                 ) {
                     Text(
-                        text = "Im Modus ${state.exposureMode.code} steuert die Kamera ${selectedParam.label} automatisch.",
+                        text = "Im Kameramodus ${state.cameraModeLabel} regelt die ILCE-6600 ${selectedParam.label} automatisch.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.weight(1f),
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
                     )
-                    Spacer(Modifier.width(8.dp))
-                    Button(
-                        onClick = { onSelectMode(ExposureMode.M) },
-                        shape = RoundedCornerShape(10.dp),
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                        modifier = Modifier.height(36.dp),
-                    ) {
-                        Text("Auf M", fontSize = 12.sp, maxLines = 1)
-                    }
                 }
             } else {
                 Row(

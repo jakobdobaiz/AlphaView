@@ -5,6 +5,7 @@ import {
   computeDialAngleDeg,
   computeDialStepsFromDelta,
   computeExposureEvDelta,
+  computeHistogramFromRgba,
   computeImageRect,
   computeLruPhotoBuffer,
   formatFileSize,
@@ -141,4 +142,32 @@ test('rotary dial math handles offset stepping, angle mapping, and detent drag a
   assert.deepEqual(computeDialStepsFromDelta(40, 18), { steps: 2, remainder: 4 });
   assert.deepEqual(computeDialStepsFromDelta(-25, 18), { steps: -1, remainder: -7 });
   assert.deepEqual(computeDialStepsFromDelta(10, 18), { steps: 0, remainder: 10 });
+});
+
+test('computeHistogramFromRgba detects underexposure, neutral balance, and highlight clipping', () => {
+  const makeSolid = (r: number, g: number, b: number) => {
+    const arr = new Uint8ClampedArray(32 * 24 * 4);
+    for (let i = 0; i < arr.length; i += 4) {
+      arr[i] = r;
+      arr[i + 1] = g;
+      arr[i + 2] = b;
+      arr[i + 3] = 255;
+    }
+    return arr;
+  };
+
+  const dark = computeHistogramFromRgba(makeSolid(4, 4, 4), 32, 24);
+  assert.ok(dark.exposureBalanceEv < -1.5);
+  assert.equal(dark.shadowClipPct, 100);
+  assert.equal(dark.highlightClipPct, 0);
+
+  const mid = computeHistogramFromRgba(makeSolid(112, 112, 112), 32, 24);
+  assert.ok(Math.abs(mid.exposureBalanceEv) < 0.25);
+  assert.equal(mid.shadowClipPct, 0);
+  assert.equal(mid.highlightClipPct, 0);
+
+  const bright = computeHistogramFromRgba(makeSolid(252, 252, 252), 32, 24);
+  assert.ok(bright.exposureBalanceEv > 1.5);
+  assert.equal(bright.highlightClipPct, 100);
+  assert.equal(bright.bins.length, 48);
 });

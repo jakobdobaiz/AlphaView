@@ -31,6 +31,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -47,8 +48,10 @@ import androidx.compose.ui.unit.sp
 import de.alphaview.monitor.model.AlphaViewThemeMode
 import de.alphaview.monitor.model.CameraState
 import de.alphaview.monitor.model.DiagnosticLog
+import de.alphaview.monitor.model.OverlaySettings
 import de.alphaview.monitor.model.PeakingColor
 import de.alphaview.monitor.model.PeakingSensitivity
+import de.alphaview.monitor.model.PostviewTransferQuality
 import de.alphaview.monitor.model.RailSide
 import de.alphaview.monitor.model.TransportMode
 import de.alphaview.monitor.model.UserSettings
@@ -69,6 +72,10 @@ fun ConnectAndSettingsDialog(
     onSelectPeakingColor: (PeakingColor) -> Unit,
     onSelectPeakingSensitivity: (PeakingSensitivity) -> Unit,
     onSelectZebraLevel: (ZebraLevel) -> Unit,
+    onToggleZebraShadows: (Boolean) -> Unit,
+    onToggleHistogram: (Boolean) -> Unit,
+    onUpdateOverlays: (OverlaySettings) -> Unit,
+    onSelectPostviewQuality: (PostviewTransferQuality) -> Unit,
     onExportPdf: () -> Unit,
     onClearLogs: () -> Unit,
     onClose: () -> Unit,
@@ -93,7 +100,6 @@ fun ConnectAndSettingsDialog(
                 .verticalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            // Sauber ausgerichtete Kopfzeile (weight(1f) verhindert gequetschten Schließen-Button!)
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -101,16 +107,17 @@ fun ConnectAndSettingsDialog(
             ) {
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = "AlphaView Nativ · ILCE-6600",
+                        text = "AlphaView · ${cameraState.modelName}",
                         fontWeight = FontWeight.Bold,
                         fontSize = 17.sp,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
+                    val latencyStr = cameraState.latencyMs?.let { " · ${it}ms" } ?: ""
                     Text(
-                        text = "${cameraState.statusText} · ${cameraState.activeTransport.name}",
+                        text = "${cameraState.statusText} · ${cameraState.activeTransport.name}$latencyStr",
                         style = TelemetryTextStyle,
-                        fontSize = 12.sp,
+                        fontSize = 11.5.sp,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
@@ -128,8 +135,8 @@ fun ConnectAndSettingsDialog(
                 }
             }
 
-            // 1-Tap Direktverbindung für DIRECT-3KE1:ILCE-6600
-            SettingsCard(title = "1-Tap Direktverbindung (Sony WLAN)") {
+            // 1-Tap Direktverbindung + Foto-Übertragungsgeschwindigkeit
+            SettingsCard(title = "Verbindung & Foto-Übertragung") {
                 Text(
                     text = "An der ILCE-6600 „Smartphone-Steuerung“ öffnen. AlphaView hält die Verbindung auch bei kurzem Fensterwechsel stabil.",
                     style = MaterialTheme.typography.bodySmall,
@@ -166,6 +173,26 @@ fun ConnectAndSettingsDialog(
                     }
                 }
 
+                Spacer(Modifier.size(2.dp))
+                Text(
+                    text = "Foto-Vorschau nach Auslösen (Original liegt immer auf der SD-Karte):",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    PostviewTransferQuality.entries.forEach { quality ->
+                        ChoiceChipButton(
+                            label = quality.label,
+                            selected = settings.postviewQuality == quality,
+                            onClick = { onSelectPostviewQuality(quality) },
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                }
+
                 OutlinedTextField(
                     value = ssid,
                     onValueChange = { ssid = it },
@@ -189,8 +216,75 @@ fun ConnectAndSettingsDialog(
                 )
             }
 
-            // Schärfe-Markierung (Peaking) & Zebra-Erklärung
-            SettingsCard(title = "Schärfe-Markierung (Peaking) & Zebra") {
+            // Raster, Überlagerungen & Histogramm
+            SettingsCard(title = "Raster, Überlagerungen & Histogramm") {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Live-Histogramm & Belichtung", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                        Text(
+                            "Zeigt RGB-Verteilung sowie Über-/Unterbelichtung direkt aus dem Livebild.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    Switch(
+                        checked = settings.histogramEnabled,
+                        onCheckedChange = onToggleHistogram,
+                    )
+                }
+
+                Spacer(Modifier.size(2.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text("Kompositions-Überlagerungen", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                    if (settings.overlays.anyEnabled()) {
+                        OutlinedButton(
+                            onClick = {
+                                onUpdateOverlays(
+                                    OverlaySettings(
+                                        reels916 = false,
+                                        goldenRatio = false,
+                                        ruleOfThirds = false,
+                                        centerSafe90 = false,
+                                        cinema239 = false,
+                                    )
+                                )
+                            },
+                            shape = RoundedCornerShape(10.dp),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
+                            modifier = Modifier.heightIn(min = 34.dp),
+                        ) {
+                            Text("Alle aus", fontSize = 11.sp, maxLines = 1)
+                        }
+                    }
+                }
+                Text(
+                    text = "Tipp: Halte das Raster-Symbol im Monitor lange gedrückt für die Schnellauswahl.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+
+                val ov = settings.overlays
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    ChoiceChipButton("Drittel-Regel", ov.ruleOfThirds, { onUpdateOverlays(ov.copy(ruleOfThirds = !ov.ruleOfThirds)) }, Modifier.weight(1f))
+                    ChoiceChipButton("Gold. Schnitt", ov.goldenRatio, { onUpdateOverlays(ov.copy(goldenRatio = !ov.goldenRatio)) }, Modifier.weight(1f))
+                }
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    ChoiceChipButton("9:16 Reels", ov.reels916, { onUpdateOverlays(ov.copy(reels916 = !ov.reels916)) }, Modifier.weight(1f))
+                    ChoiceChipButton("90% Safe", ov.centerSafe90, { onUpdateOverlays(ov.copy(centerSafe90 = !ov.centerSafe90)) }, Modifier.weight(1f))
+                    ChoiceChipButton("2.39:1", ov.cinema239, { onUpdateOverlays(ov.copy(cinema239 = !ov.cinema239)) }, Modifier.weight(1f))
+                }
+            }
+
+            // Schärfe-Markierung (Peaking) & Dual-Zebra
+            SettingsCard(title = "Schärfe-Peaking & Dual-Zebra") {
                 Text(
                     text = "Schärfe-Peaking markiert exakt die scharf gestellten Kanten im Bild farbig (Standard: Rot).",
                     style = MaterialTheme.typography.bodySmall,
@@ -225,7 +319,7 @@ fun ConnectAndSettingsDialog(
 
                 Spacer(Modifier.size(4.dp))
                 Text(
-                    text = "Was ist Zebra? Zebra schraffiert NUR überbelichtete (zu helle) Bildstellen ab dem gewählten Schwellwert – dunkle Stellen werden nicht markiert.",
+                    text = "Dual-Zebra: Weiß/Schwarz schraffiert = überbelichtet (zu hell). Blau schraffiert = abgesoffene Schatten (zu dunkel).",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -242,10 +336,21 @@ fun ConnectAndSettingsDialog(
                         )
                     }
                 }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text("Dunkle Stellen blau markieren (Schatten)", fontSize = 13.sp, modifier = Modifier.weight(1f))
+                    Switch(
+                        checked = settings.zebraShadowsEnabled,
+                        onCheckedChange = onToggleZebraShadows,
+                    )
+                }
             }
 
             // Material-3-Themes & Ergonomie
-            SettingsCard(title = "Material-3-Design & Steuerung") {
+            SettingsCard(title = "Design & Ergonomie") {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(6.dp),

@@ -1,8 +1,17 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Eye, RefreshCw, SlidersHorizontal, WifiOff } from 'lucide-react';
+import { Camera, Eye, RefreshCw, SlidersHorizontal, Square, Video, WifiOff } from 'lucide-react';
 import { applyMonitorShaders, renderDemoScene } from '../core/liveViewRenderer';
-import { computeImageRect, screenToNormalizedCameraPoint } from '../core/monitorMath';
-import type { AlphaViewSettings, CameraTelemetry, ImageRect } from '../core/types';
+import {
+  computeHistogramFromRgba,
+  computeImageRect,
+  screenToNormalizedCameraPoint,
+} from '../core/monitorMath';
+import type {
+  AlphaViewSettings,
+  CameraTelemetry,
+  ImageRect,
+  LiveHistogramMetrics,
+} from '../core/types';
 
 interface MonitorViewportProps {
   telemetry: CameraTelemetry;
@@ -10,6 +19,7 @@ interface MonitorViewportProps {
   cleanMode: boolean;
   shutterFlashTick: number;
   onExitCleanMode: () => void;
+  onPrimaryTrigger: () => void;
   onTouchAf: (normX: number, normY: number) => void;
   onRetryConnect: () => void;
   onSwitchToDemo: () => void;
@@ -20,12 +30,26 @@ interface MonitorViewportProps {
 const STREAM_W = 640;
 const STREAM_H = 427; // Exact 3:2 Sony APS-C ratio
 
+function buildAreaPath(bins: number[], w: number, h: number): string {
+  const n = bins.length;
+  if (n < 2) return '';
+  let d = `M 0 ${h}`;
+  for (let i = 0; i < n; i++) {
+    const x = (i / (n - 1)) * w;
+    const y = h - Math.max(0, Math.min(1, bins[i])) * (h - 2);
+    d += ` L ${x.toFixed(1)} ${y.toFixed(1)}`;
+  }
+  d += ` L ${w} ${h} Z`;
+  return d;
+}
+
 export function MonitorViewport({
   telemetry,
   settings,
   cleanMode,
   shutterFlashTick,
   onExitCleanMode,
+  onPrimaryTrigger,
   onTouchAf,
   onRetryConnect,
   onSwitchToDemo,
@@ -35,7 +59,6 @@ export function MonitorViewport({
   const containerRef = useRef<HTMLDivElement | null>(null);
   const displayCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const sourceCanvasRef = useRef<HTMLCanvasElement | null>(null);
-  const loupeCanvasRef = useRef<HTMLCanvasElement | null>(null);
 
   const telemetryRef = useRef(telemetry);
   const settingsRef = useRef(settings);
@@ -43,12 +66,9 @@ export function MonitorViewport({
   settingsRef.current = settings;
 
   const [imageRect, setImageRect] = useState<ImageRect>({ x: 0, y: 0, width: 0, height: 0 });
-  const [loupeNorm, setLoupeNorm] = useState<{ x: number; y: number }>({ x: 0.44, y: 0.46 });
-  const loupeNormRef = useRef(loupeNorm);
-  loupeNormRef.current = loupeNorm;
-
-  const draggingLoupeRef = useRef(false);
   const [flashVisible, setFlashVisible] = useState(false);
+  const [histogram, setHistogram] = useState<LiveHistogramMetrics | null>(null);
+  const frameTickRef = useRef(0);
 
   // Compute exact ContentScale.Fit imageRect on container resize
   useEffect(() => {
@@ -72,7 +92,14 @@ export function MonitorViewport({
     return () => window.clearTimeout(id);
   }, [shutterFlashTick]);
 
-  // 30 FPS LiveView render loop (mounts once, reads live refs so React re-renders never reset canvas)
+  // Clear histogram state immediately when disabled
+  useEffect(() => {
+    if (!settings.histogramEnabled) {
+      setHistogram(null);
+    }
+  }, [settings.histogramEnabled]);
+
+  // 25-30 FPS LiveView render loop
   useEffect(() => {
     if (!sourceCanvasRef.current) {
       const off = document.createElement('canvas');
@@ -96,7 +123,7 @@ export function MonitorViewport({
       const displayCanvas = displayCanvasRef.current;
       const sourceCanvas = sourceCanvasRef.current;
       if (displayCanvas && sourceCanvas && curTel.connected) {
-        const sCtx = sourceCanvas.getContext('2d');
+        const sCtx = sourceCanvas.getContext('2d', { willReadFrequently: true });
         if (sCtx) {
           const timeSec = now / 1000;
           renderDemoScene(sCtx, STREAM_W, STREAM_H, curTel, timeSec);
@@ -106,33 +133,15 @@ export function MonitorViewport({
             peakingSensitivity: curSet.peakingSensitivity,
             zebraEnabled: curSet.zebraEnabled,
             zebraLevel: curSet.zebraLevel,
+            zebraShadowsEnabled: curSet.zebraShadowsEnabled,
             mirrorEnabled: curSet.mirrorEnabled,
             timeSec,
           });
 
-          // Render 2x Focus Loupe if active
-          if (curSet.loupeEnabled && loupeCanvasRef.current) {
-            const lCanvas = loupeCanvasRef.current;
-            const lCtx = lCanvas.getContext('2d');
-            if (lCtx) {
-              const { x: nx, y: ny } = loupeNormRef.current;
-              const srcCropW = STREAM_W / 4; // 2x magnification inside loupe box
-              const srcCropH = STREAM_H / 4;
-              const sx = Math.max(0, Math.min(STREAM_W - srcCropW, nx * STREAM_W - srcCropW / 2));
-              const sy = Math.max(0, Math.min(STREAM_H - srcCropH, ny * STREAM_H - srcCropH / 2));
-              lCtx.clearRect(0, 0, lCanvas.width, lCanvas.height);
-              lCtx.drawImage(
-                displayCanvas,
-                sx,
-                sy,
-                srcCropW,
-                srcCropH,
-                0,
-                0,
-                lCanvas.width,
-                lCanvas.height,
-              );
-            }
+          frameTickRef.current++;
+          if (curSet.histogramEnabled && frameTickRef.current % 5 === 0) {
+            const img = sCtx.getImageData(0, 0, STREAM_W, STREAM_H);
+            setHistogram(computeHistogramFromRgba(img.data, STREAM_W, STREAM_H, 48));
           }
         }
       }
@@ -147,11 +156,6 @@ export function MonitorViewport({
   }, []);
 
   const handleStageClick = (e: React.MouseEvent<HTMLDivElement>) => {
-    if (draggingLoupeRef.current) return;
-    if (cleanMode) {
-      onExitCleanMode();
-      return;
-    }
     if (!telemetry.connected || !containerRef.current) return;
     const bounds = containerRef.current.getBoundingClientRect();
     const localX = e.clientX - bounds.left;
@@ -167,31 +171,6 @@ export function MonitorViewport({
     }
   };
 
-  const handleLoupePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
-    e.stopPropagation();
-    draggingLoupeRef.current = true;
-    (e.currentTarget as HTMLDivElement).setPointerCapture(e.pointerId);
-  };
-
-  const handleLoupePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (!draggingLoupeRef.current || !containerRef.current || imageRect.width <= 0) return;
-    e.stopPropagation();
-    const bounds = containerRef.current.getBoundingClientRect();
-    const localX = e.clientX - bounds.left;
-    const localY = e.clientY - bounds.top;
-    const nx = Math.max(0.12, Math.min(0.88, (localX - imageRect.x) / imageRect.width));
-    const ny = Math.max(0.15, Math.min(0.85, (localY - imageRect.y) / imageRect.height));
-    setLoupeNorm({ x: nx, y: ny });
-  };
-
-  const handleLoupePointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
-    e.stopPropagation();
-    window.setTimeout(() => {
-      draggingLoupeRef.current = false;
-    }, 30);
-  };
-
-  // Compute Touch-AF visual coordinates (display X flips if mirrored)
   const afVisualX = telemetry.touchAf
     ? settings.mirrorEnabled
       ? 1 - telemetry.touchAf.x
@@ -199,11 +178,33 @@ export function MonitorViewport({
     : 0.5;
   const afVisualY = telemetry.touchAf ? telemetry.touchAf.y : 0.5;
 
-  // Composition guide geometry inside imageRect (0..1000 SVG viewBox matching 3:2)
-  const reelsWidthPct = ((9 / 16) / (3 / 2)) * 100; // 37.5% of 3:2 width
+  const reelsWidthPct = ((9 / 16) / (3 / 2)) * 100;
   const reelsMarginPct = (100 - reelsWidthPct) / 2;
-  const cinemaHeightPct = ((3 / 2) / 2.39) * 100; // ~62.76% of 3:2 height
+  const cinemaHeightPct = ((3 / 2) / 2.39) * 100;
   const cinemaBarPct = (100 - cinemaHeightPct) / 2;
+
+  const loupeScale = settings.loupeEnabled ? Math.max(1, Math.min(4, settings.loupeZoom)) : 1;
+  const isVideoPrimary = telemetry.shootMode === 'movie' || telemetry.isRecording;
+
+  const evVal = histogram?.exposureBalanceEv ?? 0;
+  let meterColor = '#8BE2A8';
+  let meterLabel = 'Ausgewogen';
+  if (histogram) {
+    if (evVal > 0.75) {
+      meterColor = '#FF6B57';
+      meterLabel = 'Überbelichtet';
+    } else if (evVal < -0.75) {
+      meterColor = '#5FB3FF';
+      meterLabel = 'Unterbelichtet';
+    } else if (histogram.highlightClipPct > 6.5) {
+      meterColor = '#F5B041';
+      meterLabel = 'Lichter clippen';
+    } else if (histogram.shadowClipPct > 8.5) {
+      meterColor = '#5FB3FF';
+      meterLabel = 'Schatten clippen';
+    }
+  }
+  const meterNormPct = Math.max(4, Math.min(96, ((evVal + 2) / 4) * 100));
 
   return (
     <div
@@ -230,12 +231,16 @@ export function MonitorViewport({
             width={STREAM_W}
             height={STREAM_H}
             data-testid="liveview-canvas"
-            className="w-full h-full block cursor-crosshair"
+            className="w-full h-full block cursor-crosshair transition-transform duration-200 ease-out"
+            style={{
+              transform: `scale(${loupeScale})`,
+              transformOrigin: 'center center',
+            }}
           />
 
           {/* Shutter capture flash */}
           {flashVisible && (
-            <div className="absolute inset-0 bg-white/75 pointer-events-none transition-opacity duration-150" />
+            <div className="absolute inset-0 bg-white/55 pointer-events-none transition-opacity duration-150" />
           )}
 
           {/* Compositional Overlays strictly aligned to imageRect */}
@@ -245,7 +250,6 @@ export function MonitorViewport({
             className="absolute inset-0 w-full h-full pointer-events-none"
             aria-hidden="true"
           >
-            {/* 9:16 Reels Mask */}
             {settings.overlays.reels916 && (
               <g data-testid="overlay-reels-916">
                 <rect x="0" y="0" width={reelsMarginPct * 10} height="667" fill="rgba(0,0,0,0.52)" />
@@ -268,7 +272,6 @@ export function MonitorViewport({
               </g>
             )}
 
-            {/* 2.39:1 Cinema-Scope Mask */}
             {settings.overlays.cinema239 && (
               <g data-testid="overlay-cinema-239">
                 <rect x="0" y="0" width="1000" height={cinemaBarPct * 6.67} fill="rgba(0,0,0,0.62)" />
@@ -298,7 +301,6 @@ export function MonitorViewport({
               </g>
             )}
 
-            {/* Drittel-Regel */}
             {settings.overlays.ruleOfThirds && (
               <g stroke="rgba(255,255,255,0.42)" strokeWidth="1.2">
                 <line x1="333.3" y1="0" x2="333.3" y2="667" />
@@ -308,7 +310,6 @@ export function MonitorViewport({
               </g>
             )}
 
-            {/* Goldener Schnitt (Phi 0.382 / 0.618) */}
             {settings.overlays.goldenRatio && (
               <g stroke="rgba(255,220,120,0.65)" strokeWidth="1.3" strokeDasharray="6 4">
                 <line x1="382" y1="0" x2="382" y2="667" />
@@ -318,7 +319,6 @@ export function MonitorViewport({
               </g>
             )}
 
-            {/* Zentrum & 90% Safe Area */}
             {settings.overlays.centerSafe90 && (
               <g stroke="rgba(255,255,255,0.72)" strokeWidth="1.4" fill="none">
                 <rect x="50" y="33.35" width="900" height="600.3" strokeDasharray="8 6" />
@@ -354,51 +354,76 @@ export function MonitorViewport({
             </div>
           )}
 
-          {/* Draggable 2x Focus Loupe strictly inside imageRect */}
-          {settings.loupeEnabled && (
-            <div
-              role="region"
-              aria-label="Verschiebbare 2x Fokus-Lupe"
-              data-testid="focus-loupe"
-              onPointerDown={handleLoupePointerDown}
-              onPointerMove={handleLoupePointerMove}
-              onPointerUp={handleLoupePointerUp}
-              onClick={(e) => e.stopPropagation()}
-              className="absolute -translate-x-1/2 -translate-y-1/2 w-36 h-24 sm:w-44 sm:h-28 rounded-xl overflow-hidden border-2 border-white shadow-2xl cursor-grab active:cursor-grabbing touch-none"
-              style={{
-                left: `${loupeNorm.x * 100}%`,
-                top: `${loupeNorm.y * 100}%`,
-              }}
-            >
-              <canvas
-                ref={loupeCanvasRef}
-                width={240}
-                height={160}
-                className="w-full h-full block pointer-events-none"
-              />
-              <div className="absolute inset-0 pointer-events-none flex items-center justify-center">
-                <div className="w-5 h-px bg-white/75" />
-                <div className="h-5 w-px bg-white/75 absolute" />
+          {/* Subtle top-left active helper tags */}
+          {!cleanMode &&
+            (settings.peakingEnabled || settings.zebraEnabled || settings.loupeEnabled || settings.mirrorEnabled) && (
+              <div className="absolute top-2 left-2 px-2 py-1 rounded-lg bg-black/60 backdrop-blur-sm text-[10.5px] font-telemetry font-medium text-white/95 flex items-center gap-2 pointer-events-none">
+                {settings.peakingEnabled && <span className="text-[#FF6B57]">Schärfe</span>}
+                {settings.zebraEnabled && (
+                  <span>
+                    Zebra {settings.zebraShadowsEnabled ? `±${settings.zebraLevel}%` : `${settings.zebraLevel}%`}
+                  </span>
+                )}
+                {settings.loupeEnabled && <span>{loupeScale.toFixed(1)}×</span>}
+                {settings.mirrorEnabled && <span>Spiegel</span>}
               </div>
-              <div className="absolute top-1 left-1.5 px-1.5 py-0.5 rounded bg-black/70 text-[10px] font-telemetry font-semibold text-white pointer-events-none">
-                2× Lupe
-              </div>
-            </div>
-          )}
-
-          {/* Subtle bottom-left active tool indicators inside image scrim (only when active & not clean mode) */}
-          {!cleanMode && (settings.peakingEnabled || settings.zebraEnabled || settings.mirrorEnabled || telemetry.zoomRatio > 1.01) && (
-            <div className="absolute bottom-2.5 left-2.5 px-2.5 py-1 rounded-lg bg-black/65 backdrop-blur-sm text-[11px] font-telemetry font-medium text-white/95 flex items-center gap-2 pointer-events-none">
-              {settings.peakingEnabled && <span>Peaking</span>}
-              {settings.zebraEnabled && <span>Zebra {settings.zebraLevel}%</span>}
-              {settings.mirrorEnabled && <span>Spiegel</span>}
-              {telemetry.zoomRatio > 1.01 && <span>{telemetry.zoomRatio.toFixed(1)}×</span>}
-            </div>
-          )}
+            )}
         </div>
       )}
 
-      {/* Honest Disconnected State when user explicitly chooses WLAN or USB without physical camera */}
+      {/* Toggleable Live RGB/Luma Histogram + Exposure Balance Meter (bottom-left: never collides with top toasts) */}
+      {telemetry.connected && settings.histogramEnabled && histogram && (
+        <div
+          data-testid="live-histogram-hud"
+          onClick={(e) => e.stopPropagation()}
+          className="absolute bottom-3 left-3 w-[156px] sm:w-[172px] rounded-xl bg-black/72 backdrop-blur-md border border-white/15 p-2 space-y-1.5 pointer-events-none"
+        >
+          <svg viewBox="0 0 140 44" className="w-full h-[42px] block overflow-visible" aria-hidden="true">
+            <line x1="35" y1="0" x2="35" y2="44" stroke="rgba(255,255,255,0.12)" strokeWidth="1" />
+            <line x1="70" y1="0" x2="70" y2="44" stroke="rgba(255,255,255,0.12)" strokeWidth="1" />
+            <line x1="105" y1="0" x2="105" y2="44" stroke="rgba(255,255,255,0.12)" strokeWidth="1" />
+            <path d={buildAreaPath(histogram.redBins, 140, 44)} fill="rgba(255,77,66,0.26)" stroke="rgba(255,94,84,0.75)" strokeWidth="1" />
+            <path d={buildAreaPath(histogram.greenBins, 140, 44)} fill="rgba(87,227,137,0.22)" stroke="rgba(107,240,154,0.7)" strokeWidth="1" />
+            <path d={buildAreaPath(histogram.blueBins, 140, 44)} fill="rgba(74,163,255,0.26)" stroke="rgba(93,180,255,0.75)" strokeWidth="1" />
+            <path d={buildAreaPath(histogram.bins, 140, 44)} fill="rgba(255,255,255,0.28)" stroke="rgba(244,247,245,0.9)" strokeWidth="1.1" />
+          </svg>
+
+          {/* Exposure Balance Gauge (-2 .. 0 .. +2 EV) */}
+          <div className="space-y-1">
+            <div className="relative h-2.5 flex items-center">
+              <div className="w-full h-[3px] rounded-full bg-white/20" />
+              {[0, 25, 50, 75, 100].map((pct) => (
+                <span
+                  key={pct}
+                  className="absolute top-1/2 -translate-y-1/2 -translate-x-1/2 w-[1.5px]"
+                  style={{
+                    left: `${pct}%`,
+                    height: pct === 50 ? '8px' : '5px',
+                    backgroundColor: pct === 50 ? 'rgba(255,255,255,0.75)' : 'rgba(255,255,255,0.35)',
+                  }}
+                />
+              ))}
+              <span
+                className="absolute top-1/2 -translate-y-1/2 -translate-x-1/2 w-2.5 h-2.5 rounded-full shadow"
+                style={{
+                  left: `${meterNormPct}%`,
+                  backgroundColor: meterColor,
+                }}
+              />
+            </div>
+            <div className="flex items-center justify-between text-[9.5px] font-telemetry leading-none">
+              <span className="font-bold" style={{ color: meterColor }}>
+                {meterLabel}
+              </span>
+              <span className="text-white/75">
+                {evVal >= 0 ? `+${evVal.toFixed(1)}` : evVal.toFixed(1)} · EV {telemetry.ev}
+              </span>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Honest Disconnected State */}
       {!telemetry.connected && (
         <div
           className="absolute inset-0 flex items-center justify-center p-6"
@@ -423,18 +448,14 @@ export function MonitorViewport({
               <strong className="font-telemetry" style={{ color: 'var(--av-text)' }}>
                 {settings.wifiSsid}
               </strong>{' '}
-              ({settings.cameraIp}). Verbinde direkt über den Schnellzugriff oder starte den
-              lokalen Demo-Generator.
+              ({settings.cameraIp}).
             </p>
             <div className="flex flex-wrap gap-2 pt-1">
               <button
                 type="button"
                 onClick={onOpenQuickConnect}
                 className="min-h-[48px] px-4 rounded-xl text-sm font-semibold transition-colors whitespace-nowrap"
-                style={{
-                  backgroundColor: 'var(--av-accent)',
-                  color: 'var(--av-accent-fg)',
-                }}
+                style={{ backgroundColor: 'var(--av-accent)', color: 'var(--av-accent-fg)' }}
               >
                 Kamera verbinden
               </button>
@@ -481,20 +502,53 @@ export function MonitorViewport({
         </div>
       )}
 
-      {/* Clean-Mode Restore Button (always accessible via tap on image OR button) */}
+      {/* Clean Mode: Floating Shutter Button + ONE Compact Restore Icon Button (NO long text!) */}
       {cleanMode && (
-        <button
-          type="button"
-          onClick={(e) => {
-            e.stopPropagation();
-            onExitCleanMode();
-          }}
-          data-testid="restore-ui-button"
-          className="absolute bottom-4 right-4 min-h-[48px] px-4 rounded-xl bg-black/75 text-white text-sm font-medium border border-white/25 flex items-center gap-2 backdrop-blur-md hover:bg-black/90 transition-colors"
-        >
-          <Eye className="w-4 h-4" aria-hidden="true" />
-          UI einblenden
-        </button>
+        <>
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              onPrimaryTrigger();
+            }}
+            data-testid="clean-shutter-button"
+            aria-label={isVideoPrimary ? 'Aufnahme starten oder stoppen' : 'Foto auslösen'}
+            className="absolute bottom-6 left-1/2 -translate-x-1/2 md:bottom-auto md:top-1/2 md:left-auto md:right-6 md:translate-x-0 md:-translate-y-1/2 w-[60px] h-[60px] rounded-full p-1.5 bg-black/35 backdrop-blur-md border-[2.5px] flex items-center justify-center transition-transform duration-150 active:scale-90"
+            style={{
+              borderColor: isVideoPrimary ? 'var(--av-rec)' : 'rgba(255,255,255,0.92)',
+            }}
+          >
+            <span
+              className="w-full h-full rounded-full flex items-center justify-center"
+              style={{
+                backgroundColor: isVideoPrimary ? 'var(--av-rec)' : 'rgba(255,255,255,0.92)',
+                color: isVideoPrimary ? '#ffffff' : '#141816',
+              }}
+            >
+              {telemetry.isRecording ? (
+                <Square className="w-5 h-5 fill-current" aria-hidden="true" />
+              ) : isVideoPrimary ? (
+                <Video className="w-5 h-5" aria-hidden="true" />
+              ) : (
+                <Camera className="w-5 h-5" aria-hidden="true" />
+              )}
+            </span>
+          </button>
+
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              onExitCleanMode();
+            }}
+            data-testid="restore-ui-button"
+            aria-label="UI einblenden"
+            title="UI einblenden"
+            className="absolute bottom-4 right-4 w-11 h-11 rounded-2xl bg-black/60 text-white border border-white/25 flex items-center justify-center backdrop-blur-md hover:bg-black/80 transition-all active:scale-95"
+          >
+            <Eye className="w-5 h-5" aria-hidden="true" />
+          </button>
+        </>
       )}
     </div>
   );

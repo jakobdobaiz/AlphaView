@@ -4,12 +4,13 @@ import { ControlRail, type ActiveToolPanel } from './components/ControlRail';
 import { ExposurePanel } from './components/ExposurePanel';
 import { FocusPanel } from './components/FocusPanel';
 import { GallerySheet } from './components/GallerySheet';
+import { LoupeZoomPanel } from './components/LoupeZoomPanel';
 import { MonitorViewport } from './components/MonitorViewport';
 import { OverlayPanel } from './components/OverlayPanel';
 import { OfflineIndicator } from './components/PWAInstallButton';
 import { QuickConnectSheet } from './components/QuickConnectSheet';
 import { SettingsSheet, type SettingsTab } from './components/SettingsSheet';
-import { TopStatusBar, type WebShootMode } from './components/TopStatusBar';
+import { TopStatusBar } from './components/TopStatusBar';
 import { downloadAndroidProjectZip } from './core/androidExport';
 import { captureHighQualityPhoto } from './core/liveViewRenderer';
 import { computeLruPhotoBuffer } from './core/monitorMath';
@@ -22,7 +23,6 @@ import type {
   CameraTelemetry,
   CapturedPhoto,
   DiagnosticLogEntry,
-  ExposureMode,
   ExposureParam,
   FocusMode,
   FocusPullStep,
@@ -38,6 +38,7 @@ interface ToastState {
   id: number;
   text: string;
   kind: ToastKind;
+  thumbUrl?: string;
 }
 
 export default function App() {
@@ -47,7 +48,6 @@ export default function App() {
   const [telemetry, setTelemetry] = useState<CameraTelemetry>(() =>
     managerRef.current.getActive().getTelemetry(),
   );
-  const [shootMode, setShootMode] = useState<WebShootMode>('still');
   const [activePanel, setActivePanel] = useState<ActiveToolPanel>('none');
   const [selectedExpParam, setSelectedExpParam] = useState<ExposureParam>('iso');
   const [cleanMode, setCleanMode] = useState(false);
@@ -69,18 +69,20 @@ export default function App() {
   const toastStartXRef = useRef<number | null>(null);
   const snackbarTimerRef = useRef<number | null>(null);
 
-  const showSnackbar = useCallback((msg: string, kind: ToastKind = 'success') => {
-    setToastDragX(0);
-    setToast({ id: Date.now(), text: msg, kind });
-    if (snackbarTimerRef.current !== null) {
-      window.clearTimeout(snackbarTimerRef.current);
-    }
-    if (kind !== 'loading') {
+  const showSnackbar = useCallback(
+    (msg: string, kind: ToastKind = 'success', thumbUrl?: string) => {
+      setToastDragX(0);
+      setToast({ id: Date.now(), text: msg, kind, thumbUrl });
+      if (snackbarTimerRef.current !== null) {
+        window.clearTimeout(snackbarTimerRef.current);
+      }
+      const timeout = kind === 'loading' ? 9000 : 3200;
       snackbarTimerRef.current = window.setTimeout(() => {
         setToast(null);
-      }, 3600);
-    }
-  }, []);
+      }, timeout);
+    },
+    [],
+  );
 
   const appendLog = useCallback((category: LogCategory, level: LogLevel, message: string) => {
     const now = new Date();
@@ -187,11 +189,45 @@ export default function App() {
     }));
   }, []);
 
-  const handleSetExposureMode = async (mode: ExposureMode) => {
-    await managerRef.current.getActive().setExposureMode(mode);
-    appendLog('SYS', 'info', `Belichtungsmodus auf ${mode} umgestellt.`);
-    syncTelemetry();
-  };
+  const clearAllOverlays = useCallback(() => {
+    setSettings((prev) => ({
+      ...prev,
+      overlays: {
+        reels916: false,
+        goldenRatio: false,
+        ruleOfThirds: false,
+        centerSafe90: false,
+        cinema239: false,
+      },
+    }));
+  }, []);
+
+  const quickToggleGrid = useCallback(() => {
+    setSettings((prev) => {
+      const anyOn = Object.values(prev.overlays).some(Boolean);
+      return {
+        ...prev,
+        overlays: anyOn
+          ? {
+              reels916: false,
+              goldenRatio: false,
+              ruleOfThirds: false,
+              centerSafe90: false,
+              cinema239: false,
+            }
+          : { ...prev.overlays, ruleOfThirds: true },
+      };
+    });
+  }, []);
+
+  const handleSetLoupeZoom = useCallback((nextZoom: number) => {
+    const clamped = Math.round(Math.max(1.0, Math.min(4.0, nextZoom)) * 10) / 10;
+    setSettings((prev) => ({
+      ...prev,
+      loupeEnabled: clamped > 1.05,
+      loupeZoom: clamped > 1.05 ? clamped : 1.0,
+    }));
+  }, []);
 
   const handleSetExposureValue = async (param: ExposureParam, value: string) => {
     const tr = managerRef.current.getActive();
@@ -264,12 +300,9 @@ export default function App() {
       appendLog(
         'SYS',
         'info',
-        `Foto aufgenommen: ${captured.filename} (${Math.round(captured.hqSizeBytes / 1024)} KB HQ).`,
+        `Foto aufgenommen: ${captured.filename} (${Math.round(captured.hqSizeBytes / 1024)} KB).`,
       );
-      showSnackbar(
-        `Foto in Galerie geladen (${captured.shutterSpeed} · F${captured.fNumber} · ISO ${captured.iso})`,
-        'success',
-      );
+      showSnackbar('Foto bereit · Tippen für Galerie', 'success', captured.thumbUrl);
     } finally {
       setCapturingPhoto(false);
     }
@@ -283,7 +316,7 @@ export default function App() {
     setPhotos((prev) =>
       prev.map((p) => (p.id === photo.id ? { ...p, savedToGallery: true } : p)),
     );
-    showSnackbar(`Original-HQ gespeichert: ${photo.filename}`, 'success');
+    showSnackbar(`Foto gespeichert: ${photo.filename}`, 'success', photo.thumbUrl);
   };
 
   const handleSaveMultipleHq = (selected: CapturedPhoto[]) => {
@@ -299,7 +332,7 @@ export default function App() {
     setPhotos((prev) =>
       prev.map((p) => (ids.has(p.id) ? { ...p, savedToGallery: true } : p)),
     );
-    showSnackbar(`${selected.length} Bilder heruntergeladen (Original-HQ)`, 'success');
+    showSnackbar(`${selected.length} Bilder heruntergeladen`, 'success');
   };
 
   const handleSharePhoto = async (photo: CapturedPhoto) => {
@@ -361,11 +394,12 @@ export default function App() {
     showSnackbar(`Diagnose-PDF gespeichert: ${filename}`, 'success');
   }, [logs, settings, showSnackbar, telemetry]);
 
+  const isVideoPrimary = telemetry.shootMode === 'movie' || telemetry.isRecording;
+
   const railElement = (
     <ControlRail
       telemetry={telemetry}
       settings={settings}
-      shootMode={shootMode}
       activePanel={activePanel}
       photoCount={photos.length}
       capturingPhoto={capturingPhoto}
@@ -374,8 +408,9 @@ export default function App() {
       onSelectPanel={setActivePanel}
       onTogglePeaking={() => updateSettings({ peakingEnabled: !settings.peakingEnabled })}
       onToggleZebra={() => updateSettings({ zebraEnabled: !settings.zebraEnabled })}
-      onToggleLoupe={() => updateSettings({ loupeEnabled: !settings.loupeEnabled })}
+      onToggleHistogram={() => updateSettings({ histogramEnabled: !settings.histogramEnabled })}
       onToggleMirror={() => updateSettings({ mirrorEnabled: !settings.mirrorEnabled })}
+      onQuickToggleGrid={quickToggleGrid}
       onOpenGallery={() => setGalleryOpen(true)}
       onEnterCleanMode={() => {
         setActivePanel('none');
@@ -392,17 +427,12 @@ export default function App() {
       data-rail-side={settings.railSide}
       data-clean-mode={cleanMode ? 'true' : 'false'}
     >
-      {/* Top Status Bar with Top-Left Foto / Video Sliding Switch */}
+      {/* Subtle Top Status Bar */}
       {!cleanMode && (
         <TopStatusBar
           telemetry={telemetry}
           cameraDeviceName={settings.cameraDeviceName}
-          shootMode={shootMode}
           exposureOpen={activePanel === 'exposure'}
-          onSelectShootMode={(next) => {
-            setShootMode(next);
-            appendLog('SYS', 'info', `Aufnahmemodus auf ${next === 'still' ? 'Foto' : 'Video'} gestellt.`);
-          }}
           onToggleExposure={() =>
             setActivePanel((p) => (p === 'exposure' ? 'none' : 'exposure'))
           }
@@ -421,6 +451,7 @@ export default function App() {
             cleanMode={cleanMode}
             shutterFlashTick={shutterFlashTick}
             onExitCleanMode={() => setCleanMode(false)}
+            onPrimaryTrigger={() => (isVideoPrimary ? void handleToggleRec() : void handleTakePhoto())}
             onTouchAf={handleTouchAf}
             onRetryConnect={() => connectTransport(settings.transportMode, settings.cameraIp)}
             onSwitchToDemo={() => {
@@ -436,8 +467,15 @@ export default function App() {
               telemetry={telemetry}
               selectedParam={selectedExpParam}
               onSelectParam={setSelectedExpParam}
-              onSetMode={handleSetExposureMode}
               onSetValue={handleSetExposureValue}
+              onClose={() => setActivePanel('none')}
+            />
+          )}
+
+          {!cleanMode && activePanel === 'loupe' && (
+            <LoupeZoomPanel
+              zoom={settings.loupeEnabled ? settings.loupeZoom : 1.0}
+              onChangeZoom={handleSetLoupeZoom}
               onClose={() => setActivePanel('none')}
             />
           )}
@@ -458,6 +496,7 @@ export default function App() {
             <OverlayPanel
               settings={settings}
               onToggleOverlay={toggleOverlay}
+              onClearAllOverlays={clearAllOverlays}
               onClose={() => setActivePanel('none')}
             />
           )}
@@ -526,12 +565,18 @@ export default function App() {
 
       <OfflineIndicator />
 
-      {/* Swipe-Dismissible Animated Toast Confirmation Banner */}
+      {/* Swipe-Dismissible Animated Toast Confirmation Banner with Instant Photo Thumbnail */}
       {toast && (
         <div
           role="status"
           aria-live="polite"
           data-testid="snackbar"
+          onClick={() => {
+            if (toast.thumbUrl) {
+              setToast(null);
+              setGalleryOpen(true);
+            }
+          }}
           onPointerDown={(e) => {
             toastStartXRef.current = e.clientX;
             e.currentTarget.setPointerCapture(e.pointerId);
@@ -552,7 +597,7 @@ export default function App() {
             setToastDragX(0);
             toastStartXRef.current = null;
           }}
-          className="fixed top-14 left-1/2 z-[60] flex items-center gap-2.5 px-3.5 py-2.5 rounded-2xl shadow-xl text-xs sm:text-sm font-semibold border max-w-[92vw] cursor-grab active:cursor-grabbing select-none touch-pan-y"
+          className="fixed top-13 left-1/2 z-[60] flex items-center gap-2.5 px-3 py-2 rounded-2xl shadow-xl text-xs sm:text-sm font-semibold border max-w-[92vw] cursor-pointer select-none touch-pan-y"
           style={{
             backgroundColor: 'var(--av-bg)',
             color: 'var(--av-text)',
@@ -562,7 +607,14 @@ export default function App() {
             transition: toastStartXRef.current === null ? 'transform 180ms ease-out, opacity 180ms ease-out' : 'none',
           }}
         >
-          {toast.kind === 'loading' ? (
+          {toast.thumbUrl ? (
+            <img
+              src={toast.thumbUrl}
+              alt="Neues Foto"
+              className="w-8 h-8 rounded-lg object-cover border shrink-0"
+              style={{ borderColor: 'var(--av-border)' }}
+            />
+          ) : toast.kind === 'loading' ? (
             <Loader2 className="w-4 h-4 shrink-0 animate-spin" style={{ color: 'var(--av-accent)' }} aria-hidden="true" />
           ) : toast.kind === 'success' ? (
             <CheckCircle2 className="w-4 h-4 shrink-0" style={{ color: 'var(--av-accent)' }} aria-hidden="true" />
@@ -572,7 +624,10 @@ export default function App() {
           <span className="truncate">{toast.text}</span>
           <button
             type="button"
-            onClick={() => setToast(null)}
+            onClick={(e) => {
+              e.stopPropagation();
+              setToast(null);
+            }}
             aria-label="Meldung schließen"
             className="p-1 rounded-lg hover:bg-black/5 shrink-0"
             style={{ color: 'var(--av-text-muted)' }}

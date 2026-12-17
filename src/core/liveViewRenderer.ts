@@ -13,6 +13,7 @@ export interface RenderShaderOptions {
   peakingSensitivity: PeakingSensitivity;
   zebraEnabled: boolean;
   zebraLevel: ZebraLevel;
+  zebraShadowsEnabled: boolean;
   mirrorEnabled: boolean;
   timeSec: number;
 }
@@ -420,6 +421,17 @@ export function applyMonitorShaders(
           data[p] = 250;
           data[p + 1] = 252;
           data[p + 2] = 255;
+        }
+      } else if (options.zebraEnabled && options.zebraShadowsEnabled && luma[idx] <= 14) {
+        const shadowStripe = ((x - y + 4096 - stripePhase) & 15) < 7;
+        if (shadowStripe) {
+          data[p] = 36;
+          data[p + 1] = 152;
+          data[p + 2] = 255;
+        } else {
+          data[p] = 10;
+          data[p + 1] = 26;
+          data[p + 2] = 54;
         }
       }
 

@@ -3,6 +3,7 @@ import type {
   ExposureParam,
   FocusPullStep,
   ImageRect,
+  LiveHistogramMetrics,
 } from './types';
 
 export const SHUTTER_CANDIDATES: readonly string[] = [
@@ -422,5 +423,105 @@ export function parseSonyLiveViewPacket(
     sequenceNumber,
     timestampMs,
     jpegBytes: packet.subarray(dataStart, dataStart + jpegSize),
+  };
+}
+
+/**
+ * Computes a fast strided RGB + Luma histogram and live exposure balance (-2..+2 EV)
+ * directly from RGBA pixel bytes.
+ */
+export function computeHistogramFromRgba(
+  rgba: Uint8ClampedArray,
+  width: number,
+  height: number,
+  binCount = 48,
+): LiveHistogramMetrics {
+  const bins = new Array<number>(binCount).fill(0);
+  const rBins = new Array<number>(binCount).fill(0);
+  const gBins = new Array<number>(binCount).fill(0);
+  const bBins = new Array<number>(binCount).fill(0);
+
+  if (width <= 0 || height <= 0 || rgba.length < width * height * 4) {
+    return {
+      bins,
+      redBins: rBins,
+      greenBins: gBins,
+      blueBins: bBins,
+      exposureBalanceEv: 0,
+      highlightClipPct: 0,
+      shadowClipPct: 0,
+    };
+  }
+
+  const stepX = Math.max(1, Math.floor(width / 96));
+  const stepY = Math.max(1, Math.floor(height / 64));
+  let total = 0;
+  let lumaSum = 0;
+  let highClip = 0;
+  let lowClip = 0;
+
+  for (let y = 0; y < height; y += stepY) {
+    const rowOff = y * width * 4;
+    for (let x = 0; x < width; x += stepX) {
+      const p = rowOff + x * 4;
+      const r = rgba[p];
+      const g = rgba[p + 1];
+      const b = rgba[p + 2];
+      const luma = (r * 77 + g * 150 + b * 29) >> 8;
+
+      const li = Math.min(binCount - 1, Math.floor((luma * binCount) / 256));
+      const ri = Math.min(binCount - 1, Math.floor((r * binCount) / 256));
+      const gi = Math.min(binCount - 1, Math.floor((g * binCount) / 256));
+      const bi = Math.min(binCount - 1, Math.floor((b * binCount) / 256));
+
+      bins[li]++;
+      rBins[ri]++;
+      gBins[gi]++;
+      bBins[bi]++;
+
+      lumaSum += luma / 255;
+      if (luma >= 246) highClip++;
+      if (luma <= 10) lowClip++;
+      total++;
+    }
+  }
+
+  if (total === 0) {
+    return {
+      bins,
+      redBins: rBins,
+      greenBins: gBins,
+      blueBins: bBins,
+      exposureBalanceEv: 0,
+      highlightClipPct: 0,
+      shadowClipPct: 0,
+    };
+  }
+
+  let peak = 1;
+  for (let i = 0; i < binCount; i++) {
+    if (bins[i] > peak) peak = bins[i];
+    if (rBins[i] > peak) peak = rBins[i];
+    if (gBins[i] > peak) peak = gBins[i];
+    if (bBins[i] > peak) peak = bBins[i];
+  }
+
+  for (let i = 0; i < binCount; i++) {
+    bins[i] /= peak;
+    rBins[i] /= peak;
+    gBins[i] /= peak;
+    bBins[i] /= peak;
+  }
+
+  const avgLuma = lumaSum / total;
+  const exposureBalanceEv = Math.max(-2.0, Math.min(2.0, (avgLuma - 0.44) * 5.0));
+  return {
+    bins,
+    redBins: rBins,
+    greenBins: gBins,
+    blueBins: bBins,
+    exposureBalanceEv: Math.round(exposureBalanceEv * 100) / 100,
+    highlightClipPct: Math.round(((highClip * 100) / total) * 10) / 10,
+    shadowClipPct: Math.round(((lowClip * 100) / total) * 10) / 10,
   };
 }

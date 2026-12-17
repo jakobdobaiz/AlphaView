@@ -47,13 +47,27 @@ export interface TouchAfPoint {
   timestamp: number;
 }
 
+export interface LiveHistogramMetrics {
+  bins: number[];
+  redBins: number[];
+  greenBins: number[];
+  blueBins: number[];
+  exposureBalanceEv: number;
+  highlightClipPct: number;
+  shadowClipPct: number;
+}
+
 export interface CameraTelemetry {
   modelName: string;
   transportKind: ActiveTransportKind;
   connected: boolean;
   statusMessage: string;
   fps: number;
+  wifiSignalBars: number;
+  latencyMs: number | null;
   batteryPercent: number;
+  shootMode: 'still' | 'movie';
+  cameraModeLabel: string;
   exposureMode: ExposureMode;
   shutterSpeed: string;
   fNumber: string;
@@ -118,8 +132,11 @@ export interface AlphaViewSettings {
   peakingSensitivity: PeakingSensitivity;
   zebraEnabled: boolean;
   zebraLevel: ZebraLevel;
+  zebraShadowsEnabled: boolean;
+  histogramEnabled: boolean;
   mirrorEnabled: boolean;
   loupeEnabled: boolean;
+  loupeZoom: number;
   galleryViewMode: GalleryViewMode;
   overlays: OverlayFlags;
 }
@@ -137,8 +154,11 @@ export const DEFAULT_SETTINGS: AlphaViewSettings = {
   peakingSensitivity: 'medium',
   zebraEnabled: false,
   zebraLevel: 90,
+  zebraShadowsEnabled: true,
+  histogramEnabled: false,
   mirrorEnabled: false,
   loupeEnabled: false,
+  loupeZoom: 2.0,
   galleryViewMode: 'grid',
   overlays: {
     reels916: false,

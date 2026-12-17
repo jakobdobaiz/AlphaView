@@ -1,6 +1,7 @@
 package de.alphaview.monitor
 
 import android.content.Intent
+import android.graphics.BitmapFactory
 import android.hardware.usb.UsbManager
 import android.os.Bundle
 import android.view.WindowManager
@@ -15,20 +16,19 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
-import androidx.compose.foundation.background
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.systemBarsPadding
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.CheckCircle
@@ -56,9 +56,10 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.input.pointer.pointerInput
-import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
@@ -69,15 +70,18 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import de.alphaview.monitor.model.ActiveTransportKind
 import de.alphaview.monitor.model.ExposureParam
 import de.alphaview.monitor.model.GalleryViewMode
 import de.alphaview.monitor.model.LiveViewFrame
+import de.alphaview.monitor.model.OverlaySettings
 import de.alphaview.monitor.model.ToastBannerState
 import de.alphaview.monitor.model.ToastKind
 import de.alphaview.monitor.model.TransportMode
 import de.alphaview.monitor.model.UserSettings
 import de.alphaview.monitor.service.CameraConnectionService
+import de.alphaview.monitor.transport.wifi.SonyWifiTransport
 import de.alphaview.monitor.ui.AlphaViewScreen
 import de.alphaview.monitor.ui.ConnectAndSettingsDialog
 import de.alphaview.monitor.ui.GalleryBrowserSheet
@@ -85,6 +89,7 @@ import de.alphaview.monitor.ui.theme.AlphaViewTheme
 import de.alphaview.monitor.ui.theme.SignalRecRed
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import java.io.File
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
@@ -129,26 +134,44 @@ class MainActivity : ComponentActivity() {
             var galleryViewMode by remember { mutableStateOf(GalleryViewMode.GRID) }
             var reconnectTick by remember { mutableIntStateOf(0) }
             var forceReconnectNext by remember { mutableStateOf(false) }
+            var shutterFlashTick by remember { mutableIntStateOf(0) }
             val externalUsbTick by usbAttachTick
 
             var toastState by remember { mutableStateOf<ToastBannerState?>(null) }
 
-            fun showToast(text: String, kind: ToastKind = ToastKind.INFO) {
-                toastState = ToastBannerState(id = System.nanoTime(), text = text, kind = kind)
+            fun showToast(
+                text: String,
+                kind: ToastKind = ToastKind.INFO,
+                previewFile: File? = null,
+            ) {
+                toastState = ToastBannerState(
+                    id = System.nanoTime(),
+                    text = text,
+                    kind = kind,
+                    previewFile = previewFile,
+                )
             }
 
-            // Automatisches Ausblenden des Banners nach 3.5 Sekunden (außer bei Ladezustand)
+            // Automatisches Ausblenden des Banners (auch kurze Schutzzeit bei LOADING, bleibt nie ewig hängen!)
             LaunchedEffect(toastState?.id) {
                 val current = toastState ?: return@LaunchedEffect
-                if (current.kind != ToastKind.LOADING) {
-                    delay(3600L)
-                    if (toastState?.id == current.id) {
-                        toastState = null
-                    }
+                val timeoutMs = when (current.kind) {
+                    ToastKind.LOADING -> 10000L
+                    ToastKind.SUCCESS -> 3200L
+                    else -> 3600L
+                }
+                delay(timeoutMs)
+                if (toastState?.id == current.id) {
+                    toastState = null
                 }
             }
 
-            // Rückkehr aus anderem Fenster (WhatsApp, Fotos etc.) -> LiveView & WLAN-Bindung sofort prüfen!
+            // Postview-Transferqualität (Schnell 2 MP vs. Original 24 MP) an Kamera-Transport übergeben
+            LaunchedEffect(settings.postviewQuality) {
+                wifiTransport.configurePostviewQuality(settings.postviewQuality)
+            }
+
+            // Rückkehr aus anderem Fenster -> LiveView & WLAN-Bindung sofort prüfen!
             DisposableEffect(lifecycleOwner, activeTransport) {
                 val observer = LifecycleEventObserver { _, event ->
                     if (event == Lifecycle.Event.ON_RESUME) {
@@ -159,7 +182,7 @@ class MainActivity : ComponentActivity() {
                 onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
             }
 
-            // FLAG_KEEP_SCREEN_ON + Foreground Service bei echter Kamera-Verbindung (überlebt App-Wechsel!)
+            // FLAG_KEEP_SCREEN_ON + Foreground Service bei echter Kamera-Verbindung
             LaunchedEffect(cameraState.connected, cameraState.activeTransport) {
                 if (cameraState.connected) {
                     window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -176,10 +199,22 @@ class MainActivity : ComponentActivity() {
                 }
             }
 
-            // Bestätigung sobald Original-HQ Foto von der Kamera fertig geladen wurde
+            // Sofortige Bild-Vorschau oder klare Fehlermeldung nach Auslösen
             LaunchedEffect(wifiTransport) {
-                wifiTransport.downloadedPhotos.collect { photo ->
-                    showToast("Foto geladen (${photo.hqSizeBytes / 1024} KB HQ)", ToastKind.SUCCESS)
+                wifiTransport.captureEvents.collect { event ->
+                    when (event) {
+                        is SonyWifiTransport.CaptureEvent.PhotoReady -> {
+                            val kb = (event.photo.hqSizeBytes / 1024L).coerceAtLeast(1L)
+                            showToast(
+                                text = "Foto bereit ($kb KB) · Tippen für Galerie",
+                                kind = ToastKind.SUCCESS,
+                                previewFile = event.photo.thumbFile,
+                            )
+                        }
+                        is SonyWifiTransport.CaptureEvent.CaptureError -> {
+                            showToast(event.message, ToastKind.ERROR)
+                        }
+                    }
                 }
             }
 
@@ -227,11 +262,12 @@ class MainActivity : ComponentActivity() {
                                 onChangeViewMode = { galleryViewMode = it },
                                 onSaveHq = { photo ->
                                     scope.launch {
-                                        showToast("Speichere Original-HQ…", ToastKind.LOADING)
+                                        showToast("Speichere Foto…", ToastKind.LOADING)
                                         val ok = photoRepo.saveOriginalToMediaStore(photo)
                                         showToast(
                                             if (ok) "Bild in Bilder/AlphaView gespeichert" else "Speichern fehlgeschlagen",
                                             if (ok) ToastKind.SUCCESS else ToastKind.ERROR,
+                                            previewFile = if (ok) photo.thumbFile else null,
                                         )
                                     }
                                 },
@@ -310,6 +346,18 @@ class MainActivity : ComponentActivity() {
                                 onSelectZebraLevel = { level ->
                                     scope.launch { settingsRepo.update { it.copy(zebraLevel = level) } }
                                 },
+                                onToggleZebraShadows = { enabled ->
+                                    scope.launch { settingsRepo.update { it.copy(zebraShadowsEnabled = enabled) } }
+                                },
+                                onToggleHistogram = { enabled ->
+                                    scope.launch { settingsRepo.update { it.copy(histogramEnabled = enabled) } }
+                                },
+                                onUpdateOverlays = { nextOverlays ->
+                                    scope.launch { settingsRepo.update { it.copy(overlays = nextOverlays) } }
+                                },
+                                onSelectPostviewQuality = { quality ->
+                                    scope.launch { settingsRepo.update { it.copy(postviewQuality = quality) } }
+                                },
                                 onExportPdf = {
                                     if (!exportingPdf) {
                                         scope.launch {
@@ -327,7 +375,6 @@ class MainActivity : ComponentActivity() {
                                                 "PDF bereit zum Teilen"
                                             }
                                             showToast(info, ToastKind.SUCCESS)
-                                            // Sofort ohne Blockieren das Teilen-Menü öffnen!
                                             result.shareIntent?.let { share ->
                                                 runCatching {
                                                     startActivity(Intent.createChooser(share, "AlphaView Protokoll teilen"))
@@ -351,18 +398,22 @@ class MainActivity : ComponentActivity() {
                                 photoCount = photos.size,
                                 cleanMode = cleanMode,
                                 showExposurePanel = showExposurePanel,
+                                shutterFlashTick = shutterFlashTick,
                                 onSetCleanMode = { cleanMode = it },
                                 onSetShowExposurePanel = { showExposurePanel = it },
-                                onSelectShootMode = { mode ->
-                                    scope.launch { activeTransport.setShootMode(mode) }
-                                },
                                 onToggleRec = { scope.launch { activeTransport.toggleMovieRec() } },
                                 onTakePhoto = {
+                                    // Sofortiges visuelles Auslöse-Feedback ohne blockierendes Dauer-Ladebanner!
+                                    shutterFlashTick++
                                     scope.launch {
-                                        showToast("Foto ausgelöst – lade Original-HQ…", ToastKind.LOADING)
                                         activeTransport.actTakePicture()
                                         if (activeTransport.kind == ActiveTransportKind.DEMO) {
-                                            showToast("Foto in Galerie gespeichert", ToastKind.SUCCESS)
+                                            val latest = photoRepo.photos.value.firstOrNull()
+                                            showToast(
+                                                text = "Foto bereit · Tippen für Galerie",
+                                                kind = ToastKind.SUCCESS,
+                                                previewFile = latest?.thumbFile,
+                                            )
                                         }
                                     }
                                 },
@@ -376,9 +427,6 @@ class MainActivity : ComponentActivity() {
                                         }
                                     }
                                 },
-                                onSelectExposureMode = { mode ->
-                                    scope.launch { activeTransport.setExposureMode(mode) }
-                                },
                                 onTouchAf = { x, y -> scope.launch { activeTransport.setTouchAf(x, y) } },
                                 onTogglePeaking = {
                                     scope.launch { settingsRepo.update { it.copy(peakingEnabled = !it.peakingEnabled) } }
@@ -386,18 +434,43 @@ class MainActivity : ComponentActivity() {
                                 onToggleZebra = {
                                     scope.launch { settingsRepo.update { it.copy(zebraEnabled = !it.zebraEnabled) } }
                                 },
+                                onToggleHistogram = {
+                                    scope.launch { settingsRepo.update { it.copy(histogramEnabled = !it.histogramEnabled) } }
+                                },
                                 onToggleMirror = {
                                     scope.launch { settingsRepo.update { it.copy(mirrorEnabled = !it.mirrorEnabled) } }
                                 },
-                                onToggleLoupe = {
-                                    scope.launch { settingsRepo.update { it.copy(loupeEnabled = !it.loupeEnabled) } }
-                                },
-                                onToggleGrid = {
+                                onSetLoupeZoom = { zoom ->
+                                    val clamped = zoom.coerceIn(1.0f, 4.0f)
                                     scope.launch {
                                         settingsRepo.update {
-                                            it.copy(overlays = it.overlays.copy(ruleOfThirds = !it.overlays.ruleOfThirds))
+                                            it.copy(
+                                                loupeEnabled = clamped > 1.05f,
+                                                loupeZoom = if (clamped > 1.05f) clamped else 1.0f,
+                                            )
                                         }
                                     }
+                                },
+                                onToggleGridQuick = {
+                                    scope.launch {
+                                        settingsRepo.update { current ->
+                                            val next = if (current.overlays.anyEnabled()) {
+                                                OverlaySettings(
+                                                    reels916 = false,
+                                                    goldenRatio = false,
+                                                    ruleOfThirds = false,
+                                                    centerSafe90 = false,
+                                                    cinema239 = false,
+                                                )
+                                            } else {
+                                                current.overlays.copy(ruleOfThirds = true)
+                                            }
+                                            current.copy(overlays = next)
+                                        }
+                                    }
+                                },
+                                onUpdateOverlays = { nextOverlays ->
+                                    scope.launch { settingsRepo.update { it.copy(overlays = nextOverlays) } }
                                 },
                                 onOpenGallery = { showGallery = true },
                                 onOpenSettings = { showSettings = true },
@@ -405,14 +478,19 @@ class MainActivity : ComponentActivity() {
                         }
                     }
 
-                    // Globales, animiertes & wegwischbares Bestätigungs-Banner über ALLEN Ansichten!
+                    // Globales, animiertes & wegwischbares Banner (mit Mini-Vorschaubild bei neuen Fotos!)
                     SwipeDismissibleToastBanner(
                         toast = toastState,
+                        onClickPreview = {
+                            toastState = null
+                            showSettings = false
+                            showGallery = true
+                        },
                         onDismiss = { toastState = null },
                         modifier = Modifier
                             .align(Alignment.TopCenter)
                             .systemBarsPadding()
-                            .padding(top = 56.dp, start = 16.dp, end = 16.dp),
+                            .padding(top = 52.dp, start = 16.dp, end = 16.dp),
                     )
 
                     // Bestätigungsdialog beim Verlassen per Handy-Zurück-Button
@@ -483,13 +561,10 @@ class MainActivity : ComponentActivity() {
     }
 }
 
-/**
- * Animiertes Bestätigungs- & Lade-Banner, das sich per Wisch nach links oder rechts
- * (oder per X) jederzeit wegwischen lässt.
- */
 @Composable
 private fun SwipeDismissibleToastBanner(
     toast: ToastBannerState?,
+    onClickPreview: () -> Unit,
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -498,8 +573,8 @@ private fun SwipeDismissibleToastBanner(
 
     AnimatedVisibility(
         visible = toast != null,
-        enter = slideInVertically(tween(200)) { -it } + fadeIn(tween(180)),
-        exit = slideOutVertically(tween(180)) { -it } + fadeOut(tween(160)),
+        enter = slideInVertically(tween(180)) { -it } + fadeIn(tween(160)),
+        exit = slideOutVertically(tween(160)) { -it } + fadeOut(tween(140)),
         modifier = modifier,
     ) {
         val current = toast ?: return@AnimatedVisibility
@@ -508,6 +583,11 @@ private fun SwipeDismissibleToastBanner(
             ToastKind.ERROR -> SignalRecRed
             ToastKind.LOADING -> MaterialTheme.colorScheme.primary
             ToastKind.INFO -> MaterialTheme.colorScheme.onSurface
+        }
+        val thumbBitmap = remember(current.previewFile?.absolutePath) {
+            current.previewFile?.takeIf { it.exists() }?.let { file ->
+                runCatching { BitmapFactory.decodeFile(file.absolutePath)?.asImageBitmap() }.getOrNull()
+            }
         }
 
         Surface(
@@ -518,6 +598,9 @@ private fun SwipeDismissibleToastBanner(
                 .fillMaxWidth()
                 .offset { IntOffset(offsetX.value.roundToInt(), 0) }
                 .border(1.3.dp, accentColor.copy(alpha = 0.6f), RoundedCornerShape(16.dp))
+                .then(
+                    if (thumbBitmap != null) Modifier.clickable(onClick = onClickPreview) else Modifier
+                )
                 .pointerInput(current.id) {
                     detectHorizontalDragGestures(
                         onDragEnd = {
@@ -545,41 +628,53 @@ private fun SwipeDismissibleToastBanner(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                    .padding(horizontal = 11.dp, vertical = 9.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                when (current.kind) {
-                    ToastKind.LOADING -> {
-                        CircularProgressIndicator(
-                            color = accentColor,
-                            strokeWidth = 2.2.dp,
-                            modifier = Modifier.size(18.dp),
-                        )
-                    }
-                    ToastKind.SUCCESS -> {
-                        Icon(
-                            Icons.Rounded.CheckCircle,
-                            contentDescription = null,
-                            tint = accentColor,
-                            modifier = Modifier.size(20.dp),
-                        )
-                    }
-                    ToastKind.ERROR -> {
-                        Icon(
-                            Icons.Rounded.ErrorOutline,
-                            contentDescription = null,
-                            tint = accentColor,
-                            modifier = Modifier.size(20.dp),
-                        )
-                    }
-                    ToastKind.INFO -> {
-                        Icon(
-                            Icons.Rounded.Info,
-                            contentDescription = null,
-                            tint = accentColor,
-                            modifier = Modifier.size(20.dp),
-                        )
+                if (thumbBitmap != null) {
+                    Image(
+                        bitmap = thumbBitmap,
+                        contentDescription = "Aufgenommenes Foto",
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier
+                            .size(34.dp)
+                            .clip(RoundedCornerShape(8.dp))
+                            .border(1.dp, MaterialTheme.colorScheme.outline, RoundedCornerShape(8.dp)),
+                    )
+                } else {
+                    when (current.kind) {
+                        ToastKind.LOADING -> {
+                            CircularProgressIndicator(
+                                color = accentColor,
+                                strokeWidth = 2.2.dp,
+                                modifier = Modifier.size(18.dp),
+                            )
+                        }
+                        ToastKind.SUCCESS -> {
+                            Icon(
+                                Icons.Rounded.CheckCircle,
+                                contentDescription = null,
+                                tint = accentColor,
+                                modifier = Modifier.size(20.dp),
+                            )
+                        }
+                        ToastKind.ERROR -> {
+                            Icon(
+                                Icons.Rounded.ErrorOutline,
+                                contentDescription = null,
+                                tint = accentColor,
+                                modifier = Modifier.size(20.dp),
+                            )
+                        }
+                        ToastKind.INFO -> {
+                            Icon(
+                                Icons.Rounded.Info,
+                                contentDescription = null,
+                                tint = accentColor,
+                                modifier = Modifier.size(20.dp),
+                            )
+                        }
                     }
                 }
 

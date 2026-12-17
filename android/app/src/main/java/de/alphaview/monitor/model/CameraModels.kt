@@ -54,13 +54,21 @@ enum class ZebraLevel(val percent: Int) {
     Z80(80), Z90(90), Z95(95)
 }
 
+enum class PostviewTransferQuality(val label: String, val sonyValue: String) {
+    FAST_2M("Schnell (2 MP)", "2M"),
+    ORIGINAL("Original (24 MP)", "Original"),
+}
+
 data class OverlaySettings(
     val reels916: Boolean = false,
     val goldenRatio: Boolean = false,
     val ruleOfThirds: Boolean = true,
     val centerSafe90: Boolean = false,
     val cinema239: Boolean = false,
-)
+) {
+    fun anyEnabled(): Boolean =
+        reels916 || goldenRatio || ruleOfThirds || centerSafe90 || cinema239
+}
 
 enum class GalleryViewMode(val label: String) {
     GRID("Gitter"),
@@ -75,6 +83,17 @@ data class ToastBannerState(
     val id: Long = System.currentTimeMillis(),
     val text: String,
     val kind: ToastKind = ToastKind.INFO,
+    val previewFile: File? = null,
+)
+
+data class LiveHistogramMetrics(
+    val bins: FloatArray = FloatArray(48),
+    val redBins: FloatArray = FloatArray(48),
+    val greenBins: FloatArray = FloatArray(48),
+    val blueBins: FloatArray = FloatArray(48),
+    val exposureBalanceEv: Float = 0f, // -2.0 .. +2.0 geschätzt aus LiveView-Luminanz
+    val highlightClipPct: Float = 0f,
+    val shadowClipPct: Float = 0f,
 )
 
 data class UserSettings(
@@ -90,8 +109,12 @@ data class UserSettings(
     val peakingSensitivity: PeakingSensitivity = PeakingSensitivity.MEDIUM,
     val zebraEnabled: Boolean = false,
     val zebraLevel: ZebraLevel = ZebraLevel.Z90,
+    val zebraShadowsEnabled: Boolean = true,
+    val histogramEnabled: Boolean = false,
     val mirrorEnabled: Boolean = false,
     val loupeEnabled: Boolean = false,
+    val loupeZoom: Float = 2.0f,
+    val postviewQuality: PostviewTransferQuality = PostviewTransferQuality.FAST_2M,
     val galleryViewMode: GalleryViewMode = GalleryViewMode.GRID,
     val overlays: OverlaySettings = OverlaySettings(),
 )
@@ -109,10 +132,14 @@ data class CameraState(
     val connected: Boolean = false,
     val statusText: String = "Verbinde…",
     val fps: Int = 0,
+    val wifiSignalBars: Int = 0, // 0..4 Balken (echter RSSI / NetworkCapabilities)
+    val wifiRssiDbm: Int? = null,
+    val latencyMs: Int? = null, // echte gemessene RPC-Latenz in ms
     val batteryPercent: Int = 100,
     val shootMode: ShootMode = ShootMode.STILL,
     val shootModeSupported: Boolean = true,
     val exposureMode: ExposureMode = ExposureMode.M,
+    val cameraModeLabel: String = "M", // Automatisch erkannter Kameramodus: M, A, S, P, AUTO, SCN, Video, S&Q, PANO…
     val shutterSpeed: String = "1/125",
     val fNumber: String = "2.8",
     val iso: String = "400",

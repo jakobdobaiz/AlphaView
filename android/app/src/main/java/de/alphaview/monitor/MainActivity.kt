@@ -81,7 +81,7 @@ import de.alphaview.monitor.model.ToastKind
 import de.alphaview.monitor.model.TransportMode
 import de.alphaview.monitor.model.UserSettings
 import de.alphaview.monitor.service.CameraConnectionService
-import de.alphaview.monitor.transport.wifi.SonyWifiTransport
+import de.alphaview.monitor.transport.wifi.CaptureEvent
 import de.alphaview.monitor.ui.AlphaViewScreen
 import de.alphaview.monitor.ui.ConnectAndSettingsDialog
 import de.alphaview.monitor.ui.GalleryBrowserSheet
@@ -203,7 +203,7 @@ class MainActivity : ComponentActivity() {
             LaunchedEffect(wifiTransport) {
                 wifiTransport.captureEvents.collect { event ->
                     when (event) {
-                        is SonyWifiTransport.CaptureEvent.PhotoReady -> {
+                        is CaptureEvent.PhotoReady -> {
                             val kb = (event.photo.hqSizeBytes / 1024L).coerceAtLeast(1L)
                             showToast(
                                 text = "Foto bereit ($kb KB) · Tippen für Galerie",
@@ -211,7 +211,7 @@ class MainActivity : ComponentActivity() {
                                 previewFile = event.photo.thumbFile,
                             )
                         }
-                        is SonyWifiTransport.CaptureEvent.CaptureError -> {
+                        is CaptureEvent.CaptureError -> {
                             showToast(event.message, ToastKind.ERROR)
                         }
                     }

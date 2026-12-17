@@ -466,9 +466,16 @@ export class DemoCameraTransport implements CameraTransport {
   }
 
   async setTouchAf(x: number, y: number): Promise<void> {
-    // Map tapped region to scene depth plane so focal plane visually snaps into focus!
-    const targetDepth =
-      x < 0.36 ? 0.22 : x > 0.66 ? 0.82 : y < 0.45 ? 0.65 : 0.42;
+    // Map tapped subject accurately to its scene depth plane:
+    // Foreground (0.22): Siemens card (left) & cinema prime lens (bottom-right)
+    // Midground (0.42): Ceramic cylinder & ColorChecker card
+    // Background (0.80): Studio window & concrete wall
+    let targetDepth = 0.8;
+    if ((x < 0.34 && y >= 0.32) || (x >= 0.65 && y >= 0.46)) {
+      targetDepth = 0.22;
+    } else if (x >= 0.34 && x <= 0.76 && y >= 0.24 && y <= 0.78) {
+      targetDepth = 0.42;
+    }
     this.telemetry.focusPlane = targetDepth;
     this.telemetry.touchAf = { x, y, locked: true, timestamp: Date.now() };
   }

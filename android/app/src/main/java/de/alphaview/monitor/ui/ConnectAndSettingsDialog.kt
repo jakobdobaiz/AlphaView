@@ -49,6 +49,7 @@ fun ConnectAndSettingsDialog(
     onSelectTransport: (TransportMode) -> Unit,
     onSelectTheme: (AlphaViewThemeMode) -> Unit,
     onSelectRailSide: (RailSide) -> Unit,
+    onExportPdf: () -> Unit,
     onClearLogs: () -> Unit,
     onClose: () -> Unit,
 ) {
@@ -73,7 +74,7 @@ fun ConnectAndSettingsDialog(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Column {
-                    Text("ILCE-6600 verbinden & Setup", fontWeight = FontWeight.Bold, fontSize = 18.sp)
+                    Text("AlphaView Nativ (APK) · ILCE-6600", fontWeight = FontWeight.Bold, fontSize = 17.sp)
                     Text(
                         text = "${cameraState.statusText} · ${cameraState.activeTransport.name}",
                         style = TelemetryTextStyle,
@@ -229,6 +230,12 @@ fun ConnectAndSettingsDialog(
                         OutlinedButton(onClick = onClearLogs, modifier = Modifier.heightIn(min = 40.dp)) {
                             Text("Leeren", fontSize = 12.sp)
                         }
+                    }
+                    Button(
+                        onClick = onExportPdf,
+                        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                    ) {
+                        Text("Protokoll als PDF speichern & teilen", fontWeight = FontWeight.SemiBold)
                     }
                     if (logs.isEmpty()) {
                         Text(

@@ -15,16 +15,18 @@ import kotlin.coroutines.resume
 data class WifiBindResult(
     val network: Network?,
     val reusedExistingWifi: Boolean,
+    val diagnostics: String,
 )
 
 /**
- * 1-Tap Sony Kamera-WLAN Binder für Android 10+ (Google Pixel 7a):
- * 1. Prüft zuerst, ob das Pixel 7a bereits im Kamera-WLAN (WLAN ohne Internet) hängt ->
- *    sofortige Prozess-Bindung via bindProcessToNetwork ohne zusätzlichen Systemdialog.
- * 2. Falls noch nicht verbunden: Nutzt WifiNetworkSpecifier mit SSID (DIRECT-3KE1:ILCE-6600)
- *    und WPA2-Passphrase, damit Android die Kamera direkt aus AlphaView heraus verbindet.
- * 3. Entfernt NET_CAPABILITY_INTERNET und bindet den gesamten App-Prozess + OkHttp-SocketFactory
- *    an das WLAN, damit 192.168.122.1 niemals über Mobilfunkdaten verloren geht.
+ * 1-Tap Sony Kamera-WLAN Binder für Android 10–15 (Google Pixel 7a):
+ * 1. Prüft zuerst bereits verbundene WLAN-Netze OHNE validiertes Internet
+ *    (!NET_CAPABILITY_VALIDATED oder !NET_CAPABILITY_INTERNET -> typisches Sony DIRECT-xxxx AP)
+ *    und bindet den Prozess sofort per bindProcessToNetwork ohne zusätzlichen Systemdialog.
+ * 2. Falls nicht im Kamera-WLAN: Nutzt WifiNetworkSpecifier mit SSID (DIRECT-3KE1:ILCE-6600)
+ *    und WPA2-Passphrase für 1-Tap-Verbindung direkt aus AlphaView heraus.
+ * 3. Fällt als Sicherheitsnetz auf ein beliebiges aktives WLAN zurück, falls der Nutzer manuell
+ *    verbunden ist, damit 192.168.122.1 niemals über Mobilfunk verloren geht.
  */
 class WifiNetworkBinder(context: Context) {
 
@@ -34,15 +36,41 @@ class WifiNetworkBinder(context: Context) {
     private var activeCallback: ConnectivityManager.NetworkCallback? = null
     private var boundNetwork: Network? = null
 
+    fun describeActiveNetworks(): String {
+        val networks = runCatching { connectivityManager.allNetworks }.getOrNull() ?: return "keine Netze"
+        if (networks.isEmpty()) return "keine Netze"
+        return networks.joinToString("; ") { net ->
+            val caps = connectivityManager.getNetworkCapabilities(net)
+            val kind = when {
+                caps == null -> "?"
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> "WIFI"
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> "CELL"
+                else -> "OTHER"
+            }
+            val inet = caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) == true
+            val valid = caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) == true
+            "$kind(inet=$inet,val=$valid)"
+        }
+    }
+
     private fun findExistingCameraWifiNetwork(): Network? {
         val networks = runCatching { connectivityManager.allNetworks }.getOrNull() ?: return null
-        // Bevorzugt ein bereits verbundenes WLAN ohne Internet (typisches Sony DIRECT-xxxx Kamera-AP)
-        val noInternetWifi = networks.firstOrNull { net ->
+        // Auf Pixel 7a (Android 13-15) hat ein frisch verbundenes Sony-AP oft noch NET_CAPABILITY_INTERNET,
+        // aber KEIN NET_CAPABILITY_VALIDATED.
+        return networks.firstOrNull { net ->
             val caps = connectivityManager.getNetworkCapabilities(net) ?: return@firstOrNull false
             caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) &&
-                !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) ||
+                    !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET))
         }
-        return noInternetWifi
+    }
+
+    private fun findAnyWifiNetwork(): Network? {
+        val networks = runCatching { connectivityManager.allNetworks }.getOrNull() ?: return null
+        return networks.firstOrNull { net ->
+            connectivityManager.getNetworkCapabilities(net)
+                ?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true
+        }
     }
 
     suspend fun bindToCameraWifi(
@@ -51,12 +79,17 @@ class WifiNetworkBinder(context: Context) {
         timeoutMs: Long = 22_000L,
     ): WifiBindResult {
         unbind()
+        val netSummary = describeActiveNetworks()
 
-        // Schnellpfad: Pixel 7a ist bereits manuell im Kamera-WLAN (kein Internet)
+        // Schnellpfad: Pixel 7a hängt bereits im Kamera-WLAN (WLAN ohne validiertes Internet)
         findExistingCameraWifiNetwork()?.let { existing ->
             connectivityManager.bindProcessToNetwork(existing)
             boundNetwork = existing
-            return WifiBindResult(network = existing, reusedExistingWifi = true)
+            return WifiBindResult(
+                network = existing,
+                reusedExistingWifi = true,
+                diagnostics = "Bestehendes Kamera-WLAN sofort gebunden [$netSummary]",
+            )
         }
 
         val requestBuilder = NetworkRequest.Builder()
@@ -105,7 +138,26 @@ class WifiNetworkBinder(context: Context) {
                 }
             }
         }
-        return WifiBindResult(network = network, reusedExistingWifi = false)
+
+        if (network != null) {
+            return WifiBindResult(
+                network = network,
+                reusedExistingWifi = false,
+                diagnostics = "WifiNetworkSpecifier verbunden mit $ssid [$netSummary]",
+            )
+        }
+
+        // Sicherheitsnetz: Falls ein anderes WLAN aktiv ist, trotzdem an dieses WLAN binden
+        val fallbackWifi = findAnyWifiNetwork()
+        if (fallbackWifi != null) {
+            connectivityManager.bindProcessToNetwork(fallbackWifi)
+            boundNetwork = fallbackWifi
+        }
+        return WifiBindResult(
+            network = fallbackWifi,
+            reusedExistingWifi = fallbackWifi != null,
+            diagnostics = "Specifier-Timeout/Abbruch, Fallback-WLAN=${fallbackWifi != null} [$netSummary]",
+        )
     }
 
     fun createBoundOkHttpClient(network: Network?): OkHttpClient {

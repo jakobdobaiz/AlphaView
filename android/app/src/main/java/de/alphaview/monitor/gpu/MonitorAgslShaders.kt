@@ -45,6 +45,7 @@ object MonitorAgslShaders {
             }
 
             if (peakingEnabled > 0.5) {
+                float c  = luma(col);
                 float tl = luma(inputShader.eval(coord + float2(-1.0, -1.0)).rgb);
                 float tc = luma(inputShader.eval(coord + float2( 0.0, -1.0)).rgb);
                 float tr = luma(inputShader.eval(coord + float2( 1.0, -1.0)).rgb);
@@ -57,9 +58,10 @@ object MonitorAgslShaders {
                 float gx = -tl + tr - 2.0 * ml + 2.0 * mr - bl + br;
                 float gy = -tl - 2.0 * tc - tr + bl + 2.0 * bc + br;
                 float mag = abs(gx) + abs(gy);
+                float lap = abs(4.0 * c - tc - bc - ml - mr);
 
-                if (mag > peakingThreshold) {
-                    float alpha = clamp((mag - peakingThreshold) * 2.4 + 0.45, 0.0, 0.92);
+                if (mag > peakingThreshold * 2.8 && lap > peakingThreshold * 0.72) {
+                    float alpha = clamp((lap - peakingThreshold * 0.72) * 2.2 + 0.42, 0.0, 0.86);
                     col = mix(col, peakingColor, alpha);
                 }
             }

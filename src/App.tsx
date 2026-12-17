@@ -12,6 +12,7 @@ import { TopStatusBar } from './components/TopStatusBar';
 import { downloadAndroidProjectZip } from './core/androidExport';
 import { captureHighQualityPhoto } from './core/liveViewRenderer';
 import { computeLruPhotoBuffer } from './core/monitorMath';
+import { exportDiagnosticPdf } from './core/pdfReport';
 import { loadSettings, saveSettings } from './core/storage';
 import { TransportManager } from './core/transports';
 import { useScreenWakeLock } from './hooks/usePWAInstall';
@@ -309,6 +310,11 @@ export default function App() {
     showSnackbar(`Android-Projekt geladen (AlphaView-Android.zip · ${count} Dateien)`);
   }, [showSnackbar]);
 
+  const handleDownloadProtocolPdf = useCallback(async () => {
+    const filename = await exportDiagnosticPdf(settings, telemetry, logs);
+    showSnackbar(`Diagnose-PDF gespeichert: ${filename}`);
+  }, [logs, settings, showSnackbar, telemetry]);
+
   const railElement = (
     <ControlRail
       telemetry={telemetry}
@@ -460,6 +466,7 @@ export default function App() {
           onUpdateSettings={updateSettings}
           onReconnect={connectTransport}
           onDownloadAndroidZip={handleDownloadAndroidZip}
+          onDownloadProtocolPdf={handleDownloadProtocolPdf}
           onClearLogs={() => setLogs([])}
           onClose={() => setSettingsOpen(false)}
         />

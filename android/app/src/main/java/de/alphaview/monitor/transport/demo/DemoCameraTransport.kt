@@ -194,9 +194,9 @@ class DemoCameraTransport(
 
     override suspend fun setTouchAf(normX: Float, normY: Float) {
         val targetDepth = when {
-            normX < 0.36f -> 0.22f
-            normX > 0.66f -> 0.80f
-            else -> 0.42f
+            (normX < 0.34f && normY >= 0.32f) || (normX >= 0.65f && normY >= 0.46f) -> 0.22f
+            normX in 0.34f..0.76f && normY in 0.24f..0.78f -> 0.42f
+            else -> 0.80f
         }
         _state.value = _state.value.copy(
             focusPlane = targetDepth,

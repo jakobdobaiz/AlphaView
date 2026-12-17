@@ -20,6 +20,7 @@ import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import de.alphaview.monitor.data.PhotoCacheRepository
+import de.alphaview.monitor.data.ProtocolPdfExporter
 import de.alphaview.monitor.data.SettingsRepository
 import de.alphaview.monitor.model.DiagnosticLog
 import de.alphaview.monitor.model.ExposureParam
@@ -46,6 +47,7 @@ class MainActivity : ComponentActivity() {
 
     private lateinit var settingsRepo: SettingsRepository
     private lateinit var photoRepo: PhotoCacheRepository
+    private lateinit var pdfExporter: ProtocolPdfExporter
     private lateinit var transportManager: TransportManager
     private val usbAttachTick = mutableIntStateOf(0)
 
@@ -62,6 +64,7 @@ class MainActivity : ComponentActivity() {
 
         settingsRepo = SettingsRepository(applicationContext)
         photoRepo = PhotoCacheRepository(applicationContext)
+        pdfExporter = ProtocolPdfExporter(applicationContext)
         val wifiTransport = SonyWifiTransport(applicationContext, photoRepo)
         transportManager = TransportManager(
             wifiTransport = wifiTransport,
@@ -173,6 +176,26 @@ class MainActivity : ComponentActivity() {
                             },
                             onSelectRailSide = { side ->
                                 scope.launch { settingsRepo.update { it.copy(railSide = side) } }
+                            },
+                            onExportPdf = {
+                                scope.launch {
+                                    val result = pdfExporter.exportAndBuildShareIntent(
+                                        cameraState = cameraState,
+                                        settings = settings,
+                                        logs = logs.toList(),
+                                    )
+                                    val info = if (result.savedToDownloads) {
+                                        "PDF gespeichert: Downloads/AlphaView/${result.filename}"
+                                    } else {
+                                        "PDF bereit zum Teilen: ${result.filename}"
+                                    }
+                                    snackbarHostState.showSnackbar(info)
+                                    result.shareIntent?.let { share ->
+                                        runCatching {
+                                            startActivity(Intent.createChooser(share, "AlphaView Protokoll teilen"))
+                                        }
+                                    }
+                                }
                             },
                             onClearLogs = { logs.clear() },
                             onClose = { showSettings = false },

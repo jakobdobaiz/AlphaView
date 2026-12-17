@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
-import { Check, Copy, Download, FolderArchive, RefreshCw, Trash2, X } from 'lucide-react';
+import { Check, Copy, Download, FileDown, FolderArchive, RefreshCw, Trash2, X } from 'lucide-react';
 import { getAndroidProjectFiles } from '../core/androidExport';
 import {
   THEME_OPTIONS,
@@ -23,6 +23,7 @@ interface SettingsSheetProps {
   onUpdateSettings: (patch: Partial<AlphaViewSettings>) => void;
   onReconnect: (mode: TransportMode, ip: string) => void;
   onDownloadAndroidZip: () => void;
+  onDownloadProtocolPdf: () => void;
   onClearLogs: () => void;
   onClose: () => void;
 }
@@ -56,6 +57,7 @@ export function SettingsSheet({
   onUpdateSettings,
   onReconnect,
   onDownloadAndroidZip,
+  onDownloadProtocolPdf,
   onClearLogs,
   onClose,
 }: SettingsSheetProps) {
@@ -483,7 +485,7 @@ export function SettingsSheet({
               <section className="space-y-2.5">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <h3 className="text-sm font-bold">Verbindungsprotokoll</h3>
-                  <div className="flex items-center gap-1.5">
+                  <div className="flex flex-wrap items-center gap-1.5">
                     {(['ALL', 'WLAN', 'USB', 'SYS'] as const).map((cat) => (
                       <button
                         key={cat}
@@ -499,6 +501,20 @@ export function SettingsSheet({
                         {cat === 'ALL' ? 'Alle' : cat}
                       </button>
                     ))}
+                    <button
+                      type="button"
+                      onClick={onDownloadProtocolPdf}
+                      data-testid="download-protocol-pdf-btn"
+                      aria-label="Protokoll als PDF herunterladen"
+                      className="min-h-[38px] px-3 rounded-lg text-xs font-semibold flex items-center gap-1 whitespace-nowrap"
+                      style={{
+                        backgroundColor: 'var(--av-accent)',
+                        color: 'var(--av-accent-fg)',
+                      }}
+                    >
+                      <FileDown className="w-3.5 h-3.5" aria-hidden="true" />
+                      <span>PDF laden</span>
+                    </button>
                     <button
                       type="button"
                       onClick={onClearLogs}

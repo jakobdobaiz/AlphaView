@@ -24,10 +24,10 @@ const PEAKING_RGB: Record<PeakingColor, [number, number, number]> = {
   white: [255, 255, 255],
 };
 
-const PEAKING_THRESHOLD: Record<PeakingSensitivity, number> = {
-  low: 270,
-  medium: 180,
-  high: 112,
+const PEAKING_THRESHOLD: Record<PeakingSensitivity, { sobel: number; laplacian: number }> = {
+  low: { sobel: 340, laplacian: 68 },
+  medium: { sobel: 245, laplacian: 46 },
+  high: { sobel: 170, laplacian: 30 },
 };
 
 function clamp255(v: number): number {
@@ -424,6 +424,7 @@ export function applyMonitorShaders(
       }
 
       if (options.peakingEnabled) {
+        const c = luma[idx];
         const tl = luma[idx - width - 1];
         const tc = luma[idx - width];
         const tr = luma[idx - width + 1];
@@ -436,9 +437,12 @@ export function applyMonitorShaders(
         const gx = -tl + tr - 2 * ml + 2 * mr - bl + br;
         const gy = -tl - 2 * tc - tr + bl + 2 * bc + br;
         const mag = Math.abs(gx) + Math.abs(gy);
+        // High-pass Laplacian rejects blurry out-of-focus ramps and isolates razor-sharp 1px focal edges
+        const lap = Math.abs(4 * c - tc - bc - ml - mr);
 
-        if (mag > peakThreshold) {
-          const alpha = Math.min(0.92, (mag - peakThreshold) / 140 + 0.45);
+        if (mag > peakThreshold.sobel && lap > peakThreshold.laplacian) {
+          const strength = Math.min(1, (lap - peakThreshold.laplacian) / 95);
+          const alpha = 0.42 + strength * 0.46;
           const inv = 1 - alpha;
           data[p] = (data[p] * inv + pR * alpha) | 0;
           data[p + 1] = (data[p + 1] * inv + pG * alpha) | 0;

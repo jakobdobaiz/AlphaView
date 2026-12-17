@@ -93,16 +93,13 @@ class SonyWifiTransport(
         logSink = onLog
         onLog(LogTag.WLAN, "Prüfe bestehendes Kamera-WLAN oder verbinde direkt mit $targetSsid…", false)
         val bindResult = wifiBinder.bindToCameraWifi(ssid = targetSsid, passphrase = targetPassword)
+        onLog(LogTag.WLAN, bindResult.diagnostics, bindResult.network == null)
         if (bindResult.network == null) {
             onLog(
                 LogTag.WLAN,
                 "WLAN $targetSsid nicht gebunden. Bitte an der ILCE-6600 „Smartphone-Steuerung“ aktivieren und Systemdialog bestätigen.",
                 true,
             )
-        } else if (bindResult.reusedExistingWifi) {
-            onLog(LogTag.WLAN, "Bestehendes Kamera-WLAN sofort gebunden (bindProcessToNetwork aktiv).", false)
-        } else {
-            onLog(LogTag.WLAN, "Direkt mit $targetSsid verbunden (bindProcessToNetwork aktiv).", false)
         }
         httpClient = wifiBinder.createBoundOkHttpClient(bindResult.network)
 
@@ -110,7 +107,7 @@ class SonyWifiTransport(
         onLog(LogTag.WLAN, "Prüfe Sony ScalarWebAPI parallel (:10000, :8080 & SSDP) auf $resolvedIp…", false)
         val discovered = discoverEndpoint(resolvedIp)
         if (discovered == null) {
-            onLog(LogTag.WLAN, "Keine Sony ScalarWebAPI erreichbar unter $resolvedIp (:10000 / :8080).", true)
+            onLog(LogTag.WLAN, "Keine Sony ScalarWebAPI erreichbar unter $resolvedIp (:10000 / :8080). Ist das Handy im WLAN $targetSsid?", true)
             _state.value = _state.value.copy(connected = false, statusText = "WLAN-Kamera nicht gefunden")
             return@withContext false
         }

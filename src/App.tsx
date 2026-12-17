@@ -18,18 +18,20 @@ import { exportDiagnosticPdf } from './core/pdfReport';
 import { loadSettings, saveSettings } from './core/storage';
 import { TransportManager } from './core/transports';
 import { useScreenWakeLock } from './hooks/usePWAInstall';
-import type {
-  AlphaViewSettings,
-  CameraTelemetry,
-  CapturedPhoto,
-  DiagnosticLogEntry,
-  ExposureParam,
-  FocusMode,
-  FocusPullStep,
-  LogCategory,
-  LogLevel,
-  OverlayFlags,
-  TransportMode,
+import {
+  DEFAULT_OVERLAY_TRANSFORM,
+  type AlphaViewSettings,
+  type CameraTelemetry,
+  type CapturedPhoto,
+  type DiagnosticLogEntry,
+  type ExposureParam,
+  type FocusMode,
+  type FocusPullStep,
+  type LogCategory,
+  type LogLevel,
+  type OverlayFlags,
+  type OverlayTransform,
+  type TransportMode,
 } from './core/types';
 
 type ToastKind = 'info' | 'loading' | 'success';
@@ -195,10 +197,28 @@ export default function App() {
       overlays: {
         reels916: false,
         goldenRatio: false,
+        goldenSpiral: false,
         ruleOfThirds: false,
         centerSafe90: false,
         cinema239: false,
       },
+    }));
+  }, []);
+
+  const updateOverlayTransform = useCallback((patch: Partial<OverlayTransform>) => {
+    setSettings((prev) => ({
+      ...prev,
+      overlayTransform: {
+        ...prev.overlayTransform,
+        ...patch,
+      },
+    }));
+  }, []);
+
+  const resetOverlayTransform = useCallback(() => {
+    setSettings((prev) => ({
+      ...prev,
+      overlayTransform: DEFAULT_OVERLAY_TRANSFORM,
     }));
   }, []);
 
@@ -211,6 +231,7 @@ export default function App() {
           ? {
               reels916: false,
               goldenRatio: false,
+              goldenSpiral: false,
               ruleOfThirds: false,
               centerSafe90: false,
               cinema239: false,
@@ -289,7 +310,7 @@ export default function App() {
       const snap = managerRef.current.getActive().getTelemetry();
       const captured = await captureHighQualityPhoto(snap, performance.now() / 1000);
       setPhotos((prev) => {
-        const { items, evicted } = computeLruPhotoBuffer(prev, captured, 25);
+        const { items, evicted } = computeLruPhotoBuffer(prev, captured, 500);
         evicted.forEach((old) => {
           URL.revokeObjectURL(old.thumbUrl);
           URL.revokeObjectURL(old.previewUrl);
@@ -449,10 +470,12 @@ export default function App() {
             telemetry={telemetry}
             settings={settings}
             cleanMode={cleanMode}
+            overlayDragActive={!cleanMode && activePanel === 'overlays' && Object.values(settings.overlays).some(Boolean)}
             shutterFlashTick={shutterFlashTick}
             onExitCleanMode={() => setCleanMode(false)}
             onPrimaryTrigger={() => (isVideoPrimary ? void handleToggleRec() : void handleTakePhoto())}
             onTouchAf={handleTouchAf}
+            onUpdateOverlayTransform={updateOverlayTransform}
             onRetryConnect={() => connectTransport(settings.transportMode, settings.cameraIp)}
             onSwitchToDemo={() => {
               updateSettings({ transportMode: 'demo' });
@@ -497,6 +520,8 @@ export default function App() {
               settings={settings}
               onToggleOverlay={toggleOverlay}
               onClearAllOverlays={clearAllOverlays}
+              onUpdateTransform={updateOverlayTransform}
+              onResetTransform={resetOverlayTransform}
               onClose={() => setActivePanel('none')}
             />
           )}

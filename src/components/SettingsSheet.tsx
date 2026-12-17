@@ -2,10 +2,12 @@ import { useEffect, useMemo, useState } from 'react';
 import { Check, Copy, Download, FileDown, FolderArchive, RefreshCw, Trash2, X } from 'lucide-react';
 import { getAndroidProjectFiles } from '../core/androidExport';
 import {
+  DEFAULT_OVERLAY_TRANSFORM,
   THEME_OPTIONS,
   type AlphaViewSettings,
   type DiagnosticLogEntry,
   type LogCategory,
+  type OverlayRotationDeg,
   type PeakingColor,
   type PeakingSensitivity,
   type RailSide,
@@ -345,6 +347,7 @@ export function SettingsSheet({
                           overlays: {
                             reels916: false,
                             goldenRatio: false,
+                            goldenSpiral: false,
                             ruleOfThirds: false,
                             centerSafe90: false,
                             cinema239: false,
@@ -391,13 +394,14 @@ export function SettingsSheet({
                 </button>
 
                 <p className="text-xs" style={{ color: 'var(--av-text-muted)' }}>
-                  Tipp: Im Monitor das Raster-Symbol lange gedrückt halten für die Schnellauswahl.
+                  Tipp: Im Monitor das Raster-Symbol lange gedrückt halten für Schnellauswahl, Spiegeln, Drehen &amp; direktes Verschieben im Bild.
                 </p>
                 <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
                   {(
                     [
                       ['ruleOfThirds', 'Drittel-Regel'],
                       ['goldenRatio', 'Goldener Schnitt'],
+                      ['goldenSpiral', 'Goldene Spirale'],
                       ['reels916', '9:16 Reels'],
                       ['centerSafe90', '90% Safe'],
                       ['cinema239', '2.39:1 Cinema'],
@@ -425,6 +429,85 @@ export function SettingsSheet({
                       </button>
                     );
                   })}
+                </div>
+
+                {/* Raster-Ausrichtung: Spiegeln, Drehen & Verschieben */}
+                <div
+                  className="rounded-xl border p-3 space-y-2.5"
+                  style={{ backgroundColor: 'var(--av-surface)', borderColor: 'var(--av-border)' }}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-semibold">Raster spiegeln, drehen &amp; verschieben</span>
+                    <button
+                      type="button"
+                      onClick={() => onUpdateSettings({ overlayTransform: DEFAULT_OVERLAY_TRANSFORM })}
+                      className="min-h-[30px] px-2.5 rounded-lg border text-xs font-medium"
+                      style={{ backgroundColor: 'var(--av-bg)', borderColor: 'var(--av-border)' }}
+                    >
+                      Zurücksetzen
+                    </button>
+                  </div>
+                  <div className="grid grid-cols-3 gap-2">
+                    <button
+                      type="button"
+                      aria-pressed={settings.overlayTransform.flipH}
+                      onClick={() =>
+                        onUpdateSettings({
+                          overlayTransform: {
+                            ...settings.overlayTransform,
+                            flipH: !settings.overlayTransform.flipH,
+                          },
+                        })
+                      }
+                      className="min-h-[40px] px-2.5 rounded-xl border text-xs font-semibold"
+                      style={{
+                        backgroundColor: settings.overlayTransform.flipH ? 'var(--av-accent)' : 'var(--av-bg)',
+                        borderColor: settings.overlayTransform.flipH ? 'var(--av-accent)' : 'var(--av-border)',
+                        color: settings.overlayTransform.flipH ? 'var(--av-accent-fg)' : 'var(--av-text)',
+                      }}
+                    >
+                      Spiegeln H
+                    </button>
+                    <button
+                      type="button"
+                      aria-pressed={settings.overlayTransform.flipV}
+                      onClick={() =>
+                        onUpdateSettings({
+                          overlayTransform: {
+                            ...settings.overlayTransform,
+                            flipV: !settings.overlayTransform.flipV,
+                          },
+                        })
+                      }
+                      className="min-h-[40px] px-2.5 rounded-xl border text-xs font-semibold"
+                      style={{
+                        backgroundColor: settings.overlayTransform.flipV ? 'var(--av-accent)' : 'var(--av-bg)',
+                        borderColor: settings.overlayTransform.flipV ? 'var(--av-accent)' : 'var(--av-border)',
+                        color: settings.overlayTransform.flipV ? 'var(--av-accent-fg)' : 'var(--av-text)',
+                      }}
+                    >
+                      Spiegeln V
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onUpdateSettings({
+                          overlayTransform: {
+                            ...settings.overlayTransform,
+                            rotationDeg: (((settings.overlayTransform.rotationDeg + 90) % 360) as OverlayRotationDeg),
+                          },
+                        })
+                      }
+                      className="min-h-[40px] px-2.5 rounded-xl border text-xs font-semibold font-telemetry"
+                      style={{
+                        backgroundColor: settings.overlayTransform.rotationDeg !== 0 ? 'var(--av-accent)' : 'var(--av-bg)',
+                        borderColor: settings.overlayTransform.rotationDeg !== 0 ? 'var(--av-accent)' : 'var(--av-border)',
+                        color: settings.overlayTransform.rotationDeg !== 0 ? 'var(--av-accent-fg)' : 'var(--av-text)',
+                      }}
+                    >
+                      Drehen {settings.overlayTransform.rotationDeg}°
+                    </button>
+                  </div>
                 </div>
               </section>
 

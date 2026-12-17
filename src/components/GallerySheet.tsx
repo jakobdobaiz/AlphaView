@@ -224,7 +224,7 @@ export function GallerySheet({
                   <p className="text-xs font-telemetry truncate" style={{ color: 'var(--av-text-muted)' }}>
                     {activePhoto && (viewMode === 'single' || viewMode === 'preview')
                       ? `${activeIndex + 1} / ${photos.length} · ${activePhoto.width}×${activePhoto.height} · ${formatFileSize(activePhoto.hqSizeBytes)} · ${activePhoto.shutterSpeed} · F${activePhoto.fNumber} · ISO ${activePhoto.iso}`
-                      : `${photos.length} / 25 Fotos · Lange drücken für Auswahl`}
+                      : `${photos.length} ${photos.length === 1 ? 'Foto' : 'Fotos'} · Lange drücken für Auswahl`}
                   </p>
                 </div>
 

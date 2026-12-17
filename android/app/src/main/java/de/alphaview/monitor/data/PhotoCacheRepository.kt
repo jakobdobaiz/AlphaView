@@ -24,14 +24,15 @@ import java.util.UUID
 
 /**
  * Speicherschonende Galerie-Pipeline für das Google Pixel 7a:
- * - Unangetastete Original-HQ-JPEG-Datei im LRU-Ringpuffer (max. 25 Fotos)
+ * - Unangetastete Original-HQ-JPEG-Datei im Zwischenspeicher (bis zu 500 Aufnahmen pro Session;
+ *   auf der SD-Karte & nach Export in Bilder/AlphaView unbegrenzt)
  * - Sofortiges ~380px Thumbnail (JPEG 70%) für flüssiges 60-FPS-Scrollen
  * - ~1200px Vorschau für die Vollbild-Lightbox
  * - 1-Tap & Mehrfachauswahl MediaStore-Export nach Pictures/AlphaView + Teilen
  */
 class PhotoCacheRepository(
     private val context: Context,
-    private val maxRingBufferSize: Int = 25,
+    private val maxRingBufferSize: Int = 500,
 ) {
     private val cacheDir = File(context.cacheDir, "alphaview_hq").apply { mkdirs() }
     private val _photos = MutableStateFlow<List<CachedPhoto>>(emptyList())

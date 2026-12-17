@@ -62,12 +62,39 @@ enum class PostviewTransferQuality(val label: String, val sonyValue: String) {
 data class OverlaySettings(
     val reels916: Boolean = false,
     val goldenRatio: Boolean = false,
+    val goldenSpiral: Boolean = false,
     val ruleOfThirds: Boolean = true,
     val centerSafe90: Boolean = false,
     val cinema239: Boolean = false,
+    val flipH: Boolean = false,
+    val flipV: Boolean = false,
+    val rotationDeg: Int = 0, // 0, 90, 180, 270
+    val offsetX: Float = 0f,  // -0.25f .. +0.25f
+    val offsetY: Float = 0f,  // -0.25f .. +0.25f
 ) {
     fun anyEnabled(): Boolean =
-        reels916 || goldenRatio || ruleOfThirds || centerSafe90 || cinema239
+        reels916 || goldenRatio || goldenSpiral || ruleOfThirds || centerSafe90 || cinema239
+
+    fun hasTransform(): Boolean =
+        flipH || flipV || (rotationDeg % 360 != 0) ||
+            kotlin.math.abs(offsetX) > 0.001f || kotlin.math.abs(offsetY) > 0.001f
+
+    fun clearOverlays(): OverlaySettings = copy(
+        reels916 = false,
+        goldenRatio = false,
+        goldenSpiral = false,
+        ruleOfThirds = false,
+        centerSafe90 = false,
+        cinema239 = false,
+    )
+
+    fun resetTransform(): OverlaySettings = copy(
+        flipH = false,
+        flipV = false,
+        rotationDeg = 0,
+        offsetX = 0f,
+        offsetY = 0f,
+    )
 }
 
 enum class GalleryViewMode(val label: String) {

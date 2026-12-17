@@ -21,6 +21,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -50,6 +51,7 @@ import androidx.compose.material.icons.rounded.Equalizer
 import androidx.compose.material.icons.rounded.Flip
 import androidx.compose.material.icons.rounded.GridOn
 import androidx.compose.material.icons.rounded.PhotoLibrary
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.Tune
@@ -69,13 +71,16 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
@@ -83,6 +88,7 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.asComposeRenderEffect
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
@@ -90,6 +96,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -110,8 +117,11 @@ import de.alphaview.monitor.model.UserSettings
 import de.alphaview.monitor.ui.theme.SignalRecRed
 import de.alphaview.monitor.ui.theme.TelemetryTextStyle
 import kotlinx.coroutines.delay
+import kotlin.math.PI
 import kotlin.math.abs
+import kotlin.math.cos
 import kotlin.math.roundToInt
+import kotlin.math.sin
 
 private enum class ActiveDockSheet { NONE, EXPOSURE, LOUPE, OVERLAYS }
 
@@ -163,6 +173,7 @@ fun AlphaViewScreen(
     }
 
     val isVideoPrimary = cameraState.shootMode == ShootMode.MOVIE || cameraState.isRecording
+    val overlayDragActive = !cleanMode && activeSheet == ActiveDockSheet.OVERLAYS && settings.overlays.anyEnabled()
 
     Column(
         modifier = Modifier
@@ -221,8 +232,10 @@ fun AlphaViewScreen(
                         settings = settings,
                         cleanMode = cleanMode,
                         isLandscape = true,
+                        overlayDragActive = overlayDragActive,
                         shutterFlashTick = shutterFlashTick,
                         onTouchAf = onTouchAf,
+                        onUpdateOverlays = onUpdateOverlays,
                         onPrimaryTrigger = { if (isVideoPrimary) onToggleRec() else onTakePhoto() },
                         onExitCleanMode = { onSetCleanMode(false) },
                         modifier = Modifier.weight(1f).fillMaxWidth(),
@@ -275,8 +288,10 @@ fun AlphaViewScreen(
                 settings = settings,
                 cleanMode = cleanMode,
                 isLandscape = false,
+                overlayDragActive = overlayDragActive,
                 shutterFlashTick = shutterFlashTick,
                 onTouchAf = onTouchAf,
+                onUpdateOverlays = onUpdateOverlays,
                 onPrimaryTrigger = { if (isVideoPrimary) onToggleRec() else onTakePhoto() },
                 onExitCleanMode = { onSetCleanMode(false) },
                 modifier = Modifier.weight(1f).fillMaxWidth(),
@@ -584,13 +599,16 @@ private fun LiveViewStage(
     settings: UserSettings,
     cleanMode: Boolean,
     isLandscape: Boolean,
+    overlayDragActive: Boolean,
     shutterFlashTick: Int,
     onTouchAf: (Float, Float) -> Unit,
+    onUpdateOverlays: (OverlaySettings) -> Unit,
     onPrimaryTrigger: () -> Unit,
     onExitCleanMode: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val haptic = LocalHapticFeedback.current
+    val density = LocalDensity.current
     var stageSize by remember { mutableStateOf(IntSize.Zero) }
     var visibleAfTimestamp by remember { mutableStateOf(0L) }
     val afPoint = cameraState.touchAf
@@ -631,23 +649,60 @@ private fun LiveViewStage(
     }
 
     val isVideoPrimary = cameraState.shootMode == ShootMode.MOVIE || cameraState.isRecording
+    val latestFrame by rememberUpdatedState(frame)
+    val latestOverlays by rememberUpdatedState(settings.overlays)
+    val latestMirror by rememberUpdatedState(settings.mirrorEnabled)
+    val latestOnTouchAf by rememberUpdatedState(onTouchAf)
+    val latestOnUpdateOverlays by rememberUpdatedState(onUpdateOverlays)
 
     Box(
         modifier = modifier
             .background(Color(0xFF0A0D0C))
             .onSizeChanged { stageSize = it }
-            .pointerInput(settings.mirrorEnabled, cleanMode, frame) {
+            .pointerInput(overlayDragActive, stageSize) {
                 detectTapGestures { offset ->
-                    if (frame != null) {
+                    val activeFrame = latestFrame
+                    if (!overlayDragActive && activeFrame != null) {
                         val rect = MonitorAgslShaders.computeFitImageRect(
                             Size(stageSize.width.toFloat(), stageSize.height.toFloat()),
-                            frame.bitmap.width,
-                            frame.bitmap.height,
+                            activeFrame.bitmap.width,
+                            activeFrame.bitmap.height,
                         )
-                        MonitorAgslShaders.tapToCameraNormalized(offset, rect, settings.mirrorEnabled)?.let { pt ->
-                            onTouchAf(pt.x, pt.y)
+                        MonitorAgslShaders.tapToCameraNormalized(offset, rect, latestMirror)?.let { pt ->
+                            latestOnTouchAf(pt.x, pt.y)
                         }
                     }
+                }
+            }
+            .pointerInput(overlayDragActive, stageSize) {
+                if (overlayDragActive) {
+                    var currentOffX = 0f
+                    var currentOffY = 0f
+                    detectDragGestures(
+                        onDragStart = {
+                            currentOffX = latestOverlays.offsetX
+                            currentOffY = latestOverlays.offsetY
+                        },
+                        onDrag = { change, dragAmount ->
+                            val activeFrame = latestFrame ?: return@detectDragGestures
+                            change.consume()
+                            val rect = MonitorAgslShaders.computeFitImageRect(
+                                Size(stageSize.width.toFloat(), stageSize.height.toFloat()),
+                                activeFrame.bitmap.width,
+                                activeFrame.bitmap.height,
+                            )
+                            if (rect.width > 1f && rect.height > 1f) {
+                                currentOffX = (currentOffX + dragAmount.x / rect.width).coerceIn(-0.25f, 0.25f)
+                                currentOffY = (currentOffY + dragAmount.y / rect.height).coerceIn(-0.25f, 0.25f)
+                                latestOnUpdateOverlays(
+                                    latestOverlays.copy(
+                                        offsetX = currentOffX,
+                                        offsetY = currentOffY,
+                                    )
+                                )
+                            }
+                        },
+                    )
                 }
             },
         contentAlignment = Alignment.Center,
@@ -679,89 +734,135 @@ private fun LiveViewStage(
                 }
             }
 
-            Image(
-                bitmap = frame.bitmap.asImageBitmap(),
-                contentDescription = "Sony LiveView",
-                contentScale = ContentScale.Fit,
-                modifier = Modifier
-                    .fillMaxSize()
-                    .graphicsLayer {
-                        scaleX = (if (settings.mirrorEnabled) -1f else 1f) * loupeScale
-                        scaleY = loupeScale
-                        renderEffect = effect
-                    },
+            // Exakt auf den 3:2-Bildausschnitt begrenzen: Dual-Zebra (inkl. Schwarz-Zebra)
+            // betrifft ausschließlich das Kamera-Livebild und niemals die Letterbox-Balken!
+            val fitRect = MonitorAgslShaders.computeFitImageRect(
+                Size(stageSize.width.toFloat(), stageSize.height.toFloat()),
+                frame.bitmap.width,
+                frame.bitmap.height,
             )
 
-            // Alle 5 Kompositions-Überlagerungen & Touch-AF exakt auf imageRect
+            if (fitRect.width > 0f && fitRect.height > 0f) {
+                val fitWidthDp = with(density) { fitRect.width.toDp() }
+                val fitHeightDp = with(density) { fitRect.height.toDp() }
+                Box(
+                    modifier = Modifier
+                        .size(width = fitWidthDp, height = fitHeightDp)
+                        .clipToBounds(),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Image(
+                        bitmap = frame.bitmap.asImageBitmap(),
+                        contentDescription = "Sony LiveView",
+                        contentScale = ContentScale.FillBounds,
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .graphicsLayer {
+                                scaleX = (if (settings.mirrorEnabled) -1f else 1f) * loupeScale
+                                scaleY = loupeScale
+                                renderEffect = effect
+                            },
+                    )
+                }
+            } else {
+                Image(
+                    bitmap = frame.bitmap.asImageBitmap(),
+                    contentDescription = "Sony LiveView",
+                    contentScale = ContentScale.Fit,
+                    modifier = Modifier.fillMaxSize(),
+                )
+            }
+
+            // Alle 6 Kompositions-Überlagerungen (transformierbar & exakt auf imageRect geclippt) + Touch-AF
             Canvas(modifier = Modifier.fillMaxSize()) {
                 val rect = MonitorAgslShaders.computeFitImageRect(size, frame.bitmap.width, frame.bitmap.height)
                 if (rect.width > 0f && rect.height > 0f) {
                     val ov = settings.overlays
-                    val lineCol = Color.White.copy(alpha = 0.44f)
-                    val subtleCol = Color.White.copy(alpha = 0.28f)
-                    val stroke = 1.4f
 
-                    if (ov.ruleOfThirds) {
-                        for (i in 1..2) {
-                            val x = rect.left + rect.width * (i / 3f)
-                            val y = rect.top + rect.height * (i / 3f)
-                            drawLine(lineCol, Offset(x, rect.top), Offset(x, rect.bottom), stroke)
-                            drawLine(lineCol, Offset(rect.left, y), Offset(rect.right, y), stroke)
+                    clipRect(
+                        left = rect.left,
+                        top = rect.top,
+                        right = rect.right,
+                        bottom = rect.bottom,
+                    ) {
+                        val lineCol = Color.White.copy(alpha = 0.46f)
+                        val subtleCol = Color.White.copy(alpha = 0.28f)
+                        val goldCol = Color(0xFFFFD87A).copy(alpha = 0.52f)
+                        val stroke = 1.4f
+
+                        fun mapPt(u: Float, v: Float): Offset = mapOverlayPoint(u, v, rect, ov)
+
+                        fun drawPoly(points: List<Offset>, fill: Color? = null, strokeCol: Color? = null, strokeW: Float = 1.5f) {
+                            if (points.size < 3) return
+                            val path = Path().apply {
+                                moveTo(points[0].x, points[0].y)
+                                for (i in 1 until points.size) {
+                                    lineTo(points[i].x, points[i].y)
+                                }
+                                close()
+                            }
+                            if (fill != null) drawPath(path, color = fill)
+                            if (strokeCol != null) drawPath(path, color = strokeCol, style = Stroke(width = strokeW))
+                        }
+
+                        if (ov.ruleOfThirds) {
+                            for (i in 1..2) {
+                                val t = i / 3f
+                                drawLine(lineCol, mapPt(t, -0.5f), mapPt(t, 1.5f), stroke)
+                                drawLine(lineCol, mapPt(-0.5f, t), mapPt(1.5f, t), stroke)
+                            }
+                        }
+
+                        if (ov.goldenRatio) {
+                            for (f in listOf(0.382f, 0.618f)) {
+                                drawLine(goldCol, mapPt(f, -0.5f), mapPt(f, 1.5f), stroke)
+                                drawLine(goldCol, mapPt(-0.5f, f), mapPt(1.5f, f), stroke)
+                            }
+                        }
+
+                        if (ov.goldenSpiral) {
+                            drawGoldenSpiralOverlay(rect = rect, ov = ov)
+                        }
+
+                        if (ov.reels916) {
+                            val halfW = (((rect.height * (9f / 16f)) / rect.width).coerceAtMost(1f)) / 2f
+                            val l = 0.5f - halfW
+                            val r = 0.5f + halfW
+                            val dim = Color.Black.copy(alpha = 0.38f)
+                            drawPoly(listOf(mapPt(-1f, -1f), mapPt(l, -1f), mapPt(l, 2f), mapPt(-1f, 2f)), fill = dim)
+                            drawPoly(listOf(mapPt(r, -1f), mapPt(2f, -1f), mapPt(2f, 2f), mapPt(r, 2f)), fill = dim)
+                            drawPoly(
+                                listOf(mapPt(l, 0f), mapPt(r, 0f), mapPt(r, 1f), mapPt(l, 1f)),
+                                strokeCol = Color.White.copy(alpha = 0.72f),
+                                strokeW = 1.8f,
+                            )
+                        }
+
+                        if (ov.cinema239) {
+                            val halfH = (((rect.width / 2.39f) / rect.height).coerceAtMost(1f)) / 2f
+                            val t = 0.5f - halfH
+                            val b = 0.5f + halfH
+                            val dim = Color.Black.copy(alpha = 0.48f)
+                            drawPoly(listOf(mapPt(-1f, -1f), mapPt(2f, -1f), mapPt(2f, t), mapPt(-1f, t)), fill = dim)
+                            drawPoly(listOf(mapPt(-1f, b), mapPt(2f, b), mapPt(2f, 2f), mapPt(-1f, 2f)), fill = dim)
+                            drawLine(Color.White.copy(alpha = 0.62f), mapPt(-0.5f, t), mapPt(1.5f, t), 1.4f)
+                            drawLine(Color.White.copy(alpha = 0.62f), mapPt(-0.5f, b), mapPt(1.5f, b), 1.4f)
+                        }
+
+                        if (ov.centerSafe90) {
+                            drawPoly(
+                                listOf(mapPt(0.05f, 0.05f), mapPt(0.95f, 0.05f), mapPt(0.95f, 0.95f), mapPt(0.05f, 0.95f)),
+                                strokeCol = subtleCol,
+                                strokeW = 1.4f,
+                            )
+                            val crossX = 8.dp.toPx() / rect.width
+                            val crossY = 8.dp.toPx() / rect.height
+                            drawLine(lineCol, mapPt(0.5f - crossX, 0.5f), mapPt(0.5f + crossX, 0.5f), 1.4f)
+                            drawLine(lineCol, mapPt(0.5f, 0.5f - crossY), mapPt(0.5f, 0.5f + crossY), 1.4f)
                         }
                     }
 
-                    if (ov.goldenRatio) {
-                        val phiA = 0.382f
-                        val phiB = 0.618f
-                        val goldCol = Color(0xFFFFD87A).copy(alpha = 0.48f)
-                        for (f in listOf(phiA, phiB)) {
-                            val x = rect.left + rect.width * f
-                            val y = rect.top + rect.height * f
-                            drawLine(goldCol, Offset(x, rect.top), Offset(x, rect.bottom), stroke)
-                            drawLine(goldCol, Offset(rect.left, y), Offset(rect.right, y), stroke)
-                        }
-                    }
-
-                    if (ov.reels916) {
-                        val targetW = (rect.height * (9f / 16f)).coerceAtMost(rect.width)
-                        val left = rect.left + (rect.width - targetW) / 2f
-                        val right = left + targetW
-                        drawRect(Color.Black.copy(alpha = 0.38f), Offset(rect.left, rect.top), Size(left - rect.left, rect.height))
-                        drawRect(Color.Black.copy(alpha = 0.38f), Offset(right, rect.top), Size(rect.right - right, rect.height))
-                        drawRect(
-                            color = Color.White.copy(alpha = 0.7f),
-                            topLeft = Offset(left, rect.top),
-                            size = Size(targetW, rect.height),
-                            style = Stroke(width = 1.8f),
-                        )
-                    }
-
-                    if (ov.cinema239) {
-                        val targetH = (rect.width / 2.39f).coerceAtMost(rect.height)
-                        val top = rect.top + (rect.height - targetH) / 2f
-                        val bottom = top + targetH
-                        drawRect(Color.Black.copy(alpha = 0.48f), Offset(rect.left, rect.top), Size(rect.width, top - rect.top))
-                        drawRect(Color.Black.copy(alpha = 0.48f), Offset(rect.left, bottom), Size(rect.width, rect.bottom - bottom))
-                        drawLine(Color.White.copy(alpha = 0.6f), Offset(rect.left, top), Offset(rect.right, top), 1.4f)
-                        drawLine(Color.White.copy(alpha = 0.6f), Offset(rect.left, bottom), Offset(rect.right, bottom), 1.4f)
-                    }
-
-                    if (ov.centerSafe90) {
-                        val insetX = rect.width * 0.05f
-                        val insetY = rect.height * 0.05f
-                        drawRect(
-                            color = subtleCol,
-                            topLeft = Offset(rect.left + insetX, rect.top + insetY),
-                            size = Size(rect.width - insetX * 2f, rect.height - insetY * 2f),
-                            style = Stroke(width = 1.4f),
-                        )
-                        val cx = rect.left + rect.width / 2f
-                        val cy = rect.top + rect.height / 2f
-                        drawLine(lineCol, Offset(cx - 8.dp.toPx(), cy), Offset(cx + 8.dp.toPx(), cy), 1.4f)
-                        drawLine(lineCol, Offset(cx, cy - 8.dp.toPx()), Offset(cx, cy + 8.dp.toPx()), 1.4f)
-                    }
-
-                    // Touch-AF Fokusrahmen
+                    // Touch-AF Fokusrahmen (immer unverzerrt auf Sensor-Koordinaten)
                     if (afPoint != null && afPoint.timestampMs == visibleAfTimestamp) {
                         val nx = if (settings.mirrorEnabled) 1f - afPoint.x else afPoint.x
                         val cx = rect.left + rect.width * nx
@@ -1557,7 +1658,145 @@ private fun LoupeZoomPanel(
 }
 
 /**
- * Saubere Auswahlleiste für Raster & vorgefertigte Überlagerungen (per Long-Press auf Raster-Symbol).
+ * Transformiert normalisierte Raster-Koordinaten (0..1) mittels Spiegeln, 90°-Drehung und Versatz.
+ */
+private fun mapOverlayPoint(u: Float, v: Float, rect: Rect, ov: OverlaySettings): Offset {
+    var cx = u - 0.5f
+    var cy = v - 0.5f
+    if (ov.flipH) cx = -cx
+    if (ov.flipV) cy = -cy
+    val rot = ((ov.rotationDeg % 360) + 360) % 360
+    val rx: Float
+    val ry: Float
+    when (rot) {
+        90 -> {
+            rx = -cy
+            ry = cx
+        }
+        180 -> {
+            rx = -cx
+            ry = -cy
+        }
+        270 -> {
+            rx = cy
+            ry = -cx
+        }
+        else -> {
+            rx = cx
+            ry = cy
+        }
+    }
+    val tx = rx + 0.5f + ov.offsetX.coerceIn(-0.25f, 0.25f)
+    val ty = ry + 0.5f + ov.offsetY.coerceIn(-0.25f, 0.25f)
+    return Offset(rect.left + rect.width * tx, rect.top + rect.height * ty)
+}
+
+/**
+ * Zeichnet eine kontinuierliche Goldene Spirale (8 Phi-Viertelbögen + 7 Unterteilungslinien)
+ * exakt transformiert auf den LiveView-Bildausschnitt.
+ */
+private fun androidx.compose.ui.graphics.drawscope.DrawScope.drawGoldenSpiralOverlay(
+    rect: Rect,
+    ov: OverlaySettings,
+) {
+    val invPhi = 0.6180339887f
+    var x0 = 0f
+    var y0 = 0f
+    var x1 = 1f
+    var y1 = 1f
+
+    val spiralPath = Path()
+    var hasStarted = false
+    val dividerCol = Color(0xFFFFD87A).copy(alpha = 0.28f)
+    val spiralCol = Color(0xFFFFD87A).copy(alpha = 0.84f)
+    val stepsPerArc = 16
+
+    for (step in 0 until 8) {
+        val w = x1 - x0
+        val h = y1 - y0
+        val cx: Float
+        val cy: Float
+        val rx: Float
+        val ry: Float
+        val startRad: Float
+        val endRad: Float
+
+        when (step % 4) {
+            0 -> {
+                // Quadrat links abtrennen
+                val splitX = x0 + w * invPhi
+                drawLine(dividerCol, mapOverlayPoint(splitX, y0, rect, ov), mapOverlayPoint(splitX, y1, rect, ov), 1.1f)
+                cx = splitX
+                cy = y1
+                rx = splitX - x0
+                ry = h
+                startRad = PI.toFloat()
+                endRad = (1.5 * PI).toFloat()
+                x0 = splitX
+            }
+            1 -> {
+                // Quadrat oben abtrennen
+                val splitY = y0 + h * invPhi
+                drawLine(dividerCol, mapOverlayPoint(x0, splitY, rect, ov), mapOverlayPoint(x1, splitY, rect, ov), 1.1f)
+                cx = x0
+                cy = splitY
+                rx = w
+                ry = splitY - y0
+                startRad = (1.5 * PI).toFloat()
+                endRad = (2.0 * PI).toFloat()
+                y0 = splitY
+            }
+            2 -> {
+                // Quadrat rechts abtrennen
+                val splitX = x1 - w * invPhi
+                drawLine(dividerCol, mapOverlayPoint(splitX, y0, rect, ov), mapOverlayPoint(splitX, y1, rect, ov), 1.1f)
+                cx = splitX
+                cy = y0
+                rx = x1 - splitX
+                ry = h
+                startRad = 0f
+                endRad = (0.5 * PI).toFloat()
+                x1 = splitX
+            }
+            else -> {
+                // Quadrat unten abtrennen
+                val splitY = y1 - h * invPhi
+                drawLine(dividerCol, mapOverlayPoint(x0, splitY, rect, ov), mapOverlayPoint(x1, splitY, rect, ov), 1.1f)
+                cx = x1
+                cy = splitY
+                rx = w
+                ry = y1 - splitY
+                startRad = (0.5 * PI).toFloat()
+                endRad = PI.toFloat()
+                y1 = splitY
+            }
+        }
+
+        for (i in 0..stepsPerArc) {
+            if (step > 0 && i == 0) continue
+            val t = i.toFloat() / stepsPerArc
+            val ang = startRad + (endRad - startRad) * t
+            val u = cx + rx * cos(ang)
+            val v = cy + ry * sin(ang)
+            val pt = mapOverlayPoint(u, v, rect, ov)
+            if (!hasStarted) {
+                spiralPath.moveTo(pt.x, pt.y)
+                hasStarted = true
+            } else {
+                spiralPath.lineTo(pt.x, pt.y)
+            }
+        }
+    }
+
+    drawPath(
+        path = spiralPath,
+        color = spiralCol,
+        style = Stroke(width = 2.0f, cap = StrokeCap.Round),
+    )
+}
+
+/**
+ * Saubere Auswahlleiste für Raster, Goldene Spirale & Transformationen (Spiegeln, Drehen, Verschieben).
  */
 @Composable
 private fun OverlayPickerPanel(
@@ -1598,15 +1837,7 @@ private fun OverlayPickerPanel(
                                 .border(1.dp, MaterialTheme.colorScheme.outline, RoundedCornerShape(9.dp))
                                 .clickable {
                                     haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                    onUpdate(
-                                        OverlaySettings(
-                                            reels916 = false,
-                                            goldenRatio = false,
-                                            ruleOfThirds = false,
-                                            centerSafe90 = false,
-                                            cinema239 = false,
-                                        )
-                                    )
+                                    onUpdate(overlays.clearOverlays())
                                 }
                                 .padding(horizontal = 9.dp, vertical = 5.dp),
                         ) {
@@ -1639,6 +1870,9 @@ private fun OverlayPickerPanel(
                 OverlayToggleChip("Goldener Schnitt", overlays.goldenRatio) {
                     onUpdate(overlays.copy(goldenRatio = !overlays.goldenRatio))
                 }
+                OverlayToggleChip("Goldene Spirale", overlays.goldenSpiral) {
+                    onUpdate(overlays.copy(goldenSpiral = !overlays.goldenSpiral))
+                }
                 OverlayToggleChip("9:16 Reels", overlays.reels916) {
                     onUpdate(overlays.copy(reels916 = !overlays.reels916))
                 }
@@ -1648,6 +1882,108 @@ private fun OverlayPickerPanel(
                 OverlayToggleChip("2.39:1 Cinema", overlays.cinema239) {
                     onUpdate(overlays.copy(cinema239 = !overlays.cinema239))
                 }
+            }
+
+            if (overlays.anyEnabled()) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    OverlayToggleChip("Spiegeln H", overlays.flipH) {
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        onUpdate(overlays.copy(flipH = !overlays.flipH))
+                    }
+                    OverlayToggleChip("Spiegeln V", overlays.flipV) {
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        onUpdate(overlays.copy(flipV = !overlays.flipV))
+                    }
+                    OverlayToggleChip("Drehen ${overlays.rotationDeg}°", overlays.rotationDeg % 360 != 0) {
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        onUpdate(overlays.copy(rotationDeg = (overlays.rotationDeg + 90) % 360))
+                    }
+                    if (overlays.hasTransform()) {
+                        Row(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(MaterialTheme.colorScheme.surface)
+                                .border(1.dp, MaterialTheme.colorScheme.outline, RoundedCornerShape(10.dp))
+                                .clickable {
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    onUpdate(overlays.resetTransform())
+                                }
+                                .padding(horizontal = 10.dp, vertical = 7.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            Icon(Icons.Rounded.Refresh, contentDescription = "Ausrichtung zurücksetzen", modifier = Modifier.size(14.dp))
+                            Text("Reset", fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold)
+                        }
+                    }
+                }
+
+                // Verschieben X / Y + direkter Zieh-Hinweis
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Row(
+                        modifier = Modifier.weight(1f),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        Text(
+                            text = "X ${(overlays.offsetX * 100f).roundToInt()}%",
+                            style = TelemetryTextStyle,
+                            fontSize = 10.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                        )
+                        Slider(
+                            value = overlays.offsetX.coerceIn(-0.25f, 0.25f),
+                            onValueChange = { onUpdate(overlays.copy(offsetX = it.coerceIn(-0.25f, 0.25f))) },
+                            valueRange = -0.25f..0.25f,
+                            colors = SliderDefaults.colors(
+                                thumbColor = MaterialTheme.colorScheme.primary,
+                                activeTrackColor = MaterialTheme.colorScheme.primary,
+                                inactiveTrackColor = MaterialTheme.colorScheme.outline,
+                            ),
+                            modifier = Modifier.weight(1f).height(26.dp),
+                        )
+                    }
+                    Row(
+                        modifier = Modifier.weight(1f),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        Text(
+                            text = "Y ${(overlays.offsetY * 100f).roundToInt()}%",
+                            style = TelemetryTextStyle,
+                            fontSize = 10.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                        )
+                        Slider(
+                            value = overlays.offsetY.coerceIn(-0.25f, 0.25f),
+                            onValueChange = { onUpdate(overlays.copy(offsetY = it.coerceIn(-0.25f, 0.25f))) },
+                            valueRange = -0.25f..0.25f,
+                            colors = SliderDefaults.colors(
+                                thumbColor = MaterialTheme.colorScheme.primary,
+                                activeTrackColor = MaterialTheme.colorScheme.primary,
+                                inactiveTrackColor = MaterialTheme.colorScheme.outline,
+                            ),
+                            modifier = Modifier.weight(1f).height(26.dp),
+                        )
+                    }
+                }
+                Text(
+                    text = "Tipp: Raster lassen sich auch direkt im Livebild verschieben.",
+                    fontSize = 10.5.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
             }
         }
     }

@@ -44,9 +44,15 @@ class SettingsRepository(private val context: Context) {
         val POSTVIEW_QUALITY = stringPreferencesKey("postview_quality")
         val OV_REELS = booleanPreferencesKey("ov_reels")
         val OV_PHI = booleanPreferencesKey("ov_phi")
+        val OV_SPIRAL = booleanPreferencesKey("ov_spiral")
         val OV_THIRDS = booleanPreferencesKey("ov_thirds")
         val OV_SAFE = booleanPreferencesKey("ov_safe")
         val OV_CINEMA = booleanPreferencesKey("ov_cinema")
+        val OV_FLIP_H = booleanPreferencesKey("ov_flip_h")
+        val OV_FLIP_V = booleanPreferencesKey("ov_flip_v")
+        val OV_ROT = intPreferencesKey("ov_rot")
+        val OV_OFF_X = floatPreferencesKey("ov_off_x")
+        val OV_OFF_Y = floatPreferencesKey("ov_off_y")
     }
 
     private fun decodeSettings(p: androidx.datastore.preferences.core.Preferences): UserSettings =
@@ -79,9 +85,15 @@ class SettingsRepository(private val context: Context) {
             overlays = OverlaySettings(
                 reels916 = p[Keys.OV_REELS] ?: false,
                 goldenRatio = p[Keys.OV_PHI] ?: false,
+                goldenSpiral = p[Keys.OV_SPIRAL] ?: false,
                 ruleOfThirds = p[Keys.OV_THIRDS] ?: true,
                 centerSafe90 = p[Keys.OV_SAFE] ?: false,
                 cinema239 = p[Keys.OV_CINEMA] ?: false,
+                flipH = p[Keys.OV_FLIP_H] ?: false,
+                flipV = p[Keys.OV_FLIP_V] ?: false,
+                rotationDeg = ((p[Keys.OV_ROT] ?: 0) % 360 + 360) % 360,
+                offsetX = (p[Keys.OV_OFF_X] ?: 0f).coerceIn(-0.25f, 0.25f),
+                offsetY = (p[Keys.OV_OFF_Y] ?: 0f).coerceIn(-0.25f, 0.25f),
             ),
         )
 
@@ -110,9 +122,15 @@ class SettingsRepository(private val context: Context) {
             p[Keys.POSTVIEW_QUALITY] = next.postviewQuality.name
             p[Keys.OV_REELS] = next.overlays.reels916
             p[Keys.OV_PHI] = next.overlays.goldenRatio
+            p[Keys.OV_SPIRAL] = next.overlays.goldenSpiral
             p[Keys.OV_THIRDS] = next.overlays.ruleOfThirds
             p[Keys.OV_SAFE] = next.overlays.centerSafe90
             p[Keys.OV_CINEMA] = next.overlays.cinema239
+            p[Keys.OV_FLIP_H] = next.overlays.flipH
+            p[Keys.OV_FLIP_V] = next.overlays.flipV
+            p[Keys.OV_ROT] = ((next.overlays.rotationDeg % 360) + 360) % 360
+            p[Keys.OV_OFF_X] = next.overlays.offsetX.coerceIn(-0.25f, 0.25f)
+            p[Keys.OV_OFF_Y] = next.overlays.offsetY.coerceIn(-0.25f, 0.25f)
         }
     }
 }

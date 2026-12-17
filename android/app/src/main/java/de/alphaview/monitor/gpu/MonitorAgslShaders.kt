@@ -40,6 +40,10 @@ object MonitorAgslShaders {
 
         half4 main(float2 coord) {
             half4 src = inputShader.eval(coord);
+            // Niemals transparente Letterbox-/Hintergrundpixel außerhalb des Kamerabildes einfärben!
+            if (src.a < 0.05) {
+                return src;
+            }
             float3 col = float3(src.rgb);
 
             if (zebraEnabled > 0.5) {

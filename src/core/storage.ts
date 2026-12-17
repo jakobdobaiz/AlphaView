@@ -14,6 +14,10 @@ export function loadSettings(): AlphaViewSettings {
         ...DEFAULT_SETTINGS.overlays,
         ...(parsed.overlays ?? {}),
       },
+      overlayTransform: {
+        ...DEFAULT_SETTINGS.overlayTransform,
+        ...(parsed.overlayTransform ?? {}),
+      },
     };
   } catch {
     return DEFAULT_SETTINGS;

@@ -410,6 +410,7 @@ export function applyMonitorShaders(
     for (let x = 1; x < width - 1; x++) {
       const idx = rowOffset + x;
       const p = idx * 4;
+      if (data[p + 3] < 16) continue;
 
       if (options.zebraEnabled && luma[idx] >= zebraCutoff) {
         const stripe = ((x + y + stripePhase) & 15) < 7;

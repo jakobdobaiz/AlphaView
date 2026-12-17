@@ -27,10 +27,29 @@ export type FocusPullStep = -7 | -3 | -1 | 1 | 3 | 7;
 export interface OverlayFlags {
   reels916: boolean;
   goldenRatio: boolean;
+  goldenSpiral: boolean;
   ruleOfThirds: boolean;
   centerSafe90: boolean;
   cinema239: boolean;
 }
+
+export type OverlayRotationDeg = 0 | 90 | 180 | 270;
+
+export interface OverlayTransform {
+  flipH: boolean;
+  flipV: boolean;
+  rotationDeg: OverlayRotationDeg;
+  offsetX: number; // -0.25 .. +0.25 of image width
+  offsetY: number; // -0.25 .. +0.25 of image height
+}
+
+export const DEFAULT_OVERLAY_TRANSFORM: OverlayTransform = {
+  flipH: false,
+  flipV: false,
+  rotationDeg: 0,
+  offsetX: 0,
+  offsetY: 0,
+};
 
 export interface ImageRect {
   x: number;
@@ -139,6 +158,7 @@ export interface AlphaViewSettings {
   loupeZoom: number;
   galleryViewMode: GalleryViewMode;
   overlays: OverlayFlags;
+  overlayTransform: OverlayTransform;
 }
 
 export const DEFAULT_SETTINGS: AlphaViewSettings = {
@@ -163,10 +183,12 @@ export const DEFAULT_SETTINGS: AlphaViewSettings = {
   overlays: {
     reels916: false,
     goldenRatio: false,
+    goldenSpiral: false,
     ruleOfThirds: true,
     centerSafe90: false,
     cinema239: false,
   },
+  overlayTransform: DEFAULT_OVERLAY_TRANSFORM,
 };
 
 export const THEME_OPTIONS: ReadonlyArray<{

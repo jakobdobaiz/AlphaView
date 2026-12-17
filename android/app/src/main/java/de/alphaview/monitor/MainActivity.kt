@@ -455,13 +455,7 @@ class MainActivity : ComponentActivity() {
                                     scope.launch {
                                         settingsRepo.update { current ->
                                             val next = if (current.overlays.anyEnabled()) {
-                                                OverlaySettings(
-                                                    reels916 = false,
-                                                    goldenRatio = false,
-                                                    ruleOfThirds = false,
-                                                    centerSafe90 = false,
-                                                    cinema239 = false,
-                                                )
+                                                current.overlays.clearOverlays()
                                             } else {
                                                 current.overlays.copy(ruleOfThirds = true)
                                             }

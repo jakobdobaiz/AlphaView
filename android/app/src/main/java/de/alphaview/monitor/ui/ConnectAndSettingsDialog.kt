@@ -246,17 +246,7 @@ fun ConnectAndSettingsDialog(
                     Text("Kompositions-Überlagerungen", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
                     if (settings.overlays.anyEnabled()) {
                         OutlinedButton(
-                            onClick = {
-                                onUpdateOverlays(
-                                    OverlaySettings(
-                                        reels916 = false,
-                                        goldenRatio = false,
-                                        ruleOfThirds = false,
-                                        centerSafe90 = false,
-                                        cinema239 = false,
-                                    )
-                                )
-                            },
+                            onClick = { onUpdateOverlays(settings.overlays.clearOverlays()) },
                             shape = RoundedCornerShape(10.dp),
                             contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
                             modifier = Modifier.heightIn(min = 34.dp),
@@ -266,7 +256,7 @@ fun ConnectAndSettingsDialog(
                     }
                 }
                 Text(
-                    text = "Tipp: Halte das Raster-Symbol im Monitor lange gedrückt für die Schnellauswahl.",
+                    text = "Tipp: Halte das Raster-Symbol im Monitor lange gedrückt für Schnellauswahl, Spiegeln, Drehen & direktes Verschieben im Bild.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -275,11 +265,31 @@ fun ConnectAndSettingsDialog(
                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     ChoiceChipButton("Drittel-Regel", ov.ruleOfThirds, { onUpdateOverlays(ov.copy(ruleOfThirds = !ov.ruleOfThirds)) }, Modifier.weight(1f))
                     ChoiceChipButton("Gold. Schnitt", ov.goldenRatio, { onUpdateOverlays(ov.copy(goldenRatio = !ov.goldenRatio)) }, Modifier.weight(1f))
+                    ChoiceChipButton("Gold. Spirale", ov.goldenSpiral, { onUpdateOverlays(ov.copy(goldenSpiral = !ov.goldenSpiral)) }, Modifier.weight(1f))
                 }
                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     ChoiceChipButton("9:16 Reels", ov.reels916, { onUpdateOverlays(ov.copy(reels916 = !ov.reels916)) }, Modifier.weight(1f))
                     ChoiceChipButton("90% Safe", ov.centerSafe90, { onUpdateOverlays(ov.copy(centerSafe90 = !ov.centerSafe90)) }, Modifier.weight(1f))
                     ChoiceChipButton("2.39:1", ov.cinema239, { onUpdateOverlays(ov.copy(cinema239 = !ov.cinema239)) }, Modifier.weight(1f))
+                }
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    ChoiceChipButton("Spiegeln H", ov.flipH, { onUpdateOverlays(ov.copy(flipH = !ov.flipH)) }, Modifier.weight(1f))
+                    ChoiceChipButton("Spiegeln V", ov.flipV, { onUpdateOverlays(ov.copy(flipV = !ov.flipV)) }, Modifier.weight(1f))
+                    ChoiceChipButton(
+                        label = "Drehen ${ov.rotationDeg}°",
+                        selected = ov.rotationDeg != 0,
+                        onClick = { onUpdateOverlays(ov.copy(rotationDeg = (ov.rotationDeg + 90) % 360)) },
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+                if (ov.hasTransform()) {
+                    OutlinedButton(
+                        onClick = { onUpdateOverlays(ov.resetTransform()) },
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.fillMaxWidth().heightIn(min = 40.dp),
+                    ) {
+                        Text("Raster-Ausrichtung zurücksetzen", fontSize = 12.sp)
+                    }
                 }
             }
 

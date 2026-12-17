@@ -2,25 +2,32 @@ import React, { useEffect, useRef, useState } from 'react';
 import { Camera, Eye, RefreshCw, SlidersHorizontal, Square, Video, WifiOff } from 'lucide-react';
 import { applyMonitorShaders, renderDemoScene } from '../core/liveViewRenderer';
 import {
+  clampOverlayOffset,
+  computeGoldenSpiralGeometry,
   computeHistogramFromRgba,
   computeImageRect,
   screenToNormalizedCameraPoint,
+  transformOverlayPoint,
 } from '../core/monitorMath';
-import type {
-  AlphaViewSettings,
-  CameraTelemetry,
-  ImageRect,
-  LiveHistogramMetrics,
+import {
+  DEFAULT_OVERLAY_TRANSFORM,
+  type AlphaViewSettings,
+  type CameraTelemetry,
+  type ImageRect,
+  type LiveHistogramMetrics,
+  type OverlayTransform,
 } from '../core/types';
 
 interface MonitorViewportProps {
   telemetry: CameraTelemetry;
   settings: AlphaViewSettings;
   cleanMode: boolean;
+  overlayDragActive: boolean;
   shutterFlashTick: number;
   onExitCleanMode: () => void;
   onPrimaryTrigger: () => void;
   onTouchAf: (normX: number, normY: number) => void;
+  onUpdateOverlayTransform: (patch: Partial<OverlayTransform>) => void;
   onRetryConnect: () => void;
   onSwitchToDemo: () => void;
   onOpenQuickConnect: () => void;
@@ -47,10 +54,12 @@ export function MonitorViewport({
   telemetry,
   settings,
   cleanMode,
+  overlayDragActive,
   shutterFlashTick,
   onExitCleanMode,
   onPrimaryTrigger,
   onTouchAf,
+  onUpdateOverlayTransform,
   onRetryConnect,
   onSwitchToDemo,
   onOpenQuickConnect,
@@ -69,6 +78,13 @@ export function MonitorViewport({
   const [flashVisible, setFlashVisible] = useState(false);
   const [histogram, setHistogram] = useState<LiveHistogramMetrics | null>(null);
   const frameTickRef = useRef(0);
+  const overlayDragRef = useRef<{
+    startX: number;
+    startY: number;
+    baseOffX: number;
+    baseOffY: number;
+    moved: boolean;
+  } | null>(null);
 
   // Compute exact ContentScale.Fit imageRect on container resize
   useEffect(() => {
@@ -155,7 +171,45 @@ export function MonitorViewport({
     };
   }, []);
 
+  const handleStagePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!overlayDragActive || !telemetry.connected || imageRect.width <= 0) return;
+    const tr = settings.overlayTransform ?? DEFAULT_OVERLAY_TRANSFORM;
+    overlayDragRef.current = {
+      startX: e.clientX,
+      startY: e.clientY,
+      baseOffX: tr.offsetX,
+      baseOffY: tr.offsetY,
+      moved: false,
+    };
+    e.currentTarget.setPointerCapture(e.pointerId);
+  };
+
+  const handleStagePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    const drag = overlayDragRef.current;
+    if (!drag || imageRect.width <= 0 || imageRect.height <= 0) return;
+    const dx = e.clientX - drag.startX;
+    const dy = e.clientY - drag.startY;
+    if (Math.hypot(dx, dy) > 4) {
+      drag.moved = true;
+    }
+    if (drag.moved) {
+      onUpdateOverlayTransform({
+        offsetX: clampOverlayOffset(drag.baseOffX + dx / imageRect.width),
+        offsetY: clampOverlayOffset(drag.baseOffY + dy / imageRect.height),
+      });
+    }
+  };
+
+  const handleStagePointerUp = () => {
+    if (overlayDragRef.current) {
+      window.setTimeout(() => {
+        overlayDragRef.current = null;
+      }, 0);
+    }
+  };
+
   const handleStageClick = (e: React.MouseEvent<HTMLDivElement>) => {
+    if (overlayDragRef.current?.moved) return;
     if (!telemetry.connected || !containerRef.current) return;
     const bounds = containerRef.current.getBoundingClientRect();
     const localX = e.clientX - bounds.left;
@@ -178,10 +232,33 @@ export function MonitorViewport({
     : 0.5;
   const afVisualY = telemetry.touchAf ? telemetry.touchAf.y : 0.5;
 
-  const reelsWidthPct = ((9 / 16) / (3 / 2)) * 100;
-  const reelsMarginPct = (100 - reelsWidthPct) / 2;
-  const cinemaHeightPct = ((3 / 2) / 2.39) * 100;
-  const cinemaBarPct = (100 - cinemaHeightPct) / 2;
+  const ovTransform = settings.overlayTransform ?? DEFAULT_OVERLAY_TRANSFORM;
+  const ptSvg = (u: number, v: number) => {
+    const p = transformOverlayPoint(u, v, ovTransform);
+    return { x: p.x * 1000, y: p.y * 667 };
+  };
+  const polygonFromNormalizedRect = (u0: number, v0: number, u1: number, v1: number): string => {
+    const corners = [
+      ptSvg(u0, v0),
+      ptSvg(u1, v0),
+      ptSvg(u1, v1),
+      ptSvg(u0, v1),
+    ];
+    return corners.map((c) => `${c.x.toFixed(1)},${c.y.toFixed(1)}`).join(' ');
+  };
+
+  const reelsWidthNorm = (9 / 16) / (3 / 2);
+  const reelsMarginNorm = (1 - reelsWidthNorm) / 2;
+  const cinemaHeightNorm = (3 / 2) / 2.39;
+  const cinemaBarNorm = (1 - cinemaHeightNorm) / 2;
+  const goldenSpiral = settings.overlays.goldenSpiral
+    ? computeGoldenSpiralGeometry(ovTransform)
+    : null;
+  const spiralPathD = goldenSpiral
+    ? goldenSpiral.spiralPoints
+        .map((p, idx) => `${idx === 0 ? 'M' : 'L'} ${(p.x * 1000).toFixed(1)} ${(p.y * 667).toFixed(1)}`)
+        .join(' ')
+    : '';
 
   const loupeScale = settings.loupeEnabled ? Math.max(1, Math.min(4, settings.loupeZoom)) : 1;
   const isVideoPrimary = telemetry.shootMode === 'movie' || telemetry.isRecording;
@@ -209,6 +286,10 @@ export function MonitorViewport({
   return (
     <div
       ref={containerRef}
+      onPointerDown={handleStagePointerDown}
+      onPointerMove={handleStagePointerMove}
+      onPointerUp={handleStagePointerUp}
+      onPointerCancel={handleStagePointerUp}
       onClick={handleStageClick}
       className="relative flex-1 min-w-0 min-h-0 overflow-hidden select-none"
       style={{ backgroundColor: 'var(--av-stage)' }}
@@ -231,7 +312,9 @@ export function MonitorViewport({
             width={STREAM_W}
             height={STREAM_H}
             data-testid="liveview-canvas"
-            className="w-full h-full block cursor-crosshair transition-transform duration-200 ease-out"
+            className={`w-full h-full block transition-transform duration-200 ease-out ${
+              overlayDragActive ? 'cursor-move' : 'cursor-crosshair'
+            }`}
             style={{
               transform: `scale(${loupeScale})`,
               transformOrigin: 'center center',
@@ -243,28 +326,20 @@ export function MonitorViewport({
             <div className="absolute inset-0 bg-white/55 pointer-events-none transition-opacity duration-150" />
           )}
 
-          {/* Compositional Overlays strictly aligned to imageRect */}
+          {/* Compositional Overlays strictly aligned & clipped to imageRect */}
           <svg
             viewBox="0 0 1000 667"
             preserveAspectRatio="none"
-            className="absolute inset-0 w-full h-full pointer-events-none"
+            className="absolute inset-0 w-full h-full pointer-events-none overflow-hidden"
+            data-overlay-transform={`${ovTransform.flipH ? 'H' : ''}${ovTransform.flipV ? 'V' : ''}_${ovTransform.rotationDeg}_${ovTransform.offsetX.toFixed(2)}_${ovTransform.offsetY.toFixed(2)}`}
             aria-hidden="true"
           >
             {settings.overlays.reels916 && (
               <g data-testid="overlay-reels-916">
-                <rect x="0" y="0" width={reelsMarginPct * 10} height="667" fill="rgba(0,0,0,0.52)" />
-                <rect
-                  x={(100 - reelsMarginPct) * 10}
-                  y="0"
-                  width={reelsMarginPct * 10}
-                  height="667"
-                  fill="rgba(0,0,0,0.52)"
-                />
-                <rect
-                  x={reelsMarginPct * 10}
-                  y="1"
-                  width={reelsWidthPct * 10}
-                  height="665"
+                <polygon points={polygonFromNormalizedRect(-0.5, -0.5, reelsMarginNorm, 1.5)} fill="rgba(0,0,0,0.48)" />
+                <polygon points={polygonFromNormalizedRect(1 - reelsMarginNorm, -0.5, 1.5, 1.5)} fill="rgba(0,0,0,0.48)" />
+                <polygon
+                  points={polygonFromNormalizedRect(reelsMarginNorm, 0, 1 - reelsMarginNorm, 1)}
                   fill="none"
                   stroke="rgba(255,255,255,0.88)"
                   strokeWidth="2"
@@ -274,58 +349,103 @@ export function MonitorViewport({
 
             {settings.overlays.cinema239 && (
               <g data-testid="overlay-cinema-239">
-                <rect x="0" y="0" width="1000" height={cinemaBarPct * 6.67} fill="rgba(0,0,0,0.62)" />
-                <rect
-                  x="0"
-                  y={(100 - cinemaBarPct) * 6.67}
-                  width="1000"
-                  height={cinemaBarPct * 6.67}
-                  fill="rgba(0,0,0,0.62)"
-                />
-                <line
-                  x1="0"
-                  y1={cinemaBarPct * 6.67}
-                  x2="1000"
-                  y2={cinemaBarPct * 6.67}
-                  stroke="rgba(255,255,255,0.75)"
-                  strokeWidth="1.5"
-                />
-                <line
-                  x1="0"
-                  y1={(100 - cinemaBarPct) * 6.67}
-                  x2="1000"
-                  y2={(100 - cinemaBarPct) * 6.67}
-                  stroke="rgba(255,255,255,0.75)"
-                  strokeWidth="1.5"
-                />
+                <polygon points={polygonFromNormalizedRect(-0.5, -0.5, 1.5, cinemaBarNorm)} fill="rgba(0,0,0,0.58)" />
+                <polygon points={polygonFromNormalizedRect(-0.5, 1 - cinemaBarNorm, 1.5, 1.5)} fill="rgba(0,0,0,0.58)" />
+                {[cinemaBarNorm, 1 - cinemaBarNorm].map((v, idx) => {
+                  const a = ptSvg(-0.5, v);
+                  const b = ptSvg(1.5, v);
+                  return (
+                    <line
+                      key={idx}
+                      x1={a.x}
+                      y1={a.y}
+                      x2={b.x}
+                      y2={b.y}
+                      stroke="rgba(255,255,255,0.75)"
+                      strokeWidth="1.5"
+                    />
+                  );
+                })}
               </g>
             )}
 
             {settings.overlays.ruleOfThirds && (
-              <g stroke="rgba(255,255,255,0.42)" strokeWidth="1.2">
-                <line x1="333.3" y1="0" x2="333.3" y2="667" />
-                <line x1="666.6" y1="0" x2="666.6" y2="667" />
-                <line x1="0" y1="222.3" x2="1000" y2="222.3" />
-                <line x1="0" y1="444.6" x2="1000" y2="444.6" />
+              <g stroke="rgba(255,255,255,0.44)" strokeWidth="1.3">
+                {[1 / 3, 2 / 3].map((f, idx) => {
+                  const va = ptSvg(f, -0.4);
+                  const vb = ptSvg(f, 1.4);
+                  const ha = ptSvg(-0.4, f);
+                  const hb = ptSvg(1.4, f);
+                  return (
+                    <g key={idx}>
+                      <line x1={va.x} y1={va.y} x2={vb.x} y2={vb.y} />
+                      <line x1={ha.x} y1={ha.y} x2={hb.x} y2={hb.y} />
+                    </g>
+                  );
+                })}
               </g>
             )}
 
             {settings.overlays.goldenRatio && (
               <g stroke="rgba(255,220,120,0.65)" strokeWidth="1.3" strokeDasharray="6 4">
-                <line x1="382" y1="0" x2="382" y2="667" />
-                <line x1="618" y1="0" x2="618" y2="667" />
-                <line x1="0" y1="254.8" x2="1000" y2="254.8" />
-                <line x1="0" y1="412.2" x2="1000" y2="412.2" />
+                {[0.382, 0.618].map((f, idx) => {
+                  const va = ptSvg(f, -0.4);
+                  const vb = ptSvg(f, 1.4);
+                  const ha = ptSvg(-0.4, f);
+                  const hb = ptSvg(1.4, f);
+                  return (
+                    <g key={idx}>
+                      <line x1={va.x} y1={va.y} x2={vb.x} y2={vb.y} />
+                      <line x1={ha.x} y1={ha.y} x2={hb.x} y2={hb.y} />
+                    </g>
+                  );
+                })}
               </g>
             )}
 
-            {settings.overlays.centerSafe90 && (
-              <g stroke="rgba(255,255,255,0.72)" strokeWidth="1.4" fill="none">
-                <rect x="50" y="33.35" width="900" height="600.3" strokeDasharray="8 6" />
-                <line x1="482" y1="333.5" x2="518" y2="333.5" />
-                <line x1="500" y1="315.5" x2="500" y2="351.5" />
+            {settings.overlays.goldenSpiral && goldenSpiral && (
+              <g data-testid="overlay-golden-spiral">
+                <polygon
+                  points={polygonFromNormalizedRect(0, 0, 1, 1)}
+                  fill="none"
+                  stroke="rgba(255,216,122,0.28)"
+                  strokeWidth="1"
+                />
+                {goldenSpiral.guideSegments.map((seg, idx) => (
+                  <line
+                    key={idx}
+                    x1={seg.x1 * 1000}
+                    y1={seg.y1 * 667}
+                    x2={seg.x2 * 1000}
+                    y2={seg.y2 * 667}
+                    stroke="rgba(255,216,122,0.32)"
+                    strokeWidth="1"
+                  />
+                ))}
+                <path
+                  d={spiralPathD}
+                  fill="none"
+                  stroke="rgba(255,220,126,0.88)"
+                  strokeWidth="2.2"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                />
               </g>
             )}
+
+            {settings.overlays.centerSafe90 && (() => {
+              const cL = ptSvg(0.482, 0.5);
+              const cR = ptSvg(0.518, 0.5);
+              const cT = ptSvg(0.5, 0.473);
+              const cB = ptSvg(0.5, 0.527);
+              return (
+                <g stroke="rgba(255,255,255,0.72)" strokeWidth="1.4" fill="none">
+                  <polygon points={polygonFromNormalizedRect(0.05, 0.05, 0.95, 0.95)} strokeDasharray="8 6" />
+                  <line x1={cL.x} y1={cL.y} x2={cR.x} y2={cR.y} />
+                  <line x1={cT.x} y1={cT.y} x2={cB.x} y2={cB.y} />
+                </g>
+              );
+            })()}
           </svg>
 
           {/* Animated Touch-AF Reticle */}

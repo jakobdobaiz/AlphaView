@@ -5,6 +5,7 @@ import {
   computeDialAngleDeg,
   computeDialStepsFromDelta,
   computeExposureEvDelta,
+  computeGoldenSpiralGeometry,
   computeHistogramFromRgba,
   computeImageRect,
   computeLruPhotoBuffer,
@@ -15,6 +16,7 @@ import {
   screenToNormalizedCameraPoint,
   stepCandidateByOffset,
   stepCandidateValue,
+  transformOverlayPoint,
 } from './monitorMath';
 
 test('computeImageRect fits 3:2 image inside 20:9 landscape Pixel 7a viewport', () => {
@@ -170,4 +172,54 @@ test('computeHistogramFromRgba detects underexposure, neutral balance, and highl
   assert.ok(bright.exposureBalanceEv > 1.5);
   assert.equal(bright.highlightClipPct, 100);
   assert.equal(bright.bins.length, 48);
+});
+
+test('computeGoldenSpiralGeometry generates continuous spiral and applies flip, rotation, and offset', () => {
+  const base = computeGoldenSpiralGeometry({
+    flipH: false,
+    flipV: false,
+    rotationDeg: 0,
+    offsetX: 0,
+    offsetY: 0,
+  });
+  assert.equal(base.guideSegments.length, 7);
+  assert.equal(base.spiralPoints.length, 1 + 8 * 16);
+  // Starts at bottom-left corner (0, 1)
+  assert.ok(Math.abs(base.spiralPoints[0].x - 0) < 1e-6);
+  assert.ok(Math.abs(base.spiralPoints[0].y - 1) < 1e-6);
+  // Every consecutive point step is smooth & continuous (no jumps)
+  for (let i = 1; i < base.spiralPoints.length; i++) {
+    const dx = base.spiralPoints[i].x - base.spiralPoints[i - 1].x;
+    const dy = base.spiralPoints[i].y - base.spiralPoints[i - 1].y;
+    assert.ok(Math.hypot(dx, dy) < 0.12);
+  }
+
+  // Horizontal flip moves start corner to bottom-right (1, 1)
+  const flipped = computeGoldenSpiralGeometry({
+    flipH: true,
+    flipV: false,
+    rotationDeg: 0,
+    offsetX: 0,
+    offsetY: 0,
+  });
+  assert.ok(Math.abs(flipped.spiralPoints[0].x - 1) < 1e-6);
+  assert.ok(Math.abs(flipped.spiralPoints[0].y - 1) < 1e-6);
+
+  // 90° rotation + offset clamping
+  const rotated = transformOverlayPoint(0, 1, {
+    flipH: false,
+    flipV: false,
+    rotationDeg: 90,
+    offsetX: 0.9, // clamped to 0.25
+    offsetY: -0.9, // clamped to -0.25
+  });
+  assert.ok(Math.abs(rotated.x - 0.25) < 1e-6);
+  assert.ok(Math.abs(rotated.y - -0.25) < 1e-6);
+
+  // Default LRU buffer holds > 25 photos without evicting
+  let many: Array<{ id: string }> = [];
+  for (let i = 1; i <= 40; i++) {
+    many = computeLruPhotoBuffer(many, { id: `shot_${i}` }).items;
+  }
+  assert.equal(many.length, 40);
 });

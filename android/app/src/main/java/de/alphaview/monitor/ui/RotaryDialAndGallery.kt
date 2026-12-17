@@ -506,7 +506,11 @@ fun GalleryBrowserSheet(
                         ) {
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
-                                    text = "Galerie (${photos.size}/25)",
+                                    text = when (photos.size) {
+                                        0 -> "Galerie"
+                                        1 -> "Galerie (1 Foto)"
+                                        else -> "Galerie (${photos.size} Fotos)"
+                                    },
                                     fontWeight = FontWeight.Bold,
                                     fontSize = 17.sp,
                                     maxLines = 1,

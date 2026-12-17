@@ -4,6 +4,7 @@ import type {
   FocusPullStep,
   ImageRect,
   LiveHistogramMetrics,
+  OverlayTransform,
 } from './types';
 
 export const SHUTTER_CANDIDATES: readonly string[] = [
@@ -346,13 +347,13 @@ export function formatFileSize(bytes: number): string {
 }
 
 /**
- * Pure LRU ring-buffer helper (max 25 original HQ photos in cache).
+ * Pure LRU ring-buffer helper (up to 500 cached HQ photos per session by default).
  * Prepends newest capture and evicts oldest beyond maxItems.
  */
 export function computeLruPhotoBuffer<T extends { id: string }>(
   existing: readonly T[],
   incoming: T,
-  maxItems = 25,
+  maxItems = 500,
 ): { items: T[]; evicted: T[] } {
   const deduped = existing.filter((item) => item.id !== incoming.id);
   const combined = [incoming, ...deduped];
@@ -363,6 +364,160 @@ export function computeLruPhotoBuffer<T extends { id: string }>(
     items: combined.slice(0, maxItems),
     evicted: combined.slice(maxItems),
   };
+}
+
+export interface NormalizedPoint {
+  x: number;
+  y: number;
+}
+
+export interface NormalizedSegment {
+  x1: number;
+  y1: number;
+  x2: number;
+  y2: number;
+}
+
+export interface GoldenSpiralGeometry {
+  spiralPoints: NormalizedPoint[];
+  guideSegments: NormalizedSegment[];
+}
+
+export function clampOverlayOffset(val: number): number {
+  return Math.round(Math.max(-0.25, Math.min(0.25, val)) * 1000) / 1000;
+}
+
+/**
+ * Transforms a normalized overlay coordinate (u, v) in [0..1]² using
+ * 90°-step rotation, horizontal/vertical mirroring, and X/Y frame offset.
+ */
+export function transformOverlayPoint(
+  u: number,
+  v: number,
+  transform: OverlayTransform,
+): NormalizedPoint {
+  const rot = ((transform.rotationDeg % 360) + 360) % 360;
+  let x = u;
+  let y = v;
+  if (rot === 90) {
+    x = 1 - v;
+    y = u;
+  } else if (rot === 180) {
+    x = 1 - u;
+    y = 1 - v;
+  } else if (rot === 270) {
+    x = v;
+    y = 1 - u;
+  }
+  if (transform.flipH) x = 1 - x;
+  if (transform.flipV) y = 1 - y;
+  return {
+    x: x + clampOverlayOffset(transform.offsetX),
+    y: y + clampOverlayOffset(transform.offsetY),
+  };
+}
+
+/**
+ * Generates a continuous C1-smooth Fibonacci / Golden Spiral (8 nested phi quarter-arcs)
+ * plus subtle golden-rectangle subdivision guide lines in normalized [0..1]² coordinates,
+ * transformed by flipH, flipV, rotationDeg, and offsetX/offsetY.
+ */
+export function computeGoldenSpiralGeometry(
+  transform: OverlayTransform,
+  steps = 8,
+  samplesPerArc = 16,
+): GoldenSpiralGeometry {
+  const INV_PHI = 0.61803398875;
+  let x0 = 0;
+  let y0 = 0;
+  let x1 = 1;
+  let y1 = 1;
+
+  const spiralPoints: NormalizedPoint[] = [];
+  const guideSegments: NormalizedSegment[] = [];
+
+  for (let step = 0; step < steps; step++) {
+    const dir = step % 4;
+    let cx = 0;
+    let cy = 0;
+    let rx = 0;
+    let ry = 0;
+    let startDeg = 0;
+    let endDeg = 0;
+
+    if (dir === 0) {
+      // Cut left golden section, arc sweeps bottom-left -> top-right of left box
+      const mx = x0 + (x1 - x0) * INV_PHI;
+      cx = mx;
+      cy = y1;
+      rx = mx - x0;
+      ry = y1 - y0;
+      startDeg = 180;
+      endDeg = 270;
+      if (step < steps - 1) {
+        const a = transformOverlayPoint(mx, y0, transform);
+        const b = transformOverlayPoint(mx, y1, transform);
+        guideSegments.push({ x1: a.x, y1: a.y, x2: b.x, y2: b.y });
+      }
+      x0 = mx;
+    } else if (dir === 1) {
+      // Cut top golden section, arc sweeps top-left -> bottom-right of top box
+      const my = y0 + (y1 - y0) * INV_PHI;
+      cx = x0;
+      cy = my;
+      rx = x1 - x0;
+      ry = my - y0;
+      startDeg = 270;
+      endDeg = 360;
+      if (step < steps - 1) {
+        const a = transformOverlayPoint(x0, my, transform);
+        const b = transformOverlayPoint(x1, my, transform);
+        guideSegments.push({ x1: a.x, y1: a.y, x2: b.x, y2: b.y });
+      }
+      y0 = my;
+    } else if (dir === 2) {
+      // Cut right golden section, arc sweeps top-right -> bottom-left of right box
+      const mx = x1 - (x1 - x0) * INV_PHI;
+      cx = mx;
+      cy = y0;
+      rx = x1 - mx;
+      ry = y1 - y0;
+      startDeg = 0;
+      endDeg = 90;
+      if (step < steps - 1) {
+        const a = transformOverlayPoint(mx, y0, transform);
+        const b = transformOverlayPoint(mx, y1, transform);
+        guideSegments.push({ x1: a.x, y1: a.y, x2: b.x, y2: b.y });
+      }
+      x1 = mx;
+    } else {
+      // Cut bottom golden section, arc sweeps bottom-right -> top-left of bottom box
+      const my = y1 - (y1 - y0) * INV_PHI;
+      cx = x1;
+      cy = my;
+      rx = x1 - x0;
+      ry = y1 - my;
+      startDeg = 90;
+      endDeg = 180;
+      if (step < steps - 1) {
+        const a = transformOverlayPoint(x0, my, transform);
+        const b = transformOverlayPoint(x1, my, transform);
+        guideSegments.push({ x1: a.x, y1: a.y, x2: b.x, y2: b.y });
+      }
+      y1 = my;
+    }
+
+    const startSample = step === 0 ? 0 : 1;
+    for (let s = startSample; s <= samplesPerArc; s++) {
+      const t = s / samplesPerArc;
+      const rad = ((startDeg + (endDeg - startDeg) * t) * Math.PI) / 180;
+      const u = cx + Math.cos(rad) * rx;
+      const v = cy + Math.sin(rad) * ry;
+      spiralPoints.push(transformOverlayPoint(u, v, transform));
+    }
+  }
+
+  return { spiralPoints, guideSegments };
 }
 
 export interface SonyLiveViewFrame {

@@ -73,8 +73,10 @@ class SettingsRepository(private val context: Context) {
             shootModeOverride = p[Keys.SHOOT_MODE_OVERRIDE]?.let { runCatching { ShootModeOverride.valueOf(it) }.getOrNull() }
                 ?: ShootModeOverride.AUTO,
             cameraDeviceName = p[Keys.CAMERA_DEVICE_NAME] ?: "ILCE-6600",
-            wifiSsid = p[Keys.WIFI_SSID] ?: "DIRECT-3KE1:ILCE-6600",
-            wifiPassword = p[Keys.WIFI_PASSWORD] ?: "5nwSWMXQw",
+            wifiSsid = p[Keys.WIFI_SSID]?.let { if (it == "DIRECT-3KE1:ILCE-6600") "DIRECT-kxE1:ILCE-6600" else it }
+                ?: "DIRECT-kxE1:ILCE-6600",
+            wifiPassword = p[Keys.WIFI_PASSWORD]?.let { if (it == "5nwSWMXQw") "wzJYgaYy" else it }
+                ?: "wzJYgaYy",
             cameraIp = p[Keys.CAMERA_IP] ?: "192.168.122.1",
             peakingEnabled = p[Keys.PEAKING_ENABLED] ?: false,
             peakingColor = p[Keys.PEAKING_COLOR]?.let { runCatching { PeakingColor.valueOf(it) }.getOrNull() }

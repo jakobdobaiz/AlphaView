@@ -72,11 +72,11 @@ test('bridgeSecurity prevents path traversal and safely escapes Windows WLAN XML
   assert.equal(path.dirname(resolved), path.resolve(base));
   assert.equal(path.basename(resolved), 'photo.jpg');
 
-  assert.equal(validateWifiCredentials('DIRECT-3KE1:ILCE-6600', '5nwSWMXQw').ok, true);
+  assert.equal(validateWifiCredentials('DIRECT-kxE1:ILCE-6600', 'wzJYgaYy').ok, true);
   assert.equal(validateWifiCredentials('BAD\r\nSSID', 'pass').ok, false);
 
-  const xml = buildWindowsWlanProfileXml('DIRECT-3KE1:ILCE-6600', 'a&b<c>"d');
-  assert.ok(xml.includes('<name>DIRECT-3KE1:ILCE-6600</name>'));
+  const xml = buildWindowsWlanProfileXml('DIRECT-kxE1:ILCE-6600', 'a&b<c>"d');
+  assert.ok(xml.includes('<name>DIRECT-kxE1:ILCE-6600</name>'));
   assert.ok(xml.includes('<keyMaterial>a&amp;b&lt;c&gt;&quot;d</keyMaterial>'));
 });
 

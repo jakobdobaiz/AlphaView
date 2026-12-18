@@ -141,11 +141,11 @@ class SonyWifiTransport(
     private val paramLockUntilMs = ConcurrentHashMap<String, Long>()
     private val pendingParamJobs = ConcurrentHashMap<String, Job>()
 
-    private var targetSsid: String = "DIRECT-3KE1:ILCE-6600"
-    private var targetPassword: String = "5nwSWMXQw"
+    private var targetSsid: String = "DIRECT-kxE1:ILCE-6600"
+    private var targetPassword: String = "wzJYgaYy"
 
     fun configureWifiCredentials(ssid: String, password: String) {
-        targetSsid = ssid.ifBlank { "DIRECT-3KE1:ILCE-6600" }
+        targetSsid = ssid.ifBlank { "DIRECT-kxE1:ILCE-6600" }
         targetPassword = password
     }
 

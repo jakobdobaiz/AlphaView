@@ -434,7 +434,7 @@ class MainActivity : ComponentActivity() {
                                         settingsRepo.update {
                                             it.copy(
                                                 transportMode = TransportMode.WIFI,
-                                                wifiSsid = ssid.ifBlank { "DIRECT-3KE1:ILCE-6600" },
+                                                wifiSsid = ssid.ifBlank { "DIRECT-kxE1:ILCE-6600" },
                                                 wifiPassword = password,
                                                 cameraIp = ip.ifBlank { "192.168.122.1" },
                                             )

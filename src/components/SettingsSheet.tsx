@@ -110,7 +110,7 @@ export function SettingsSheet({
   const handleApplyIp = (e: React.FormEvent) => {
     e.preventDefault();
     const cleanedIp = ipDraft.trim() || '192.168.122.1';
-    const cleanedSsid = ssidDraft.trim() || 'DIRECT-3KE1:ILCE-6600';
+    const cleanedSsid = ssidDraft.trim() || 'DIRECT-kxE1:ILCE-6600';
     const cleanedDevice = deviceNameDraft.trim() || 'ILCE-6600';
     onUpdateSettings({
       cameraDeviceName: cleanedDevice,
@@ -857,7 +857,7 @@ export function SettingsSheet({
                       type="text"
                       value={ssidDraft}
                       onChange={(e) => setSsidDraft(e.target.value)}
-                      placeholder="DIRECT-3KE1:ILCE-6600"
+                      placeholder="DIRECT-kxE1:ILCE-6600"
                       className="w-full min-h-[48px] px-3.5 rounded-xl border font-telemetry text-sm"
                       style={{
                         backgroundColor: 'var(--av-surface)',
@@ -874,7 +874,7 @@ export function SettingsSheet({
                       type="text"
                       value={passwordDraft}
                       onChange={(e) => setPasswordDraft(e.target.value)}
-                      placeholder="5nwSWMXQw"
+                      placeholder="wzJYgaYy"
                       className="w-full min-h-[48px] px-3.5 rounded-xl border font-telemetry text-sm"
                       style={{
                         backgroundColor: 'var(--av-surface)',

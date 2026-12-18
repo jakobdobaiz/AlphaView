@@ -158,7 +158,7 @@ fun ConnectAndSettingsDialog(
                     Icon(Icons.Rounded.Wifi, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.width(8.dp))
                     Text(
-                        text = "Mit ${ssid.ifBlank { "DIRECT-3KE1:ILCE-6600" }} verbinden",
+                        text = "Mit ${ssid.ifBlank { "DIRECT-kxE1:ILCE-6600" }} verbinden",
                         fontWeight = FontWeight.Bold,
                         fontSize = 13.sp,
                         maxLines = 1,

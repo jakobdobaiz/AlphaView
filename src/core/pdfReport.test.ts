@@ -63,7 +63,7 @@ test('buildDiagnosticPdfBytes produces valid multi-page PDF-1.4 with German cont
     time: '13:20:01',
     category: idx % 2 === 0 ? 'WLAN' : 'SYS',
     level: idx % 5 === 0 ? 'error' : 'info',
-    message: `Eintrag #${idx}: Prüfe DIRECT-3KE1:ILCE-6600 unter http://192.168.122.1:10000`,
+    message: `Eintrag #${idx}: Prüfe DIRECT-kxE1:ILCE-6600 unter http://192.168.122.1:10000`,
   }));
 
   const bytes = buildDiagnosticPdfBytes({
@@ -84,7 +84,7 @@ test('buildDiagnosticPdfBytes produces valid multi-page PDF-1.4 with German cont
   assert.ok(text.startsWith('%PDF-1.4\n'), 'PDF header missing');
   assert.ok(text.trimEnd().endsWith('%%EOF'), 'PDF EOF marker missing');
   assert.match(text, /\/Count [2-9]\d*/, 'Expected multi-page pagination for 75 log rows');
-  assert.ok(text.includes('DIRECT-3KE1:ILCE-6600'), 'Expected saved SSID inside PDF');
+  assert.ok(text.includes('DIRECT-kxE1:ILCE-6600'), 'Expected saved SSID inside PDF');
   assert.ok(text.includes('192.168.122.1'), 'Expected camera IP inside PDF');
   assert.ok(text.includes('xref\n0 '), 'Expected valid xref table');
 });

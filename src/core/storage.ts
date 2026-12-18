@@ -7,9 +7,15 @@ export function loadSettings(): AlphaViewSettings {
     const raw = window.localStorage.getItem(STORAGE_KEY);
     if (!raw) return DEFAULT_SETTINGS;
     const parsed = JSON.parse(raw) as Partial<AlphaViewSettings>;
+    const migratedSsid =
+      parsed.wifiSsid === 'DIRECT-3KE1:ILCE-6600' ? 'DIRECT-kxE1:ILCE-6600' : parsed.wifiSsid;
+    const migratedPassword =
+      parsed.wifiPassword === '5nwSWMXQw' ? 'wzJYgaYy' : parsed.wifiPassword;
     return {
       ...DEFAULT_SETTINGS,
       ...parsed,
+      ...(migratedSsid !== undefined ? { wifiSsid: migratedSsid } : {}),
+      ...(migratedPassword !== undefined ? { wifiPassword: migratedPassword } : {}),
       overlays: {
         ...DEFAULT_SETTINGS.overlays,
         ...(parsed.overlays ?? {}),

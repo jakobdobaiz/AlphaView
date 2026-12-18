@@ -15,7 +15,7 @@ import { TopStatusBar } from './components/TopStatusBar';
 import { downloadAndroidProjectZip } from './core/androidExport';
 import { isDesktopApp, saveFileViaDesktop } from './core/desktopBridge';
 import { captureHighQualityPhoto } from './core/liveViewRenderer';
-import { computeLruPhotoBuffer } from './core/monitorMath';
+import { computeLruPhotoBuffer, resolveEffectiveShootMode } from './core/monitorMath';
 import { exportDiagnosticPdf } from './core/pdfReport';
 import { loadSettings, saveSettings } from './core/storage';
 import { TransportManager } from './core/transports';
@@ -35,6 +35,7 @@ import {
   type MeteringMode,
   type OverlayFlags,
   type OverlayTransform,
+  type ShootModeOverride,
   type TransportMode,
 } from './core/types';
 
@@ -399,8 +400,18 @@ export default function App() {
     setTelemetry((prev) => ({ ...prev, focusStatus: 'focusing', halfPressActive: true }));
     const locked = await managerRef.current.getActive().triggerRefocus();
     syncTelemetry();
-    if (!locked) {
-      showSnackbar('Fokus konnte nicht scharfstellen', 'info');
+    if (locked) {
+      showSnackbar('AF scharfgestellt', 'success');
+    } else {
+      showSnackbar('Kein Fokus gefunden – Motiv oder Abstand prüfen', 'info');
+    }
+  };
+
+  const handleSelectShootModeOverride = async (override: ShootModeOverride) => {
+    updateSettings({ shootModeOverride: override });
+    if (override === 'still' || override === 'movie') {
+      await managerRef.current.getActive().setShootMode(override);
+      syncTelemetry();
     }
   };
 
@@ -695,12 +706,24 @@ export default function App() {
     showSnackbar(`Diagnose-PDF gespeichert: ${filename}`, 'success');
   }, [logs, settings, showSnackbar, telemetry]);
 
-  const isVideoPrimary = telemetry.shootMode === 'movie' || telemetry.recordingState !== 'idle';
+  const effectiveShootMode = resolveEffectiveShootMode(
+    telemetry.shootMode,
+    settings.shootModeOverride,
+  );
+  const isVideoPrimary = effectiveShootMode === 'movie' || telemetry.recordingState !== 'idle';
+  const canRefocus =
+    telemetry.focusMode !== 'MF' &&
+    (telemetry.transportKind !== 'wifi' ||
+      !telemetry.wifiCapabilitiesKnown ||
+      telemetry.canHalfPress ||
+      telemetry.canTouchAf);
 
   const railElement = (
     <ControlRail
       telemetry={telemetry}
       settings={settings}
+      isVideoPrimary={isVideoPrimary}
+      canRefocus={canRefocus}
       activePanel={activePanel}
       photoCount={photos.length + videos.length}
       capturingPhoto={capturingPhoto}
@@ -736,12 +759,15 @@ export default function App() {
       {!cleanMode && (
         <TopStatusBar
           telemetry={telemetry}
+          effectiveShootMode={effectiveShootMode}
+          shootModeOverridden={settings.shootModeOverride !== 'auto'}
           cameraDeviceName={settings.cameraDeviceName}
           exposureOpen={activePanel === 'exposure'}
           onToggleExposure={() =>
             setActivePanel((p) => (p === 'exposure' ? 'none' : 'exposure'))
           }
           onOpenQuickConnect={() => setQuickConnectOpen(true)}
+          onOpenModeSettings={() => handleOpenSettingsTab('design')}
           onOpenAndroidExport={() => handleOpenSettingsTab('android')}
           onDownloadAndroidZip={handleDownloadAndroidZip}
         />
@@ -753,6 +779,8 @@ export default function App() {
           <MonitorViewport
             telemetry={telemetry}
             settings={settings}
+            isVideoPrimary={isVideoPrimary}
+            canRefocus={canRefocus}
             cleanMode={cleanMode}
             overlayDragActive={!cleanMode && activePanel === 'overlays' && Object.values(settings.overlays).some(Boolean)}
             shutterFlashTick={shutterFlashTick}
@@ -889,9 +917,11 @@ export default function App() {
       {settingsOpen && (
         <SettingsSheet
           settings={settings}
+          telemetry={telemetry}
           logs={logs}
           initialTab={settingsTab}
           onUpdateSettings={updateSettings}
+          onSelectShootModeOverride={(o) => void handleSelectShootModeOverride(o)}
           onReconnect={connectTransport}
           onDownloadAndroidZip={handleDownloadAndroidZip}
           onDownloadProtocolPdf={handleDownloadProtocolPdf}

@@ -33,6 +33,8 @@ import {
 interface MonitorViewportProps {
   telemetry: CameraTelemetry;
   settings: AlphaViewSettings;
+  isVideoPrimary: boolean;
+  canRefocus: boolean;
   cleanMode: boolean;
   overlayDragActive: boolean;
   shutterFlashTick: number;
@@ -68,6 +70,8 @@ function buildAreaPath(bins: number[], w: number, h: number): string {
 export function MonitorViewport({
   telemetry,
   settings,
+  isVideoPrimary,
+  canRefocus,
   cleanMode,
   overlayDragActive,
   shutterFlashTick,
@@ -297,7 +301,6 @@ export function MonitorViewport({
 
   const loupeScale = settings.loupeEnabled ? Math.max(1, Math.min(4, settings.loupeZoom)) : 1;
   const recState = telemetry.recordingState;
-  const isVideoPrimary = telemetry.shootMode === 'movie' || recState !== 'idle';
   const recTransitioning = recState === 'starting' || recState === 'stopping';
 
   const evVal = histogram?.exposureBalanceEv ?? 0;
@@ -770,37 +773,39 @@ export function MonitorViewport({
       {cleanMode && (
         <>
           <div className="absolute bottom-6 left-1/2 -translate-x-1/2 md:bottom-auto md:top-1/2 md:left-auto md:right-6 md:translate-x-0 md:-translate-y-1/2 flex md:flex-col items-center gap-3">
-            <button
-              type="button"
-              onClick={(e) => {
-                e.stopPropagation();
-                onTriggerRefocus();
-              }}
-              data-testid="clean-af-button"
-              aria-label="Erneut fokussieren (Auslöser antippen)"
-              title="Erneut fokussieren"
-              className="w-11 h-11 rounded-full bg-black/55 backdrop-blur-md border-2 flex items-center justify-center transition-all active:scale-90"
-              style={{
-                borderColor:
-                  telemetry.focusStatus === 'focused'
-                    ? '#22C55E'
-                    : telemetry.focusStatus === 'focusing'
-                      ? '#F59E0B'
-                      : telemetry.focusStatus === 'failed'
-                        ? '#EF4444'
-                        : 'rgba(255,255,255,0.45)',
-                color:
-                  telemetry.focusStatus === 'focused'
-                    ? '#22C55E'
-                    : telemetry.focusStatus === 'focusing'
-                      ? '#F59E0B'
-                      : telemetry.focusStatus === 'failed'
-                        ? '#EF4444'
-                        : '#ffffff',
-              }}
-            >
-              <Focus className="w-5 h-5" aria-hidden="true" />
-            </button>
+            {canRefocus && (
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onTriggerRefocus();
+                }}
+                data-testid="clean-af-button"
+                aria-label="Erneut fokussieren (Auslöser antippen)"
+                title="Erneut fokussieren"
+                className="w-11 h-11 rounded-full bg-black/55 backdrop-blur-md border-2 flex items-center justify-center transition-all active:scale-90"
+                style={{
+                  borderColor:
+                    telemetry.focusStatus === 'focused'
+                      ? '#22C55E'
+                      : telemetry.focusStatus === 'focusing'
+                        ? '#F59E0B'
+                        : telemetry.focusStatus === 'failed'
+                          ? '#EF4444'
+                          : 'rgba(255,255,255,0.45)',
+                  color:
+                    telemetry.focusStatus === 'focused'
+                      ? '#22C55E'
+                      : telemetry.focusStatus === 'focusing'
+                        ? '#F59E0B'
+                        : telemetry.focusStatus === 'failed'
+                          ? '#EF4444'
+                          : '#ffffff',
+                }}
+              >
+                <Focus className="w-5 h-5" aria-hidden="true" />
+              </button>
+            )}
 
             <button
               type="button"

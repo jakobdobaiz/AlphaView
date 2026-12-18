@@ -16,10 +16,11 @@ jobs:
         with:
           node-version: '22'
 
-      - name: Web-Abhängigkeiten installieren & AlphaView Frontend bauen
-        run: |
-          npm install --no-audit --no-fund
-          npm run build
+      - name: Web-Abhängigkeiten installieren
+        run: npm install --legacy-peer-deps --no-audit --no-fund
+
+      - name: AlphaView Frontend bauen
+        run: npm run build
 
       - name: Frontend-Dateien & App-Icon für Windows-App kopieren
         shell: pwsh
@@ -33,7 +34,7 @@ jobs:
 
       - name: Electron & Windows-Builder installieren
         working-directory: desktop
-        run: npm install --no-audit --no-fund
+        run: npm install --legacy-peer-deps --no-audit --no-fund
 
       - name: AlphaView Windows-EXE bauen (Surface Pro 12 ARM64 & Standard x64)
         working-directory: desktop

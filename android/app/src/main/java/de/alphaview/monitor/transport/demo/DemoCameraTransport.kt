@@ -55,6 +55,7 @@ class DemoCameraTransport(
             latencyMs = 12,
             batteryPercent = 84,
             cameraModeLabel = "M",
+            meteringSupported = true,
             supportsFocusPull = true,
         )
     )

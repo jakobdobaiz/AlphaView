@@ -5,26 +5,41 @@ import { PWAInstallButton } from './PWAInstallButton';
 
 interface TopStatusBarProps {
   telemetry: CameraTelemetry;
+  effectiveShootMode: 'still' | 'movie';
+  shootModeOverridden: boolean;
   cameraDeviceName: string;
   exposureOpen: boolean;
   onToggleExposure: () => void;
   onOpenQuickConnect: () => void;
+  onOpenModeSettings?: () => void;
   onOpenAndroidExport?: () => void;
   onDownloadAndroidZip?: () => void;
 }
 
 export function TopStatusBar({
   telemetry,
+  effectiveShootMode,
+  shootModeOverridden,
   cameraDeviceName,
   exposureOpen,
   onToggleExposure,
   onOpenQuickConnect,
+  onOpenModeSettings,
   onOpenAndroidExport,
   onDownloadAndroidZip,
 }: TopStatusBarProps) {
   const recState = telemetry.recordingState;
   const isConfirmedRec = recState === 'recording';
-  const isVideo = telemetry.shootMode === 'movie' || recState !== 'idle';
+  const isVideo = effectiveShootMode === 'movie' || recState !== 'idle';
+  const modeBadgeLabel =
+    shootModeOverridden && effectiveShootMode === 'movie'
+      ? 'Video'
+      : shootModeOverridden &&
+          effectiveShootMode === 'still' &&
+          (telemetry.cameraModeLabel.toUpperCase() === 'VIDEO' ||
+            telemetry.cameraModeLabel.toUpperCase() === 'MOVIE')
+        ? 'Foto'
+        : telemetry.cameraModeLabel;
   const bars = telemetry.connected ? telemetry.wifiSignalBars : 0;
   const barColor = !telemetry.connected
     ? 'rgba(217, 48, 37, 0.65)'
@@ -68,9 +83,12 @@ export function TopStatusBar({
     >
       {/* Left: Auto-Detected Camera Mode + Ultra-Subtle Signal Strength & Latency */}
       <div className="flex items-center gap-1.5 sm:gap-2.5 shrink-0 min-w-0">
-        <div
+        <button
+          type="button"
+          onClick={onOpenModeSettings ?? onOpenQuickConnect}
           data-testid="detected-camera-mode"
-          aria-label={`Erkannter Kameramodus: ${telemetry.cameraModeLabel}`}
+          data-shoot-mode={effectiveShootMode}
+          aria-label={`Kameramodus: ${modeBadgeLabel} (tippen zum Ändern)`}
           className="flex items-center gap-1.5 h-7 px-2 rounded-lg border shrink-0 whitespace-nowrap transition-colors"
           style={{
             backgroundColor: modeBg,
@@ -92,9 +110,9 @@ export function TopStatusBar({
             />
           )}
           <span className="font-telemetry text-[11px] font-bold tracking-tight">
-            {telemetry.cameraModeLabel}
+            {modeBadgeLabel}
           </span>
-        </div>
+        </button>
 
         {/* Very subtle Wi-Fi signal strength (4 bars) & real-time latency */}
         <button

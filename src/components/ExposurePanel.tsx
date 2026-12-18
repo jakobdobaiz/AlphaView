@@ -1,3 +1,4 @@
+import { useEffect } from 'react';
 import { ChevronLeft, ChevronRight, Info, X } from 'lucide-react';
 import { isExposureParamAutoControlled, stepCandidateValue } from '../core/monitorMath';
 import type { CameraTelemetry, ExposureParam } from '../core/types';
@@ -25,25 +26,77 @@ export function ExposurePanel({
   onSetValue,
   onClose,
 }: ExposurePanelProps) {
+  const wifiStrict = telemetry.transportKind === 'wifi' && telemetry.wifiCapabilitiesKnown;
+
+  const allColumns: Array<{
+    id: ExposureParam;
+    label: string;
+    display: string;
+    writable: boolean;
+  }> = [
+    {
+      id: 'shutter',
+      label: 'Zeit',
+      display: telemetry.shutterSpeed,
+      writable: !wifiStrict || (telemetry.canSetShutter && telemetry.shutterCandidates.length > 0),
+    },
+    {
+      id: 'aperture',
+      label: 'Blende',
+      display: `F${telemetry.fNumber}`,
+      writable: !wifiStrict || (telemetry.canSetAperture && telemetry.apertureCandidates.length > 0),
+    },
+    {
+      id: 'iso',
+      label: 'ISO',
+      display: telemetry.iso,
+      writable: !wifiStrict || (telemetry.canSetIso && telemetry.isoCandidates.length > 0),
+    },
+    {
+      id: 'ev',
+      label: 'EV',
+      display: `${telemetry.ev}`,
+      writable: !wifiStrict || (telemetry.canSetEv && telemetry.evCandidates.length > 0),
+    },
+  ];
+
+  const columns = allColumns.filter((c) => c.writable);
+  const activeParam: ExposureParam | null = columns.some((c) => c.id === selectedParam)
+    ? selectedParam
+    : (columns[0]?.id ?? null);
+
+  useEffect(() => {
+    if (activeParam && activeParam !== selectedParam) {
+      onSelectParam(activeParam);
+    }
+  }, [activeParam, selectedParam, onSelectParam]);
+
   const candidates =
-    selectedParam === 'shutter'
+    activeParam === 'shutter'
       ? telemetry.shutterCandidates
-      : selectedParam === 'aperture'
+      : activeParam === 'aperture'
         ? telemetry.apertureCandidates
-        : selectedParam === 'iso'
+        : activeParam === 'iso'
           ? telemetry.isoCandidates
-          : telemetry.evCandidates;
+          : activeParam === 'ev'
+            ? telemetry.evCandidates
+            : [];
 
   const currentValue =
-    selectedParam === 'shutter'
+    activeParam === 'shutter'
       ? telemetry.shutterSpeed
-      : selectedParam === 'aperture'
+      : activeParam === 'aperture'
         ? telemetry.fNumber
-        : selectedParam === 'iso'
+        : activeParam === 'iso'
           ? telemetry.iso
-          : telemetry.ev;
+          : activeParam === 'ev'
+            ? telemetry.ev
+            : '';
 
-  const autoInfo = isExposureParamAutoControlled(telemetry.exposureMode, selectedParam);
+  const autoInfo =
+    activeParam && !wifiStrict
+      ? isExposureParamAutoControlled(telemetry.exposureMode, activeParam)
+      : { auto: false, reason: null };
 
   const formatCandidateLabel = (param: ExposureParam, val: string): string => {
     if (param === 'aperture') return `F${val}`;
@@ -52,19 +105,12 @@ export function ExposurePanel({
   };
 
   const handleStep = (delta: -1 | 1) => {
-    if (autoInfo.auto) return;
+    if (!activeParam || autoInfo.auto) return;
     const next = stepCandidateValue(candidates, currentValue, delta);
     if (next !== currentValue) {
-      onSetValue(selectedParam, next);
+      onSetValue(activeParam, next);
     }
   };
-
-  const columns: Array<{ id: ExposureParam; label: string; display: string }> = [
-    { id: 'shutter', label: 'Zeit', display: telemetry.shutterSpeed },
-    { id: 'aperture', label: 'Blende', display: `F${telemetry.fNumber}` },
-    { id: 'iso', label: 'ISO', display: telemetry.iso },
-    { id: 'ev', label: 'EV', display: `${telemetry.ev}` },
-  ];
 
   return (
     <section
@@ -108,36 +154,7 @@ export function ExposurePanel({
         </button>
       </div>
 
-      {/* 4-Column Exposure Parameter Bar: Zeit | Blende | ISO | EV */}
-      <div className="grid grid-cols-4 gap-1.5" role="tablist" aria-label="Belichtungsparameter">
-        {columns.map((col) => {
-          const active = selectedParam === col.id;
-          const isAuto = isExposureParamAutoControlled(telemetry.exposureMode, col.id).auto;
-          return (
-            <button
-              key={col.id}
-              type="button"
-              role="tab"
-              aria-selected={active}
-              data-testid={`exp-tab-${col.id}`}
-              onClick={() => onSelectParam(col.id)}
-              className="min-h-[48px] px-2 py-1.5 rounded-xl border flex flex-col items-center justify-center transition-colors whitespace-nowrap"
-              style={{
-                backgroundColor: active ? 'var(--av-accent-soft)' : 'var(--av-surface)',
-                borderColor: active ? 'var(--av-accent)' : 'var(--av-border)',
-                color: active ? 'var(--av-accent)' : 'var(--av-text)',
-              }}
-            >
-              <span className="text-[10.5px] font-medium opacity-80">
-                {col.label} {isAuto ? '(Auto)' : ''}
-              </span>
-              <span className="font-telemetry text-sm font-bold">{col.display}</span>
-            </button>
-          );
-        })}
-      </div>
-
-      {autoInfo.auto ? (
+      {!activeParam ? (
         <div
           data-testid="exposure-auto-info"
           className="flex items-center gap-2 px-3 py-2.5 rounded-xl border text-xs"
@@ -149,49 +166,102 @@ export function ExposurePanel({
         >
           <Info className="w-4 h-4 shrink-0" style={{ color: 'var(--av-accent)' }} aria-hidden="true" />
           <span className="leading-snug">
-            Im Kameramodus {telemetry.cameraModeLabel} regelt die ILCE-6600 {PARAM_LABELS[selectedParam]} automatisch.
+            Im Modus {telemetry.cameraModeLabel} steuert die ILCE-6600 die Belichtung automatisch.
           </span>
         </div>
       ) : (
-        <div className="flex items-center gap-2">
-          <button
-            type="button"
-            onClick={() => handleStep(-1)}
-            data-testid="exp-step-prev"
-            aria-label="Vorheriger Wert"
-            className="min-h-[58px] min-w-[46px] rounded-xl border flex items-center justify-center shrink-0 transition-colors"
-            style={{
-              backgroundColor: 'var(--av-surface)',
-              borderColor: 'var(--av-border)',
-              color: 'var(--av-text)',
-            }}
+        <>
+          {/* Writable Exposure Parameter Bar */}
+          <div
+            className="grid gap-1.5"
+            style={{ gridTemplateColumns: `repeat(${columns.length}, minmax(0, 1fr))` }}
+            role="tablist"
+            aria-label="Belichtungsparameter"
           >
-            <ChevronLeft className="w-5 h-5" aria-hidden="true" />
-          </button>
+            {columns.map((col) => {
+              const active = activeParam === col.id;
+              const isAuto = !wifiStrict && isExposureParamAutoControlled(telemetry.exposureMode, col.id).auto;
+              return (
+                <button
+                  key={col.id}
+                  type="button"
+                  role="tab"
+                  aria-selected={active}
+                  data-testid={`exp-tab-${col.id}`}
+                  onClick={() => onSelectParam(col.id)}
+                  className="min-h-[48px] px-2 py-1.5 rounded-xl border flex flex-col items-center justify-center transition-colors whitespace-nowrap"
+                  style={{
+                    backgroundColor: active ? 'var(--av-accent-soft)' : 'var(--av-surface)',
+                    borderColor: active ? 'var(--av-accent)' : 'var(--av-border)',
+                    color: active ? 'var(--av-accent)' : 'var(--av-text)',
+                  }}
+                >
+                  <span className="text-[10.5px] font-medium opacity-80">
+                    {col.label} {isAuto ? '(Auto)' : ''}
+                  </span>
+                  <span className="font-telemetry text-sm font-bold">{col.display}</span>
+                </button>
+              );
+            })}
+          </div>
 
-          <RotaryDial
-            label={PARAM_LABELS[selectedParam]}
-            candidates={candidates}
-            currentValue={currentValue}
-            formatValue={(val) => formatCandidateLabel(selectedParam, val)}
-            onChangeValue={(val) => onSetValue(selectedParam, val)}
-          />
+          {autoInfo.auto || candidates.length === 0 ? (
+            <div
+              data-testid="exposure-auto-info"
+              className="flex items-center gap-2 px-3 py-2.5 rounded-xl border text-xs"
+              style={{
+                backgroundColor: 'var(--av-surface)',
+                borderColor: 'var(--av-border)',
+                color: 'var(--av-text-muted)',
+              }}
+            >
+              <Info className="w-4 h-4 shrink-0" style={{ color: 'var(--av-accent)' }} aria-hidden="true" />
+              <span className="leading-snug">
+                Im Kameramodus {telemetry.cameraModeLabel} regelt die ILCE-6600 {PARAM_LABELS[activeParam]} automatisch.
+              </span>
+            </div>
+          ) : (
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => handleStep(-1)}
+                data-testid="exp-step-prev"
+                aria-label="Vorheriger Wert"
+                className="min-h-[58px] min-w-[46px] rounded-xl border flex items-center justify-center shrink-0 transition-colors"
+                style={{
+                  backgroundColor: 'var(--av-surface)',
+                  borderColor: 'var(--av-border)',
+                  color: 'var(--av-text)',
+                }}
+              >
+                <ChevronLeft className="w-5 h-5" aria-hidden="true" />
+              </button>
 
-          <button
-            type="button"
-            onClick={() => handleStep(1)}
-            data-testid="exp-step-next"
-            aria-label="Nächster Wert"
-            className="min-h-[58px] min-w-[46px] rounded-xl border flex items-center justify-center shrink-0 transition-colors"
-            style={{
-              backgroundColor: 'var(--av-surface)',
-              borderColor: 'var(--av-border)',
-              color: 'var(--av-text)',
-            }}
-          >
-            <ChevronRight className="w-5 h-5" aria-hidden="true" />
-          </button>
-        </div>
+              <RotaryDial
+                label={PARAM_LABELS[activeParam]}
+                candidates={candidates}
+                currentValue={currentValue}
+                formatValue={(val) => formatCandidateLabel(activeParam, val)}
+                onChangeValue={(val) => onSetValue(activeParam, val)}
+              />
+
+              <button
+                type="button"
+                onClick={() => handleStep(1)}
+                data-testid="exp-step-next"
+                aria-label="Nächster Wert"
+                className="min-h-[58px] min-w-[46px] rounded-xl border flex items-center justify-center shrink-0 transition-colors"
+                style={{
+                  backgroundColor: 'var(--av-surface)',
+                  borderColor: 'var(--av-border)',
+                  color: 'var(--av-text)',
+                }}
+              >
+                <ChevronRight className="w-5 h-5" aria-hidden="true" />
+              </button>
+            </div>
+          )}
+        </>
       )}
     </section>
   );

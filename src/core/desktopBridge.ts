@@ -98,11 +98,12 @@ export async function callSonyRpcViaDesktop(
   params: unknown[] = [],
   id = 1,
   timeoutMs = 4500,
+  version = '1.0',
 ): Promise<DesktopRpcResponse> {
   const resp = await fetch('/api/desktop/sony/rpc', {
     method: 'POST',
     headers: BRIDGE_HEADERS,
-    body: JSON.stringify({ endpointUrl, method, params, id, version: '1.0', timeoutMs }),
+    body: JSON.stringify({ endpointUrl, method, params, id, version, timeoutMs }),
   });
   return (await resp.json()) as DesktopRpcResponse;
 }

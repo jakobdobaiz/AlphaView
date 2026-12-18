@@ -53,6 +53,7 @@ import de.alphaview.monitor.model.PeakingColor
 import de.alphaview.monitor.model.PeakingSensitivity
 import de.alphaview.monitor.model.PostviewTransferQuality
 import de.alphaview.monitor.model.RailSide
+import de.alphaview.monitor.model.ShootModeOverride
 import de.alphaview.monitor.model.TransportMode
 import de.alphaview.monitor.model.UserSettings
 import de.alphaview.monitor.model.ZebraLevel
@@ -67,6 +68,7 @@ fun ConnectAndSettingsDialog(
     exportingPdf: Boolean,
     onQuickConnectWifi: (ssid: String, password: String, ip: String) -> Unit,
     onSelectTransport: (TransportMode) -> Unit,
+    onSelectShootModeOverride: (ShootModeOverride) -> Unit,
     onSelectTheme: (AlphaViewThemeMode) -> Unit,
     onSelectRailSide: (RailSide) -> Unit,
     onSelectPeakingColor: (PeakingColor) -> Unit,
@@ -170,6 +172,26 @@ fun ConnectAndSettingsDialog(
                             label = mode.label,
                             selected = settings.transportMode == mode,
                             onClick = { onSelectTransport(mode) },
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                }
+
+                Spacer(Modifier.size(2.dp))
+                Text(
+                    text = "Aufnahmemodus · Erkannt: ${cameraState.shootMode.label} (${cameraState.cameraModeLabel})",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    ShootModeOverride.entries.forEach { override ->
+                        ChoiceChipButton(
+                            label = override.label,
+                            selected = settings.shootModeOverride == override,
+                            onClick = { onSelectShootModeOverride(override) },
                             modifier = Modifier.weight(1f),
                         )
                     }

@@ -24,6 +24,8 @@ export type ActiveToolPanel = 'none' | 'exposure' | 'camera' | 'focus' | 'loupe'
 interface ControlRailProps {
   telemetry: CameraTelemetry;
   settings: AlphaViewSettings;
+  isVideoPrimary: boolean;
+  canRefocus: boolean;
   activePanel: ActiveToolPanel;
   photoCount: number;
   capturingPhoto: boolean;
@@ -44,6 +46,8 @@ interface ControlRailProps {
 export function ControlRail({
   telemetry,
   settings,
+  isVideoPrimary,
+  canRefocus,
   activePanel,
   photoCount,
   capturingPhoto,
@@ -63,7 +67,6 @@ export function ControlRail({
   const anyOverlayActive = Object.values(settings.overlays).some(Boolean);
   const borderClass = settings.railSide === 'left' ? 'md:border-r' : 'md:border-l';
   const recState = telemetry.recordingState;
-  const isVideoPrimary = telemetry.shootMode === 'movie' || recState !== 'idle';
   const recTransitioning = recState === 'starting' || recState === 'stopping';
 
   // Long-press handling on Grid icon: short tap toggles grid; long-press (420ms) opens OverlayPanel
@@ -215,28 +218,30 @@ export function ControlRail({
             <Aperture className="w-[18px] h-[18px]" aria-hidden="true" />
           </button>
 
-          <button
-            type="button"
-            disabled={!telemetry.connected}
-            onClick={onTriggerRefocus}
-            aria-label="Erneut fokussieren (Auslöser antippen)"
-            title="Erneut fokussieren (AF-On / Antippen)"
-            data-testid="rail-af-btn"
-            data-focus-status={telemetry.focusStatus}
-            className="relative h-[40px] rounded-xl border flex items-center justify-center transition-all duration-150 active:scale-95 disabled:opacity-45"
-            style={afTileStyle}
-          >
-            <Focus className="w-[18px] h-[18px]" aria-hidden="true" />
-            {afStatusColor && (
-              <span
-                className={`absolute top-1.5 right-1.5 w-1.5 h-1.5 rounded-full ${
-                  telemetry.focusStatus === 'focusing' ? 'animate-pulse' : ''
-                }`}
-                style={{ backgroundColor: afStatusColor }}
-                aria-hidden="true"
-              />
-            )}
-          </button>
+          {canRefocus && (
+            <button
+              type="button"
+              disabled={!telemetry.connected}
+              onClick={onTriggerRefocus}
+              aria-label="Erneut fokussieren (Auslöser antippen)"
+              title="Erneut fokussieren (AF-On / Antippen)"
+              data-testid="rail-af-btn"
+              data-focus-status={telemetry.focusStatus}
+              className="relative h-[40px] rounded-xl border flex items-center justify-center transition-all duration-150 active:scale-95 disabled:opacity-45"
+              style={afTileStyle}
+            >
+              <Focus className="w-[18px] h-[18px]" aria-hidden="true" />
+              {afStatusColor && (
+                <span
+                  className={`absolute top-1.5 right-1.5 w-1.5 h-1.5 rounded-full ${
+                    telemetry.focusStatus === 'focusing' ? 'animate-pulse' : ''
+                  }`}
+                  style={{ backgroundColor: afStatusColor }}
+                  aria-hidden="true"
+                />
+              )}
+            </button>
+          )}
 
           <button
             type="button"
@@ -475,8 +480,14 @@ export function ControlRail({
           </button>
         </div>
 
-        {/* Row 2: Symmetrical 7-Item Camera Bar (Belichtung, Kamera, AF | Shutter | Galerie, UI aus, Setup) */}
-        <div className="grid grid-cols-[1fr_1fr_1fr_auto_1fr_1fr_1fr] items-center gap-1.5">
+        {/* Row 2: Symmetrical Camera Bar */}
+        <div
+          className={`grid items-center gap-1.5 ${
+            canRefocus
+              ? 'grid-cols-[1fr_1fr_1fr_auto_1fr_1fr_1fr]'
+              : 'grid-cols-[1fr_1fr_auto_1fr_1fr_1fr]'
+          }`}
+        >
           <button
             type="button"
             onClick={() => onSelectPanel(activePanel === 'exposure' ? 'none' : 'exposure')}
@@ -501,27 +512,29 @@ export function ControlRail({
             <Aperture className="w-[19px] h-[19px]" aria-hidden="true" />
           </button>
 
-          <button
-            type="button"
-            disabled={!telemetry.connected}
-            onClick={onTriggerRefocus}
-            aria-label="Erneut fokussieren (Auslöser antippen)"
-            data-testid="portrait-af-btn"
-            data-focus-status={telemetry.focusStatus}
-            className="relative h-[48px] rounded-xl border flex items-center justify-center transition-all duration-150 active:scale-95 disabled:opacity-45"
-            style={afTileStyle}
-          >
-            <Focus className="w-[19px] h-[19px]" aria-hidden="true" />
-            {afStatusColor && (
-              <span
-                className={`absolute top-1.5 right-1.5 w-1.5 h-1.5 rounded-full ${
-                  telemetry.focusStatus === 'focusing' ? 'animate-pulse' : ''
-                }`}
-                style={{ backgroundColor: afStatusColor }}
-                aria-hidden="true"
-              />
-            )}
-          </button>
+          {canRefocus && (
+            <button
+              type="button"
+              disabled={!telemetry.connected}
+              onClick={onTriggerRefocus}
+              aria-label="Erneut fokussieren (Auslöser antippen)"
+              data-testid="portrait-af-btn"
+              data-focus-status={telemetry.focusStatus}
+              className="relative h-[48px] rounded-xl border flex items-center justify-center transition-all duration-150 active:scale-95 disabled:opacity-45"
+              style={afTileStyle}
+            >
+              <Focus className="w-[19px] h-[19px]" aria-hidden="true" />
+              {afStatusColor && (
+                <span
+                  className={`absolute top-1.5 right-1.5 w-1.5 h-1.5 rounded-full ${
+                    telemetry.focusStatus === 'focusing' ? 'animate-pulse' : ''
+                  }`}
+                  style={{ backgroundColor: afStatusColor }}
+                  aria-hidden="true"
+                />
+              )}
+            </button>
+          )}
 
           {renderPrimaryShutter('portrait-primary-shutter', 'w-[56px] h-[56px]')}
 

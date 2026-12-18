@@ -8,6 +8,8 @@ export type RailSide = 'right' | 'left';
 
 export type TransportMode = 'auto' | 'wifi' | 'usb' | 'demo';
 
+export type ShootModeOverride = 'auto' | 'still' | 'movie';
+
 export type ActiveTransportKind = 'wifi' | 'usb' | 'demo' | 'disconnected';
 
 export type ExposureMode = 'M' | 'A' | 'S' | 'P';
@@ -123,6 +125,17 @@ export interface CameraTelemetry {
   selfTimerCandidates: number[];
   meteringMode: MeteringMode;
   meteringSupported: boolean;
+  wifiCapabilitiesKnown: boolean;
+  canSetFocusMode: boolean;
+  canSetWhiteBalance: boolean;
+  canSetDriveMode: boolean;
+  canSetSelfTimer: boolean;
+  canHalfPress: boolean;
+  canTouchAf: boolean;
+  canSetShutter: boolean;
+  canSetAperture: boolean;
+  canSetIso: boolean;
+  canSetEv: boolean;
   focusPlane: number; // 0.0 (near) .. 1.0 (infinity)
   halfPressActive: boolean;
   zoomRatio: number; // 1.0 .. 4.0
@@ -183,6 +196,7 @@ export interface AlphaViewSettings {
   theme: AlphaViewTheme;
   railSide: RailSide;
   transportMode: TransportMode;
+  shootModeOverride: ShootModeOverride;
   cameraDeviceName: string;
   wifiSsid: string;
   wifiPassword: string;
@@ -208,6 +222,7 @@ export const DEFAULT_SETTINGS: AlphaViewSettings = {
   theme: 'pure-white',
   railSide: 'right',
   transportMode: 'auto',
+  shootModeOverride: 'auto',
   cameraDeviceName: 'ILCE-6600',
   wifiSsid: 'DIRECT-3KE1:ILCE-6600',
   wifiPassword: '5nwSWMXQw',

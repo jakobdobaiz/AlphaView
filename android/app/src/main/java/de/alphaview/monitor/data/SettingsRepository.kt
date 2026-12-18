@@ -13,6 +13,7 @@ import de.alphaview.monitor.model.PeakingColor
 import de.alphaview.monitor.model.PeakingSensitivity
 import de.alphaview.monitor.model.PostviewTransferQuality
 import de.alphaview.monitor.model.RailSide
+import de.alphaview.monitor.model.ShootModeOverride
 import de.alphaview.monitor.model.TransportMode
 import de.alphaview.monitor.model.UserSettings
 import de.alphaview.monitor.model.ZebraLevel
@@ -27,6 +28,7 @@ class SettingsRepository(private val context: Context) {
         val THEME = stringPreferencesKey("theme")
         val RAIL_SIDE = stringPreferencesKey("rail_side")
         val TRANSPORT_MODE = stringPreferencesKey("transport_mode")
+        val SHOOT_MODE_OVERRIDE = stringPreferencesKey("shoot_mode_override")
         val CAMERA_DEVICE_NAME = stringPreferencesKey("camera_device_name")
         val WIFI_SSID = stringPreferencesKey("wifi_ssid")
         val WIFI_PASSWORD = stringPreferencesKey("wifi_password")
@@ -65,6 +67,8 @@ class SettingsRepository(private val context: Context) {
                 ?: RailSide.RIGHT,
             transportMode = p[Keys.TRANSPORT_MODE]?.let { runCatching { TransportMode.valueOf(it) }.getOrNull() }
                 ?: TransportMode.AUTO,
+            shootModeOverride = p[Keys.SHOOT_MODE_OVERRIDE]?.let { runCatching { ShootModeOverride.valueOf(it) }.getOrNull() }
+                ?: ShootModeOverride.AUTO,
             cameraDeviceName = p[Keys.CAMERA_DEVICE_NAME] ?: "ILCE-6600",
             wifiSsid = p[Keys.WIFI_SSID] ?: "DIRECT-3KE1:ILCE-6600",
             wifiPassword = p[Keys.WIFI_PASSWORD] ?: "5nwSWMXQw",
@@ -109,6 +113,7 @@ class SettingsRepository(private val context: Context) {
             p[Keys.THEME] = next.theme.name
             p[Keys.RAIL_SIDE] = next.railSide.name
             p[Keys.TRANSPORT_MODE] = next.transportMode.name
+            p[Keys.SHOOT_MODE_OVERRIDE] = next.shootModeOverride.name
             p[Keys.CAMERA_DEVICE_NAME] = next.cameraDeviceName
             p[Keys.WIFI_SSID] = next.wifiSsid
             p[Keys.WIFI_PASSWORD] = next.wifiPassword

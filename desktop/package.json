@@ -12,8 +12,8 @@
     "dist:win:all": "electron-builder --win portable --arm64 --x64"
   },
   "devDependencies": {
-    "electron": "^35.2.0",
-    "electron-builder": "^26.0.12"
+    "electron": "^35.0.0",
+    "electron-builder": "^26.0.0"
   },
   "build": {
     "appId": "de.alphaview.monitor.desktop",
@@ -38,6 +38,7 @@
     "asar": true,
     "win": {
       "icon": "assets/icon.png",
+      "signAndEditExecutable": false,
       "target": [
         {
           "target": "portable",

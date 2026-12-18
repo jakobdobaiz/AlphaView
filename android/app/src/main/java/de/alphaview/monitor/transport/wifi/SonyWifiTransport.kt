@@ -119,6 +119,8 @@ class SonyWifiTransport(
     private var lastCameraStatus: String = "IDLE"
     @Volatile
     private var availableApis: Set<String> = emptySet()
+    @Volatile
+    private var eventApiVersion: String = "1.0"
     private val lastFrameMs = AtomicLong(0L)
     private val pauseEventPollingUntilMs = AtomicLong(0L)
     private val shutterInFlight = AtomicBoolean(false)
@@ -198,23 +200,32 @@ class SonyWifiTransport(
         endpointUrl = discovered
         onLog(LogTag.WLAN, "Kamera-Endpunkt erkannt: $endpointUrl", false)
 
-        val apiList = callRpc("getAvailableApiList")?.optJSONArray(0)
-        val parsedApis = buildSet {
-            if (apiList != null) {
-                for (i in 0 until apiList.length()) add(apiList.optString(i))
-            }
-        }
-        availableApis = parsedApis
+        val parsedApis = refreshAvailableApisInternal()
         if ("startRecMode" in parsedApis) {
             callRpc("startRecMode")
+            refreshAvailableApisInternal()
         }
-        callRpc("setPostviewImageSize", JSONArray().put(postviewQuality.sonyValue))
+        val activeApis = availableApis
+        if ("setPostviewImageSize" in activeApis || activeApis.isEmpty()) {
+            callRpc("setPostviewImageSize", JSONArray().put(postviewQuality.sonyValue))
+        }
         // Kamera-Fokusrahmen & Gesichtserkennung (Payload Type 0x02) im LiveView-Stream aktivieren!
-        if ("setLiveviewFrameInfo" in parsedApis || parsedApis.isEmpty()) {
+        if ("setLiveviewFrameInfo" in activeApis || activeApis.isEmpty()) {
             callRpc("setLiveviewFrameInfo", JSONArray().put(JSONObject().put("frameInfo", true)))
         }
+
+        // Initialen Aufnahmemodus (Foto vs. Video) und Wahlradmodus explizit auslesen
+        val initialShootStr = if ("getShootMode" in activeApis || activeApis.isEmpty()) {
+            callRpc("getShootMode")?.optString(0).orEmpty().lowercase()
+        } else ""
+        val initialExpStr = if ("getExposureMode" in activeApis || activeApis.isEmpty()) {
+            callRpc("getExposureMode")?.optString(0).orEmpty()
+        } else ""
+
         // Verfügbare Weißabgleich-Modi einmalig abfragen
-        val wbResp = callRpc("getAvailableWhiteBalance")
+        val wbResp = if ("getAvailableWhiteBalance" in activeApis || activeApis.isEmpty()) {
+            callRpc("getAvailableWhiteBalance")
+        } else null
         val initialWb = wbResp?.optJSONObject(0)?.optString("whiteBalanceMode").orEmpty()
         val initialWbCandidates = buildList {
             val arr = wbResp?.optJSONArray(1)
@@ -228,17 +239,61 @@ class SonyWifiTransport(
 
         val (bars, rssi) = wifiBinder.readWifiSignal()
         val liveUrl = requestLiveViewUrl()
-        _state.value = _state.value.copy(
-            connected = true,
-            statusText = "WLAN aktiv ($resolvedIp)",
-            wifiSignalBars = bars.coerceAtLeast(1),
-            wifiRssiDbm = rssi,
-            latencyMs = if (smoothedLatencyMs > 0f) smoothedLatencyMs.roundToInt() else null,
-            supportsFocusPull = false,
-            shootModeSupported = "setShootMode" in parsedApis || parsedApis.isEmpty(),
-            meteringSupported = "setExposureMeteringMode" in parsedApis || "setMeteringMode" in parsedApis,
-            whiteBalance = initialWb.ifBlank { _state.value.whiteBalance },
-            whiteBalanceCandidates = if (initialWbCandidates.isNotEmpty()) initialWbCandidates else _state.value.whiteBalanceCandidates,
+        var initState = applyAvailableApis(
+            base = _state.value.copy(
+                connected = true,
+                statusText = "WLAN aktiv ($resolvedIp)",
+                wifiSignalBars = bars.coerceAtLeast(1),
+                wifiRssiDbm = rssi,
+                latencyMs = if (smoothedLatencyMs > 0f) smoothedLatencyMs.roundToInt() else null,
+                supportsFocusPull = false,
+                whiteBalance = initialWb.ifBlank { _state.value.whiteBalance },
+                whiteBalanceCandidates = if (initialWbCandidates.isNotEmpty()) initialWbCandidates else _state.value.whiteBalanceCandidates,
+            ),
+            apis = activeApis,
+            explicitShootMode = null,
+        )
+        if (initialShootStr.contains("movie") || initialShootStr.contains("video")) {
+            initState = initState.copy(shootMode = ShootMode.MOVIE, cameraModeLabel = "Video")
+        } else if (initialShootStr == "still" || initialShootStr.contains("interval")) {
+            initState = initState.copy(shootMode = ShootMode.STILL)
+        }
+        if (initialExpStr.isNotBlank()) {
+            val (mappedEnum, displayLabel) = mapSonyExposureMode(initialExpStr)
+            val expIsMovie = initialExpStr.lowercase().let { it.contains("movie") || it.contains("s&q") || it.contains("slow") }
+            val resolvedShoot = when {
+                initialShootStr.contains("movie") || initialShootStr.contains("video") || expIsMovie -> ShootMode.MOVIE
+                initialShootStr == "still" || initialShootStr.contains("interval") -> ShootMode.STILL
+                else -> ShootMode.STILL
+            }
+            initState = initState.copy(
+                exposureMode = mappedEnum,
+                shootMode = resolvedShoot,
+                cameraModeLabel = if (resolvedShoot == ShootMode.MOVIE && displayLabel != "S&Q") "Video" else displayLabel,
+            )
+        }
+        _state.value = initState
+
+        // Beste getEvent-Version aushandeln (1.3 -> 1.2 -> 1.1 -> 1.0) für zuverlässigen Fokusstatus, Modus & Akku!
+        negotiateEventApiVersion(bars, rssi)
+
+        val writableSummary = buildList {
+            val s = _state.value
+            if (s.canSetShutter) add("Zeit")
+            if (s.canSetAperture) add("Blende")
+            if (s.canSetIso) add("ISO")
+            if (s.canSetEv) add("EV")
+            if (s.canSetFocusMode) add("Fokus")
+            if (s.canSetWhiteBalance) add("WB")
+            if (s.canSetDriveMode) add("Antrieb")
+            if (s.canSetSelfTimer) add("Timer")
+            if (s.canHalfPress) add("AF-HalfPress")
+            if (s.canTouchAf) add("TouchAF")
+        }.joinToString(", ")
+        onLog(
+            LogTag.WLAN,
+            "Event-API v$eventApiVersion aktiv · Modus: ${_state.value.shootMode.label} (${_state.value.cameraModeLabel}) · WLAN-Steuerung: ${writableSummary.ifBlank { "Basis" }}",
+            false,
         )
 
         lastFrameMs.set(System.currentTimeMillis())
@@ -373,13 +428,14 @@ class SonyWifiTransport(
         params: JSONArray = JSONArray(),
         client: OkHttpClient = rpcClient,
         measureLatency: Boolean = false,
+        version: String = "1.0",
     ): JSONObject? = runCatching {
         val t0 = if (measureLatency) System.nanoTime() else 0L
         val payload = JSONObject()
             .put("method", method)
             .put("params", params)
             .put("id", rpcId.getAndIncrement())
-            .put("version", "1.0")
+            .put("version", version)
             .toString()
             .toRequestBody("application/json".toMediaType())
 
@@ -392,8 +448,90 @@ class SonyWifiTransport(
         }
     }.getOrNull()
 
-    private fun callRpc(method: String, params: JSONArray = JSONArray(), measureLatency: Boolean = false): JSONArray? {
-        return callRpcFull(method, params, rpcClient, measureLatency)?.optJSONArray("result")
+    private fun callRpc(
+        method: String,
+        params: JSONArray = JSONArray(),
+        measureLatency: Boolean = false,
+        version: String = "1.0",
+    ): JSONArray? {
+        return callRpcFull(method, params, rpcClient, measureLatency, version)?.optJSONArray("result")
+    }
+
+    private fun refreshAvailableApisInternal(client: OkHttpClient = rpcClient): Set<String> {
+        val apiList = callRpcFull("getAvailableApiList", JSONArray(), client)
+            ?.optJSONArray("result")
+            ?.optJSONArray(0)
+        if (apiList == null) return availableApis
+        val parsed = buildSet {
+            for (i in 0 until apiList.length()) {
+                val name = apiList.optString(i)
+                if (name.isNotBlank()) add(name)
+            }
+        }
+        if (parsed.isNotEmpty()) {
+            availableApis = parsed
+            _state.value = applyAvailableApis(_state.value, parsed, explicitShootMode = null)
+        }
+        return parsed
+    }
+
+    private fun negotiateEventApiVersion(signalBars: Int, rssiDbm: Int?) {
+        val versions = listOf("1.3", "1.2", "1.1", "1.0")
+        for (ver in versions) {
+            val resp = callRpcFull(
+                method = "getEvent",
+                params = JSONArray().put(false),
+                client = rpcClient,
+                measureLatency = true,
+                version = ver,
+            )
+            val resultArr = resp?.optJSONArray("result")
+            if (resp != null && !resp.has("error") && resultArr != null) {
+                eventApiVersion = ver
+                val lat = if (smoothedLatencyMs > 0f) smoothedLatencyMs.roundToInt() else _state.value.latencyMs
+                parseSonyEventArray(resultArr, signalBars, rssiDbm, lat)
+                return
+            }
+        }
+        eventApiVersion = "1.0"
+    }
+
+    private fun applyAvailableApis(
+        base: CameraState,
+        apis: Set<String>,
+        explicitShootMode: ShootMode?,
+    ): CameraState {
+        if (apis.isEmpty()) return base
+        val hasStillApi = "actTakePicture" in apis || "startContShooting" in apis
+        val hasMovieApi = "startMovieRec" in apis
+        val inferredShoot = when {
+            explicitShootMode != null -> explicitShootMode
+            hasMovieApi && !hasStillApi -> ShootMode.MOVIE
+            hasStillApi && !hasMovieApi -> ShootMode.STILL
+            else -> base.shootMode
+        }
+        val modeLabel = when {
+            inferredShoot == ShootMode.MOVIE && base.cameraModeLabel != "S&Q" -> "Video"
+            inferredShoot == ShootMode.STILL && base.cameraModeLabel == "Video" -> base.exposureMode.code
+            else -> base.cameraModeLabel
+        }
+        return base.copy(
+            shootMode = inferredShoot,
+            cameraModeLabel = modeLabel,
+            wifiCapabilitiesKnown = true,
+            shootModeSupported = "setShootMode" in apis,
+            meteringSupported = "setExposureMeteringMode" in apis || "setMeteringMode" in apis,
+            canSetFocusMode = "setFocusMode" in apis,
+            canSetWhiteBalance = "setWhiteBalance" in apis,
+            canSetDriveMode = "setContShootingMode" in apis,
+            canSetSelfTimer = "setSelfTimer" in apis,
+            canHalfPress = "actHalfPressShutter" in apis,
+            canTouchAf = "setTouchAFPosition" in apis,
+            canSetShutter = "setShutterSpeed" in apis,
+            canSetAperture = "setFNumber" in apis,
+            canSetIso = "setIsoSpeedRate" in apis,
+            canSetEv = "setExposureCompensation" in apis,
+        )
     }
 
     private fun startSelfHealingLiveView(initialUrl: String) {
@@ -516,7 +654,12 @@ class SonyWifiTransport(
                     delay(120L)
                     continue
                 }
-                val res = callRpc("getEvent", JSONArray().put(false), measureLatency = true)
+                val res = callRpc(
+                    method = "getEvent",
+                    params = JSONArray().put(false),
+                    measureLatency = true,
+                    version = eventApiVersion,
+                )
                 val (bars, rssi) = wifiBinder.readWifiSignal()
                 val lat = if (smoothedLatencyMs > 0f) smoothedLatencyMs.roundToInt() else _state.value.latencyMs
                 if (res != null) {
@@ -581,6 +724,8 @@ class SonyWifiTransport(
             wifiRssiDbm = rssiDbm,
             latencyMs = latencyMs,
         )
+        var explicitShootMode: ShootMode? = null
+        var latestRawExposureMode = ""
         for (i in 0 until events.length()) {
             val obj = events.optJSONObject(i) ?: continue
             when (obj.optString("type")) {
@@ -620,15 +765,22 @@ class SonyWifiTransport(
                 "exposureMode" -> {
                     val rawMode = obj.optString("currentExposureMode")
                     if (rawMode.isNotBlank()) {
+                        latestRawExposureMode = rawMode
                         val (mappedEnum, displayLabel) = mapSonyExposureMode(rawMode)
                         val lower = rawMode.lowercase()
+                        val isMovieExp = lower.contains("movie") || lower.contains("s&q") || lower.contains("slow")
                         val inferredShoot = when {
-                            lower.contains("movie") || lower.contains("s&q") || lower.contains("slow") -> ShootMode.MOVIE
-                            else -> cur.shootMode
+                            explicitShootMode != null -> explicitShootMode!!
+                            isMovieExp -> ShootMode.MOVIE
+                            else -> ShootMode.STILL
+                        }
+                        val resolvedLabel = when {
+                            inferredShoot == ShootMode.MOVIE && displayLabel != "S&Q" -> "Video"
+                            else -> displayLabel
                         }
                         cur = cur.copy(
                             exposureMode = mappedEnum,
-                            cameraModeLabel = displayLabel,
+                            cameraModeLabel = resolvedLabel,
                             shootMode = inferredShoot,
                         )
                     }
@@ -636,10 +788,19 @@ class SonyWifiTransport(
                 "shootMode" -> {
                     val sm = obj.optString("currentShootMode").lowercase()
                     if (sm.contains("movie") || sm.contains("video")) {
-                        val modeLabel = if (cur.cameraModeLabel == "S&Q") "S&Q" else cur.cameraModeLabel
+                        explicitShootMode = ShootMode.MOVIE
+                        val modeLabel = if (cur.cameraModeLabel == "S&Q") "S&Q" else "Video"
                         cur = cur.copy(shootMode = ShootMode.MOVIE, cameraModeLabel = modeLabel)
                     } else if (sm == "still" || sm.contains("interval")) {
-                        cur = cur.copy(shootMode = ShootMode.STILL)
+                        explicitShootMode = ShootMode.STILL
+                        val restoredLabel = if (latestRawExposureMode.isNotBlank()) {
+                            mapSonyExposureMode(latestRawExposureMode).second
+                        } else if (cur.cameraModeLabel == "Video") {
+                            cur.exposureMode.code
+                        } else {
+                            cur.cameraModeLabel
+                        }
+                        cur = cur.copy(shootMode = ShootMode.STILL, cameraModeLabel = restoredLabel)
                     }
                 }
                 "exposureCompensation" -> {
@@ -728,12 +889,15 @@ class SonyWifiTransport(
                     val names = obj.optJSONArray("names")
                     if (names != null) {
                         val updated = buildSet {
-                            for (j in 0 until names.length()) add(names.optString(j))
+                            for (j in 0 until names.length()) {
+                                val apiName = names.optString(j)
+                                if (apiName.isNotBlank()) add(apiName)
+                            }
                         }
-                        availableApis = updated
-                        cur = cur.copy(
-                            meteringSupported = "setExposureMeteringMode" in updated || "setMeteringMode" in updated,
-                        )
+                        if (updated.isNotEmpty()) {
+                            availableApis = updated
+                            cur = applyAvailableApis(cur, updated, explicitShootMode)
+                        }
                     }
                 }
                 "batteryInfo" -> {
@@ -1007,44 +1171,90 @@ class SonyWifiTransport(
 
     /**
      * Dedizierter AF-Auslöser ("Auslöser antippen"):
-     * Löst actHalfPressShutter aus, prüft focusStatus per getEvent bis scharf gestellt,
-     * und löst danach sauber wieder, damit der Auslöser niemals blockiert bleibt.
+     * Nutzt shutterInFlight-Sperre gegen Kollisionen mit dem Foto-Auslöser, löst actHalfPressShutter
+     * aus (oder Touch-AF-Fallback), pollt getEvent (v1.3/1.2) auf focusStatus und wartet nach
+     * cancelHalfPressShutter sauber ab, damit direktes anschließendes Auslösen sofort klappt!
      */
     override suspend fun triggerRefocus(): Boolean = withContext(Dispatchers.IO) {
-        if (shutterInFlight.get()) return@withContext false
-        pauseEventPollingUntilMs.set(System.currentTimeMillis() + 1400L)
-        _state.value = _state.value.copy(
-            halfPressActive = true,
-            focusStatus = FocusLockStatus.FOCUSING,
-        )
+        if (!shutterInFlight.compareAndSet(false, true)) return@withContext false
+        pauseEventPollingUntilMs.set(System.currentTimeMillis() + 1800L)
+        var halfPressHeld = false
         var locked = false
+
         try {
-            val resp = callRpcFull("actHalfPressShutter", JSONArray(), captureClient)
-            if (resp == null || resp.has("error")) {
-                _state.value = _state.value.copy(focusStatus = FocusLockStatus.FAILED)
-                return@withContext false
+            if (_state.value.halfPressActive) {
+                callRpcFull("cancelHalfPressShutter", JSONArray(), captureClient)
+                _state.value = _state.value.copy(halfPressActive = false)
+                delay(140L)
             }
-            // Bis zu ~950ms aktiv auf Fokus-Bestätigung warten (bricht sofort bei Lock ab!)
-            for (attempt in 0 until 9) {
-                delay(105L)
-                pollQuickCameraEvent()
-                when (_state.value.focusStatus) {
-                    FocusLockStatus.FOCUSED -> {
-                        locked = true
-                        break
+
+            _state.value = _state.value.copy(
+                halfPressActive = true,
+                focusStatus = FocusLockStatus.FOCUSING,
+            )
+
+            val tryHalfPress = availableApis.isEmpty() || "actHalfPressShutter" in availableApis
+            var halfPressOk = false
+            if (tryHalfPress) {
+                val resp = callRpcFull("actHalfPressShutter", JSONArray(), captureClient)
+                if (resp != null && !resp.has("error")) {
+                    halfPressHeld = true
+                    halfPressOk = true
+                    // Bis zu ~1.05s aktiv auf Fokus-Bestätigung via getEvent (v1.3/1.2) warten
+                    for (attempt in 0 until 11) {
+                        delay(95L)
+                        pollQuickCameraEvent()
+                        when (_state.value.focusStatus) {
+                            FocusLockStatus.FOCUSED -> {
+                                locked = true
+                                break
+                            }
+                            FocusLockStatus.FAILED -> break
+                            else -> Unit
+                        }
                     }
-                    FocusLockStatus.FAILED -> break
-                    else -> Unit
+                    if (locked) {
+                        delay(160L)
+                    }
                 }
             }
-            if (locked) {
-                delay(180L)
+
+            // Fallback über setTouchAFPosition falls HalfPress nicht verfügbar oder abgelehnt wurde
+            if (!halfPressOk && (availableApis.isEmpty() || "setTouchAFPosition" in availableApis)) {
+                val pt = _state.value.touchAf
+                val tx = (pt?.x ?: 0.5f).coerceIn(0.05f, 0.95f)
+                val ty = (pt?.y ?: 0.5f).coerceIn(0.05f, 0.95f)
+                val touchResp = callRpcFull("setTouchAFPosition", JSONArray().put(tx * 100.0).put(ty * 100.0), captureClient)
+                val resultArr = touchResp?.optJSONArray("result")
+                if (touchResp != null && !touchResp.has("error") && resultArr != null) {
+                    val afResult = resultArr.optJSONObject(1)?.optBoolean("AFResult", true) ?: true
+                    locked = afResult
+                    _state.value = _state.value.copy(
+                        touchAf = TouchAfPoint(tx, ty, locked = afResult),
+                        focusStatus = if (afResult) FocusLockStatus.FOCUSED else FocusLockStatus.FAILED,
+                    )
+                }
             }
+
+            if (!locked && _state.value.focusStatus == FocusLockStatus.FOCUSING) {
+                _state.value = _state.value.copy(focusStatus = FocusLockStatus.FAILED)
+            }
+            logSink(
+                LogTag.WLAN,
+                if (locked) "AF scharfgestellt (Auslöser angetippt)."
+                else "AF konnte nicht scharfstellen (Status=${_state.value.focusStatus.name}).",
+                !locked,
+            )
             locked
         } finally {
-            callRpcFull("cancelHalfPressShutter", JSONArray(), captureClient)
-            _state.value = _state.value.copy(halfPressActive = false)
-            pauseEventPollingUntilMs.set(System.currentTimeMillis() + 140L)
+            if (halfPressHeld || _state.value.halfPressActive) {
+                callRpcFull("cancelHalfPressShutter", JSONArray(), captureClient)
+                _state.value = _state.value.copy(halfPressActive = false)
+                // Kurze Beruhigungszeit, damit direkter Klick auf Auslöser keinen Fehler 1 bekommt!
+                delay(180L)
+            }
+            shutterInFlight.set(false)
+            pauseEventPollingUntilMs.set(System.currentTimeMillis() + 180L)
         }
     }
 
@@ -1155,7 +1365,12 @@ class SonyWifiTransport(
     }
 
     private fun pollQuickCameraEvent() {
-        val evRes = callRpcFull("getEvent", JSONArray().put(false), captureClient)?.optJSONArray("result")
+        val evRes = callRpcFull(
+            method = "getEvent",
+            params = JSONArray().put(false),
+            client = captureClient,
+            version = eventApiVersion,
+        )?.optJSONArray("result")
         if (evRes != null) {
             val (bars, rssi) = wifiBinder.readWifiSignal()
             val lat = if (smoothedLatencyMs > 0f) smoothedLatencyMs.roundToInt() else _state.value.latencyMs
@@ -1188,19 +1403,31 @@ class SonyWifiTransport(
         return false
     }
 
+    private suspend fun triggerContinuousSingleShot(): Boolean {
+        val startResp = callRpcFull("startContShooting", JSONArray(), captureClient)
+        if (startResp == null || startResp.has("error")) return false
+        delay(220L)
+        callRpcFull("stopContShooting", JSONArray(), captureClient)
+        delay(220L)
+        pollQuickCameraEvent()
+        logSink(LogTag.WLAN, "Serienbild-Auslöser (startContShooting) ausgelöst.", false)
+        return true
+    }
+
     /**
-     * Zuverlässiger Sony ILCE-6600 Foto-Auslöser:
-     * 1. Wartet sauber falls Kamera gerade noch speichert (verhindert Fehler 5 / 40400).
-     * 2. Nutzt bei AF-S/AF-C den offiziellen Sony-Ablauf: actHalfPressShutter -> Focus-Lock abwarten -> actTakePicture -> cancelHalfPressShutter.
-     * 3. Bei 40403 holt awaitTakePicture das Bild zuverlässig ab.
-     * 4. Falls nötig ein sauberer direkter Fallback-Auslöser nach IDLE-Prüfung und ehrliche Fokus-Meldung.
+     * Zuverlässiger Sony ILCE-6600 Foto-Auslöser (Fix für Fehler 1 & 40400):
+     * 1. Erzwingt KEIN actHalfPressShutter vor actTakePicture (verhindert Error 1 bei Fokus=FAILED / AF-C!).
+     * 2. Prüft bei Bedarf availableApis: nutzt im Serienbildmodus automatisch startContShooting/stopContShooting.
+     * 3. Löst actTakePicture direkt aus (Sony übernimmt AF + Auslösen nativ).
+     * 4. Bei 40403 holt awaitTakePicture das Bild sofort ab; bei 40400/5/1 folgt eine saubere
+     *    Wiederholung nach echter Beruhigungspause (>= 260ms).
      */
     override suspend fun actTakePicture() {
         withContext(Dispatchers.IO) {
             if (!shutterInFlight.compareAndSet(false, true)) {
                 return@withContext
             }
-            pauseEventPollingUntilMs.set(System.currentTimeMillis() + 3500L)
+            pauseEventPollingUntilMs.set(System.currentTimeMillis() + 3600L)
             var halfPressHeld = false
 
             try {
@@ -1209,41 +1436,50 @@ class SonyWifiTransport(
                     return@withContext
                 }
 
-                // 1. Falls vorheriges Bild noch speichert (StillSaving/StillCapturing), kurz auf IDLE warten!
+                // 1. Falls vorheriger Half-Press noch hing, sauber lösen UND 220ms warten (verhindert Error 1!)
+                if (_state.value.halfPressActive) {
+                    callRpcFull("cancelHalfPressShutter", JSONArray(), captureClient)
+                    _state.value = _state.value.copy(halfPressActive = false)
+                    delay(220L)
+                }
+
+                // 2. Falls vorheriges Bild noch speichert (StillSaving/StillCapturing), kurz auf IDLE warten
                 if (!lastCameraStatus.equals("IDLE", ignoreCase = true)) {
                     waitUntilCameraIdle(1100L)
                 }
 
-                if (_state.value.halfPressActive) {
-                    callRpcFull("cancelHalfPressShutter", JSONArray(), captureClient)
-                    _state.value = _state.value.copy(halfPressActive = false)
+                if (availableApis.isEmpty()) {
+                    refreshAvailableApisInternal(captureClient)
                 }
 
-                // 2. Bei aktivem Autofokus (nicht MF) zuerst per Half-Press sauber scharfstellen!
-                val canHalfPress = _state.value.focusMode != FocusMode.MF &&
-                    ("actHalfPressShutter" in availableApis || availableApis.isEmpty())
-                if (canHalfPress) {
-                    val hpResp = callRpcFull("actHalfPressShutter", JSONArray(), captureClient)
-                    if (hpResp != null && !hpResp.has("error")) {
-                        halfPressHeld = true
-                        _state.value = _state.value.copy(
-                            halfPressActive = true,
-                            focusStatus = FocusLockStatus.FOCUSING,
-                        )
-                        // Kurz auf Fokus-Lock warten (max ~900ms, bricht sofort ab sobald Focused)
-                        for (attempt in 0 until 8) {
-                            delay(105L)
-                            pollQuickCameraEvent()
-                            if (_state.value.focusStatus == FocusLockStatus.FOCUSED ||
-                                _state.value.focusStatus == FocusLockStatus.FAILED
-                            ) {
-                                break
+                // 3. Serienbildmodus (Continuous / Spd Priority Cont.) oder reiner Videomodus erkennen
+                if (availableApis.isNotEmpty() && "actTakePicture" !in availableApis) {
+                    if ("startContShooting" in availableApis && triggerContinuousSingleShot()) {
+                        return@withContext
+                    }
+                    if ("startMovieRec" in availableApis) {
+                        if ("setShootMode" in availableApis) {
+                            val sw = callRpcFull("setShootMode", JSONArray().put("still"), captureClient)
+                            if (sw != null && !sw.has("error")) {
+                                delay(380L)
+                                refreshAvailableApisInternal(captureClient)
                             }
+                        }
+                        if ("actTakePicture" !in availableApis && "startContShooting" !in availableApis) {
+                            logSink(
+                                LogTag.WLAN,
+                                "Foto blockiert: Kamera steht im Videomodus (actTakePicture nicht in availableApiList).",
+                                true,
+                            )
+                            _captureEvents.tryEmit(
+                                CaptureEvent.CaptureError("Kamera steht auf Video – für Foto am Wahlrad umstellen")
+                            )
+                            return@withContext
                         }
                     }
                 }
 
-                // 3. Auslösen!
+                // 4. DIREKTER Auslöser (bewährter ILCE-6600 Pfad ohne erzwungenen Half-Press!)
                 var resp = callRpcFull("actTakePicture", JSONArray(), captureClient)
                 var url = resp?.optJSONArray("result")?.optJSONArray(0)?.optString(0).orEmpty()
                 if (url.startsWith("http")) {
@@ -1258,19 +1494,53 @@ class SonyWifiTransport(
                     return@withContext
                 }
 
-                // 4. Ein einziger sauberer Fallback ohne Half-Press nach IDLE-Prüfung (behebt 40400/5/1 ohne 8s-Hänger)
-                if (errCode == 40400 || errCode == 5 || errCode == 1 || errCode == 40401) {
-                    if (halfPressHeld) {
-                        callRpcFull("cancelHalfPressShutter", JSONArray(), captureClient)
-                        halfPressHeld = false
-                        _state.value = _state.value.copy(halfPressActive = false)
-                    }
+                // 5. Ein sauberer Wiederholversuch nach ECHTER Pause (>= 260ms) + Status/API-Auffrischung
+                if (errCode == 40400 || errCode == 40402 || errCode == 5 || errCode == 1 || errCode == 40401) {
                     logSink(
                         LogTag.WLAN,
-                        "Auslöser ($errCode, Status=$lastCameraStatus, Fokus=${_state.value.focusStatus.name}) – direkter Neuversuch…",
+                        "Auslöser ($errCode, Status=$lastCameraStatus, Modus=${_state.value.shootMode.label}/${_state.value.cameraModeLabel}) – Neuversuch…",
                         false,
                     )
-                    waitUntilCameraIdle(850L)
+                    delay(260L)
+                    pollQuickCameraEvent()
+                    refreshAvailableApisInternal(captureClient)
+
+                    if ("actTakePicture" !in availableApis && "startContShooting" in availableApis) {
+                        if (triggerContinuousSingleShot()) return@withContext
+                    }
+
+                    if (!lastCameraStatus.equals("IDLE", ignoreCase = true)) {
+                        waitUntilCameraIdle(850L)
+                    }
+
+                    // Nur bei explizitem Fokus-Abbruch (40400/40402) optional kurz AF unterstützen –
+                    // aber NUR auslösen während Half-Press, wenn Fokus WIRKLICH FOCUSED ist!
+                    if ((errCode == 40400 || errCode == 40402) &&
+                        _state.value.focusMode != FocusMode.MF &&
+                        "actHalfPressShutter" in availableApis
+                    ) {
+                        val hp = callRpcFull("actHalfPressShutter", JSONArray(), captureClient)
+                        if (hp != null && !hp.has("error")) {
+                            halfPressHeld = true
+                            _state.value = _state.value.copy(halfPressActive = true, focusStatus = FocusLockStatus.FOCUSING)
+                            for (attempt in 0 until 6) {
+                                delay(95L)
+                                pollQuickCameraEvent()
+                                if (_state.value.focusStatus == FocusLockStatus.FOCUSED ||
+                                    _state.value.focusStatus == FocusLockStatus.FAILED
+                                ) {
+                                    break
+                                }
+                            }
+                            if (_state.value.focusStatus != FocusLockStatus.FOCUSED) {
+                                callRpcFull("cancelHalfPressShutter", JSONArray(), captureClient)
+                                halfPressHeld = false
+                                _state.value = _state.value.copy(halfPressActive = false)
+                                delay(240L)
+                            }
+                        }
+                    }
+
                     resp = callRpcFull("actTakePicture", JSONArray(), captureClient)
                     url = resp?.optJSONArray("result")?.optJSONArray(0)?.optString(0).orEmpty()
                     if (url.startsWith("http")) {
@@ -1284,23 +1554,29 @@ class SonyWifiTransport(
                     }
                 }
 
+                val curSnap = _state.value
+                val shutterApis = availableApis.filter {
+                    it.contains("Take", ignoreCase = true) ||
+                        it.contains("Cont", ignoreCase = true) ||
+                        it.contains("Movie", ignoreCase = true) ||
+                        it.contains("Shoot", ignoreCase = true)
+                }.sorted().joinToString(",")
                 val friendly = when {
                     errCode == -1 -> "Kamera antwortet nicht"
-                    errCode == 40400 && _state.value.shootMode == ShootMode.MOVIE ->
+                    errCode == 40400 && curSnap.shootMode == ShootMode.MOVIE ->
                         "Kamera steht auf Video – für Foto am Wahlrad umstellen"
-                    errCode == 40400 && _state.value.focusStatus == FocusLockStatus.FAILED ->
+                    errCode == 40400 || errCode == 40402 ->
                         "Kein Fokus gefunden – kurz auf AF tippen oder Abstand prüfen"
-                    errCode == 40400 ->
-                        "Auslösen abgebrochen (Fokus/Kamera nicht bereit) – kurz AF tippen"
                     errCode == 5 -> "Kamera speichert noch – bitte kurz warten"
-                    errCode == 1 -> "Kamera beschäftigt – bitte nochmal tippen"
+                    errCode == 1 && "actTakePicture" !in availableApis && availableApis.isNotEmpty() ->
+                        "Foto im aktuellen Kamera-Modus nicht aktiv – Wahlrad/Antrieb prüfen"
+                    errCode == 1 -> "Kamera kurz beschäftigt – bitte nochmal tippen"
                     errCode == 40401 -> "Kamera nicht bereit (Fokus / SD-Karte prüfen)"
-                    errCode == 40402 -> "Kein Fokus gefunden – erneut tippen"
                     else -> "Auslösen fehlgeschlagen ($errCode${if (errText.isNotBlank()) ": $errText" else ""})"
                 }
                 logSink(
                     LogTag.WLAN,
-                    "actTakePicture Fehler $errCode ($errText) [Status=$lastCameraStatus, Fokus=${_state.value.focusStatus.name}]",
+                    "actTakePicture Fehler $errCode ($errText) [Status=$lastCameraStatus, Modus=${curSnap.shootMode.label}/${curSnap.cameraModeLabel}, Drive=${curSnap.driveMode}, Fokus=${curSnap.focusMode.code}/${curSnap.focusStatus.name}, APIs=$shutterApis]",
                     true,
                 )
                 _captureEvents.tryEmit(CaptureEvent.CaptureError(friendly))
@@ -1308,6 +1584,7 @@ class SonyWifiTransport(
                 if (halfPressHeld || _state.value.halfPressActive) {
                     callRpcFull("cancelHalfPressShutter", JSONArray(), captureClient)
                     _state.value = _state.value.copy(halfPressActive = false)
+                    delay(160L)
                 }
                 shutterInFlight.set(false)
                 pauseEventPollingUntilMs.set(System.currentTimeMillis() + 180L)

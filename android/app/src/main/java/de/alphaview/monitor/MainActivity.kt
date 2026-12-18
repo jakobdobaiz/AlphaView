@@ -80,6 +80,8 @@ import de.alphaview.monitor.model.LiveViewFrame
 import de.alphaview.monitor.model.MeteringMode
 import de.alphaview.monitor.model.OverlaySettings
 import de.alphaview.monitor.model.RecordingState
+import de.alphaview.monitor.model.ShootMode
+import de.alphaview.monitor.model.ShootModeOverride
 import de.alphaview.monitor.model.ToastBannerState
 import de.alphaview.monitor.model.ToastKind
 import de.alphaview.monitor.model.TransportMode
@@ -393,6 +395,16 @@ class MainActivity : ComponentActivity() {
                                         reconnectTick++
                                     }
                                 },
+                                onSelectShootModeOverride = { override ->
+                                    scope.launch {
+                                        settingsRepo.update { it.copy(shootModeOverride = override) }
+                                        when (override) {
+                                            ShootModeOverride.STILL -> activeTransport.setShootMode(ShootMode.STILL)
+                                            ShootModeOverride.MOVIE -> activeTransport.setShootMode(ShootMode.MOVIE)
+                                            ShootModeOverride.AUTO -> Unit
+                                        }
+                                    }
+                                },
                                 onSelectTheme = { theme ->
                                     scope.launch { settingsRepo.update { it.copy(theme = theme) } }
                                 },
@@ -486,7 +498,14 @@ class MainActivity : ComponentActivity() {
                                     }
                                 },
                                 onTriggerRefocus = {
-                                    scope.launch { activeTransport.triggerRefocus() }
+                                    scope.launch {
+                                        val ok = activeTransport.triggerRefocus()
+                                        if (ok) {
+                                            showToast("AF scharfgestellt", ToastKind.SUCCESS)
+                                        } else {
+                                            showToast("Kein Fokus gefunden – Motiv oder Abstand prüfen", ToastKind.INFO)
+                                        }
+                                    }
                                 },
                                 onSelectFocusMode = { mode: FocusMode ->
                                     scope.launch { activeTransport.setFocusMode(mode) }

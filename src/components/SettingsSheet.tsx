@@ -5,12 +5,14 @@ import {
   DEFAULT_OVERLAY_TRANSFORM,
   THEME_OPTIONS,
   type AlphaViewSettings,
+  type CameraTelemetry,
   type DiagnosticLogEntry,
   type LogCategory,
   type OverlayRotationDeg,
   type PeakingColor,
   type PeakingSensitivity,
   type RailSide,
+  type ShootModeOverride,
   type TransportMode,
   type ZebraLevel,
 } from '../core/types';
@@ -20,9 +22,11 @@ export type SettingsTab = 'design' | 'connection' | 'android';
 
 interface SettingsSheetProps {
   settings: AlphaViewSettings;
+  telemetry: CameraTelemetry;
   logs: DiagnosticLogEntry[];
   initialTab?: SettingsTab;
   onUpdateSettings: (patch: Partial<AlphaViewSettings>) => void;
+  onSelectShootModeOverride: (override: ShootModeOverride) => void;
   onReconnect: (mode: TransportMode, ip: string) => void;
   onDownloadAndroidZip: () => void;
   onDownloadProtocolPdf: () => void;
@@ -52,11 +56,19 @@ const TRANSPORT_MODES: ReadonlyArray<{ id: TransportMode; label: string }> = [
   { id: 'demo', label: 'Demo' },
 ];
 
+const SHOOT_MODE_OVERRIDES: ReadonlyArray<{ id: ShootModeOverride; label: string }> = [
+  { id: 'auto', label: 'Auto (Kamera)' },
+  { id: 'still', label: 'Foto' },
+  { id: 'movie', label: 'Video' },
+];
+
 export function SettingsSheet({
   settings,
+  telemetry,
   logs,
   initialTab = 'design',
   onUpdateSettings,
+  onSelectShootModeOverride,
   onReconnect,
   onDownloadAndroidZip,
   onDownloadProtocolPdf,
@@ -208,6 +220,41 @@ export function SettingsSheet({
                 onOpenAndroidExport={() => setTab('android')}
                 onDownloadAndroidZip={onDownloadAndroidZip}
               />
+
+              {/* Aufnahmemodus (Auto / Foto / Video Override) */}
+              <section className="space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <h3 className="text-sm font-bold">Aufnahmemodus (Foto / Video)</h3>
+                  <span
+                    className="text-xs font-telemetry"
+                    style={{ color: 'var(--av-text-muted)' }}
+                  >
+                    Erkannt: {telemetry.shootMode === 'movie' ? 'Video' : 'Foto'} ({telemetry.cameraModeLabel})
+                  </span>
+                </div>
+                <div className="grid grid-cols-3 gap-2 max-w-md">
+                  {SHOOT_MODE_OVERRIDES.map((opt) => {
+                    const active = settings.shootModeOverride === opt.id;
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        aria-pressed={active}
+                        data-testid={`shoot-mode-override-${opt.id}`}
+                        onClick={() => onSelectShootModeOverride(opt.id)}
+                        className="min-h-[46px] px-3 rounded-xl border text-xs sm:text-sm font-semibold whitespace-nowrap transition-colors"
+                        style={{
+                          backgroundColor: active ? 'var(--av-accent)' : 'var(--av-surface)',
+                          borderColor: active ? 'var(--av-accent)' : 'var(--av-border)',
+                          color: active ? 'var(--av-accent-fg)' : 'var(--av-text)',
+                        }}
+                      >
+                        {opt.label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </section>
 
               {/* Material 3 Themes */}
               <section className="space-y-2.5">
@@ -661,6 +708,41 @@ export function SettingsSheet({
                         }}
                       >
                         {m.label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </section>
+
+              {/* Aufnahmemodus (Auto / Foto / Video) auch direkt bei Verbindung */}
+              <section className="space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <h3 className="text-sm font-bold">Aufnahmemodus (Foto / Video)</h3>
+                  <span
+                    className="text-xs font-telemetry"
+                    style={{ color: 'var(--av-text-muted)' }}
+                  >
+                    Erkannt: {telemetry.shootMode === 'movie' ? 'Video' : 'Foto'} ({telemetry.cameraModeLabel})
+                  </span>
+                </div>
+                <div className="grid grid-cols-3 gap-2 max-w-md">
+                  {SHOOT_MODE_OVERRIDES.map((opt) => {
+                    const active = settings.shootModeOverride === opt.id;
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        aria-pressed={active}
+                        data-testid={`conn-shoot-mode-override-${opt.id}`}
+                        onClick={() => onSelectShootModeOverride(opt.id)}
+                        className="min-h-[46px] px-3 rounded-xl border text-xs sm:text-sm font-semibold whitespace-nowrap transition-colors"
+                        style={{
+                          backgroundColor: active ? 'var(--av-accent)' : 'var(--av-surface)',
+                          borderColor: active ? 'var(--av-accent)' : 'var(--av-border)',
+                          color: active ? 'var(--av-accent-fg)' : 'var(--av-text)',
+                        }}
+                      >
+                        {opt.label}
                       </button>
                     );
                   })}

@@ -7,6 +7,7 @@ import type {
   LiveHistogramMetrics,
   OverlayTransform,
   RecordingState,
+  ShootModeOverride,
 } from './types';
 
 export const SHUTTER_CANDIDATES: readonly string[] = [
@@ -772,3 +773,104 @@ export function mapSonyCameraStatusToRecordingState(
       return prevState;
   }
 }
+
+export interface SonyWifiCapabilities {
+  wifiCapabilitiesKnown: boolean;
+  meteringSupported: boolean;
+  canSetFocusMode: boolean;
+  canSetWhiteBalance: boolean;
+  canSetDriveMode: boolean;
+  canSetSelfTimer: boolean;
+  canHalfPress: boolean;
+  canTouchAf: boolean;
+  canSetShutter: boolean;
+  canSetAperture: boolean;
+  canSetIso: boolean;
+  canSetEv: boolean;
+}
+
+/**
+ * Derives exact writable Wi-Fi capabilities directly from Sony's `availableApiList`.
+ * Any control not advertised by the camera over Wi-Fi (such as Metering Mode on ILCE-6600)
+ * evaluates to `false` so the UI hides dead controls cleanly.
+ */
+export function deriveWifiCapabilities(availableApis: readonly string[]): SonyWifiCapabilities {
+  const set = new Set(availableApis);
+  const known = set.size > 0;
+  return {
+    wifiCapabilitiesKnown: known,
+    meteringSupported: set.has('setExposureMeteringMode') || set.has('setMeteringMode'),
+    canSetFocusMode: set.has('setFocusMode'),
+    canSetWhiteBalance: set.has('setWhiteBalance'),
+    canSetDriveMode: set.has('setContShootingMode'),
+    canSetSelfTimer: set.has('setSelfTimer'),
+    canHalfPress: set.has('actHalfPressShutter'),
+    canTouchAf: set.has('setTouchAFPosition'),
+    canSetShutter: set.has('setShutterSpeed'),
+    canSetAperture: set.has('setFNumber'),
+    canSetIso: set.has('setIsoSpeedRate'),
+    canSetEv: set.has('setExposureCompensation'),
+  };
+}
+
+/**
+ * Infers Sony ILCE-6600 Photo vs Video mode reliably from explicit `shootMode`,
+ * `exposureMode` dial telemetry, and `availableApiList` (handles dial switching
+ * both Still -> Movie and Movie -> M/A/S/P cleanly).
+ */
+export function inferSonyShootMode(params: {
+  currentShootMode: 'still' | 'movie';
+  explicitShootMode?: string | null;
+  rawExposureMode?: string | null;
+  availableApis?: readonly string[] | null;
+}): 'still' | 'movie' {
+  const explicit = params.explicitShootMode?.trim().toLowerCase();
+  if (explicit === 'movie') return 'movie';
+  if (explicit === 'still') return 'still';
+
+  const rawExp = params.rawExposureMode?.trim().toUpperCase();
+  if (rawExp) {
+    if (rawExp.includes('MOVIE') || rawExp.includes('S&Q') || rawExp.includes('SLOW')) {
+      return 'movie';
+    }
+    if (
+      rawExp === 'MANUAL' ||
+      rawExp === 'M' ||
+      rawExp === 'APERTURE' ||
+      rawExp === 'A' ||
+      rawExp === 'SHUTTER' ||
+      rawExp === 'S' ||
+      rawExp === 'PROGRAM AUTO' ||
+      rawExp === 'P' ||
+      rawExp.includes('INTELLIGENT') ||
+      rawExp.includes('SUPERIOR') ||
+      rawExp === 'AUTO' ||
+      rawExp.includes('SCENE') ||
+      rawExp === 'SCN' ||
+      rawExp.includes('PANORAMA')
+    ) {
+      return 'still';
+    }
+  }
+
+  if (params.availableApis && params.availableApis.length > 0) {
+    const apis = new Set(params.availableApis);
+    const hasStillTrigger = apis.has('actTakePicture') || apis.has('startContShooting');
+    const hasMovieTrigger = apis.has('startMovieRec');
+    if (hasMovieTrigger && !hasStillTrigger) return 'movie';
+    if (hasStillTrigger && !hasMovieTrigger) return 'still';
+  }
+
+  return params.currentShootMode;
+}
+
+/** Applies the user's optional manual Foto/Video override on top of camera auto-detection. */
+export function resolveEffectiveShootMode(
+  detectedShootMode: 'still' | 'movie',
+  override: ShootModeOverride,
+): 'still' | 'movie' {
+  if (override === 'still') return 'still';
+  if (override === 'movie') return 'movie';
+  return detectedShootMode;
+}
+

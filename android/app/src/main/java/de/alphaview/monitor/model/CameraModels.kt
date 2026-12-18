@@ -26,6 +26,12 @@ enum class ShootMode(val label: String, val sonyCode: String) {
     MOVIE("Video", "movie"),
 }
 
+enum class ShootModeOverride(val label: String) {
+    AUTO("Auto (Kamera)"),
+    STILL("Foto"),
+    MOVIE("Video"),
+}
+
 enum class ExposureMode(val code: String) { M("M"), A("A"), S("S"), P("P") }
 
 enum class ExposureParam(val label: String) {
@@ -155,6 +161,7 @@ data class UserSettings(
     val theme: AlphaViewThemeMode = AlphaViewThemeMode.PURE_WHITE,
     val railSide: RailSide = RailSide.RIGHT,
     val transportMode: TransportMode = TransportMode.AUTO,
+    val shootModeOverride: ShootModeOverride = ShootModeOverride.AUTO,
     val cameraDeviceName: String = "ILCE-6600",
     val wifiSsid: String = "DIRECT-3KE1:ILCE-6600",
     val wifiPassword: String = "5nwSWMXQw",
@@ -218,6 +225,17 @@ data class CameraState(
     val selfTimerCandidates: List<Int> = listOf(0, 2, 10),
     val meteringMode: MeteringMode = MeteringMode.MULTI,
     val meteringSupported: Boolean = false,
+    val wifiCapabilitiesKnown: Boolean = false,
+    val canSetFocusMode: Boolean = true,
+    val canSetWhiteBalance: Boolean = true,
+    val canSetDriveMode: Boolean = true,
+    val canSetSelfTimer: Boolean = true,
+    val canHalfPress: Boolean = true,
+    val canTouchAf: Boolean = true,
+    val canSetShutter: Boolean = true,
+    val canSetAperture: Boolean = true,
+    val canSetIso: Boolean = true,
+    val canSetEv: Boolean = true,
     val focusPlane: Float = 0.42f,
     val halfPressActive: Boolean = false,
     val zoomRatio: Float = 1.0f,

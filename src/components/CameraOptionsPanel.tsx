@@ -105,123 +105,146 @@ export function CameraOptionsPanel({
       </div>
 
       <div className="space-y-1.5">
-        {/* Fokusmodus */}
-        <div className="flex items-center gap-2 overflow-x-auto av-scroll-x pb-0.5">
-          <span
-            className="text-[11px] font-semibold w-14 shrink-0"
-            style={{ color: 'var(--av-text-muted)' }}
-          >
-            Fokus
-          </span>
-          <div className="flex items-center gap-1.5">
-            {telemetry.focusModeCandidates.map((mode) => (
-              <button
-                key={mode}
-                type="button"
-                aria-pressed={telemetry.focusMode === mode}
-                data-testid={`camopt-focus-${mode}`}
-                onClick={() => onSelectFocusMode(mode)}
-                className="min-h-[34px] px-3 rounded-xl border text-xs font-semibold whitespace-nowrap transition-colors"
-                style={chipStyle(telemetry.focusMode === mode)}
-              >
-                {mode}
-              </button>
-            ))}
-          </div>
-        </div>
+        {(() => {
+          const wifiStrict = telemetry.transportKind === 'wifi' && telemetry.wifiCapabilitiesKnown;
+          const showFocus =
+            (!wifiStrict || telemetry.canSetFocusMode) && telemetry.focusModeCandidates.length > 0;
+          const showMetering = telemetry.meteringSupported;
+          const showWhiteBalance =
+            (!wifiStrict || telemetry.canSetWhiteBalance) &&
+            telemetry.whiteBalanceCandidates.length > 0;
+          const showDrive =
+            (!wifiStrict || telemetry.canSetDriveMode) && telemetry.driveModeCandidates.length > 0;
+          const showTimer =
+            (!wifiStrict || telemetry.canSetSelfTimer) && telemetry.selfTimerCandidates.length > 0;
 
-        {/* Messmodus */}
-        <div className="flex items-center gap-2 overflow-x-auto av-scroll-x pb-0.5">
-          <span
-            className="text-[11px] font-semibold w-14 shrink-0"
-            style={{ color: 'var(--av-text-muted)' }}
-          >
-            Messung
-          </span>
-          <div className="flex items-center gap-1.5">
-            {METERING_OPTIONS.map((opt) => (
-              <button
-                key={opt.id}
-                type="button"
-                aria-pressed={telemetry.meteringMode === opt.id}
-                data-testid={`camopt-metering-${opt.id}`}
-                onClick={() => onSelectMeteringMode(opt.id)}
-                className="min-h-[34px] px-3 rounded-xl border text-xs font-semibold whitespace-nowrap transition-colors"
-                style={chipStyle(telemetry.meteringMode === opt.id)}
-              >
-                {opt.label}
-              </button>
-            ))}
-            {!telemetry.meteringSupported && telemetry.transportKind === 'wifi' && (
-              <span
-                className="text-[10.5px] whitespace-nowrap pl-1"
-                style={{ color: 'var(--av-text-muted)' }}
-              >
-                · per Kamera-Menü
-              </span>
-            )}
-          </div>
-        </div>
+          return (
+            <>
+              {/* Fokusmodus */}
+              {showFocus && (
+                <div className="flex items-center gap-2 overflow-x-auto av-scroll-x pb-0.5">
+                  <span
+                    className="text-[11px] font-semibold w-14 shrink-0"
+                    style={{ color: 'var(--av-text-muted)' }}
+                  >
+                    Fokus
+                  </span>
+                  <div className="flex items-center gap-1.5">
+                    {telemetry.focusModeCandidates.map((mode) => (
+                      <button
+                        key={mode}
+                        type="button"
+                        aria-pressed={telemetry.focusMode === mode}
+                        data-testid={`camopt-focus-${mode}`}
+                        onClick={() => onSelectFocusMode(mode)}
+                        className="min-h-[34px] px-3 rounded-xl border text-xs font-semibold whitespace-nowrap transition-colors"
+                        style={chipStyle(telemetry.focusMode === mode)}
+                      >
+                        {mode}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
 
-        {/* Weißabgleich */}
-        <div className="flex items-center gap-2 overflow-x-auto av-scroll-x pb-0.5">
-          <span
-            className="text-[11px] font-semibold w-14 shrink-0"
-            style={{ color: 'var(--av-text-muted)' }}
-          >
-            WB
-          </span>
-          <div className="flex items-center gap-1.5">
-            {telemetry.whiteBalanceCandidates.map((wb) => (
-              <button
-                key={wb}
-                type="button"
-                aria-pressed={telemetry.whiteBalance === wb}
-                onClick={() => onSelectWhiteBalance(wb)}
-                className="min-h-[34px] px-3 rounded-xl border text-xs font-semibold whitespace-nowrap transition-colors"
-                style={chipStyle(telemetry.whiteBalance === wb)}
-              >
-                {wbLabel(wb)}
-              </button>
-            ))}
-          </div>
-        </div>
+              {/* Messmodus (nur anzeigen, wenn vom aktuellen Transport unterstützt – über ILCE-6600 WLAN ausgeblendet) */}
+              {showMetering && (
+                <div
+                  data-testid="camopt-metering-row"
+                  className="flex items-center gap-2 overflow-x-auto av-scroll-x pb-0.5"
+                >
+                  <span
+                    className="text-[11px] font-semibold w-14 shrink-0"
+                    style={{ color: 'var(--av-text-muted)' }}
+                  >
+                    Messung
+                  </span>
+                  <div className="flex items-center gap-1.5">
+                    {METERING_OPTIONS.map((opt) => (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        aria-pressed={telemetry.meteringMode === opt.id}
+                        data-testid={`camopt-metering-${opt.id}`}
+                        onClick={() => onSelectMeteringMode(opt.id)}
+                        className="min-h-[34px] px-3 rounded-xl border text-xs font-semibold whitespace-nowrap transition-colors"
+                        style={chipStyle(telemetry.meteringMode === opt.id)}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
 
-        {/* Antrieb & Selbstauslöser */}
-        <div className="flex items-center gap-2 overflow-x-auto av-scroll-x pb-0.5">
-          <span
-            className="text-[11px] font-semibold w-14 shrink-0"
-            style={{ color: 'var(--av-text-muted)' }}
-          >
-            Antrieb
-          </span>
-          <div className="flex items-center gap-1.5">
-            {telemetry.driveModeCandidates.map((drv) => (
-              <button
-                key={drv}
-                type="button"
-                aria-pressed={telemetry.driveMode === drv}
-                onClick={() => onSelectDriveMode(drv)}
-                className="min-h-[34px] px-3 rounded-xl border text-xs font-semibold whitespace-nowrap transition-colors"
-                style={chipStyle(telemetry.driveMode === drv)}
-              >
-                {driveLabel(drv)}
-              </button>
-            ))}
-            {telemetry.selfTimerCandidates.map((sec) => (
-              <button
-                key={sec}
-                type="button"
-                aria-pressed={telemetry.selfTimerSec === sec}
-                onClick={() => onSelectSelfTimer(sec)}
-                className="min-h-[34px] px-2.5 rounded-xl border text-xs font-semibold whitespace-nowrap transition-colors"
-                style={chipStyle(telemetry.selfTimerSec === sec)}
-              >
-                {sec === 0 ? 'Timer Aus' : `${sec}s`}
-              </button>
-            ))}
-          </div>
-        </div>
+              {/* Weißabgleich */}
+              {showWhiteBalance && (
+                <div className="flex items-center gap-2 overflow-x-auto av-scroll-x pb-0.5">
+                  <span
+                    className="text-[11px] font-semibold w-14 shrink-0"
+                    style={{ color: 'var(--av-text-muted)' }}
+                  >
+                    WB
+                  </span>
+                  <div className="flex items-center gap-1.5">
+                    {telemetry.whiteBalanceCandidates.map((wb) => (
+                      <button
+                        key={wb}
+                        type="button"
+                        aria-pressed={telemetry.whiteBalance === wb}
+                        onClick={() => onSelectWhiteBalance(wb)}
+                        className="min-h-[34px] px-3 rounded-xl border text-xs font-semibold whitespace-nowrap transition-colors"
+                        style={chipStyle(telemetry.whiteBalance === wb)}
+                      >
+                        {wbLabel(wb)}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {/* Antrieb & Selbstauslöser */}
+              {(showDrive || showTimer) && (
+                <div className="flex items-center gap-2 overflow-x-auto av-scroll-x pb-0.5">
+                  <span
+                    className="text-[11px] font-semibold w-14 shrink-0"
+                    style={{ color: 'var(--av-text-muted)' }}
+                  >
+                    {showDrive ? 'Antrieb' : 'Timer'}
+                  </span>
+                  <div className="flex items-center gap-1.5">
+                    {showDrive &&
+                      telemetry.driveModeCandidates.map((drv) => (
+                        <button
+                          key={drv}
+                          type="button"
+                          aria-pressed={telemetry.driveMode === drv}
+                          onClick={() => onSelectDriveMode(drv)}
+                          className="min-h-[34px] px-3 rounded-xl border text-xs font-semibold whitespace-nowrap transition-colors"
+                          style={chipStyle(telemetry.driveMode === drv)}
+                        >
+                          {driveLabel(drv)}
+                        </button>
+                      ))}
+                    {showTimer &&
+                      telemetry.selfTimerCandidates.map((sec) => (
+                        <button
+                          key={sec}
+                          type="button"
+                          aria-pressed={telemetry.selfTimerSec === sec}
+                          onClick={() => onSelectSelfTimer(sec)}
+                          className="min-h-[34px] px-2.5 rounded-xl border text-xs font-semibold whitespace-nowrap transition-colors"
+                          style={chipStyle(telemetry.selfTimerSec === sec)}
+                        >
+                          {sec === 0 ? 'Timer Aus' : `${sec}s`}
+                        </button>
+                      ))}
+                  </div>
+                </div>
+              )}
+            </>
+          );
+        })()}
 
         {/* Extras: Live AF-Rahmen, 720p Clips & Demo-Modus-Test */}
         <div className="flex items-center gap-2 overflow-x-auto av-scroll-x pb-0.5">

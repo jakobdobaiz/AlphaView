@@ -9,13 +9,16 @@ import {
   computeHistogramFromRgba,
   computeImageRect,
   computeLruPhotoBuffer,
+  deriveWifiCapabilities,
   formatFileSize,
   formatRecTimer,
+  inferSonyShootMode,
   isExposureParamAutoControlled,
   mapSonyCameraStatusToRecordingState,
   mirrorFocusFrame,
   parseSonyFrameInfoPayload,
   parseSonyLiveViewPacket,
+  resolveEffectiveShootMode,
   screenToNormalizedCameraPoint,
   stepCandidateByOffset,
   stepCandidateValue,
@@ -285,3 +288,122 @@ test('mapSonyCameraStatusToRecordingState prevents transient MovieWaitRecStart t
   assert.equal(mapSonyCameraStatusToRecordingState('MovieSaving', 'stopping'), 'stopping');
   assert.equal(mapSonyCameraStatusToRecordingState('IDLE', 'stopping'), 'idle');
 });
+
+test('deriveWifiCapabilities gates unsupported ILCE-6600 Wi-Fi controls (e.g. metering)', () => {
+  const empty = deriveWifiCapabilities([]);
+  assert.equal(empty.wifiCapabilitiesKnown, false);
+  assert.equal(empty.meteringSupported, false);
+
+  const ilce6600Apis = [
+    'getEvent',
+    'actTakePicture',
+    'startMovieRec',
+    'actHalfPressShutter',
+    'cancelHalfPressShutter',
+    'setTouchAFPosition',
+    'setShutterSpeed',
+    'setFNumber',
+    'setIsoSpeedRate',
+    'setWhiteBalance',
+    'setFocusMode',
+  ];
+  const caps = deriveWifiCapabilities(ilce6600Apis);
+  assert.equal(caps.wifiCapabilitiesKnown, true);
+  assert.equal(caps.meteringSupported, false);
+  assert.equal(caps.canSetFocusMode, true);
+  assert.equal(caps.canSetWhiteBalance, true);
+  assert.equal(caps.canSetDriveMode, false);
+  assert.equal(caps.canSetSelfTimer, false);
+  assert.equal(caps.canHalfPress, true);
+  assert.equal(caps.canTouchAf, true);
+  assert.equal(caps.canSetShutter, true);
+  assert.equal(caps.canSetAperture, true);
+  assert.equal(caps.canSetIso, true);
+  assert.equal(caps.canSetEv, false);
+});
+
+test('inferSonyShootMode detects Foto vs Video across explicit mode, physical dial, and availableApiList', () => {
+  // Explicit shootMode always takes precedence
+  assert.equal(
+    inferSonyShootMode({
+      currentShootMode: 'still',
+      explicitShootMode: 'movie',
+      rawExposureMode: 'Manual',
+      availableApis: ['actTakePicture'],
+    }),
+    'movie',
+  );
+  assert.equal(
+    inferSonyShootMode({
+      currentShootMode: 'movie',
+      explicitShootMode: 'still',
+      rawExposureMode: 'Movie',
+    }),
+    'still',
+  );
+
+  // Turning physical dial from Movie back to M/A/S/P switches movie -> still
+  assert.equal(
+    inferSonyShootMode({
+      currentShootMode: 'movie',
+      rawExposureMode: 'Manual',
+    }),
+    'still',
+  );
+  assert.equal(
+    inferSonyShootMode({
+      currentShootMode: 'movie',
+      rawExposureMode: 'Aperture',
+    }),
+    'still',
+  );
+
+  // Turning dial to Movie or S&Q switches still -> movie
+  assert.equal(
+    inferSonyShootMode({
+      currentShootMode: 'still',
+      rawExposureMode: 'Movie',
+    }),
+    'movie',
+  );
+  assert.equal(
+    inferSonyShootMode({
+      currentShootMode: 'still',
+      rawExposureMode: 'S&Q Motion',
+    }),
+    'movie',
+  );
+
+  // availableApiList with ONLY startMovieRec (no still trigger) infers movie
+  assert.equal(
+    inferSonyShootMode({
+      currentShootMode: 'still',
+      availableApis: ['getEvent', 'startMovieRec', 'stopMovieRec'],
+    }),
+    'movie',
+  );
+  // availableApiList with Continuous Shooting (startContShooting) and no startMovieRec infers still
+  assert.equal(
+    inferSonyShootMode({
+      currentShootMode: 'movie',
+      availableApis: ['getEvent', 'startContShooting', 'stopContShooting'],
+    }),
+    'still',
+  );
+  // Ambiguous combo (both actTakePicture and startMovieRec exposed in photo mode) preserves currentShootMode
+  assert.equal(
+    inferSonyShootMode({
+      currentShootMode: 'still',
+      availableApis: ['actTakePicture', 'startMovieRec'],
+    }),
+    'still',
+  );
+});
+
+test('resolveEffectiveShootMode respects auto detection and manual Foto/Video override', () => {
+  assert.equal(resolveEffectiveShootMode('still', 'auto'), 'still');
+  assert.equal(resolveEffectiveShootMode('movie', 'auto'), 'movie');
+  assert.equal(resolveEffectiveShootMode('still', 'movie'), 'movie');
+  assert.equal(resolveEffectiveShootMode('movie', 'still'), 'still');
+});
+

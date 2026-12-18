@@ -1,13 +1,17 @@
-import type {
-  CameraFocusFrame,
-  ExposureMode,
-  ExposureParam,
-  FocusPullStep,
-  ImageRect,
-  LiveHistogramMetrics,
-  OverlayTransform,
-  RecordingState,
-  ShootModeOverride,
+import {
+  VIDEO_PROXY_PRESETS,
+  type CameraFocusFrame,
+  type CameraSdMediaItem,
+  type ExposureMode,
+  type ExposureParam,
+  type FocusPullStep,
+  type ImageRect,
+  type LiveHistogramMetrics,
+  type OverlayTransform,
+  type RecordingState,
+  type ShootModeOverride,
+  type VideoProxyPreset,
+  type VideoProxyQuality,
 } from './types';
 
 export const SHUTTER_CANDIDATES: readonly string[] = [
@@ -873,4 +877,68 @@ export function resolveEffectiveShootMode(
   if (override === 'movie') return 'movie';
   return detectedShootMode;
 }
+
+/** Resolves a selectable video quality preset (720p / 1080p / 1080p HQ) with 1080p Full HD as default. */
+export function getVideoProxyPreset(quality?: VideoProxyQuality): VideoProxyPreset {
+  return (
+    VIDEO_PROXY_PRESETS.find((p) => p.id === quality) ??
+    VIDEO_PROXY_PRESETS[1]
+  );
+}
+
+/**
+ * Parses Sony ScalarWebAPI `/sony/avContent` `getContentList` entries into clean downloadable
+ * SD-card video/photo descriptors (Imaging Edge-style direct transfer).
+ */
+export function parseSonyAvContentList(rawItems: unknown): CameraSdMediaItem[] {
+  if (!Array.isArray(rawItems)) return [];
+  const items: CameraSdMediaItem[] = [];
+  for (let i = 0; i < rawItems.length; i++) {
+    const entry = rawItems[i] as Record<string, unknown> | null;
+    if (!entry || typeof entry !== 'object') continue;
+    const content = entry.content as Record<string, unknown> | undefined;
+    if (!content || typeof content !== 'object') continue;
+
+    const originals = Array.isArray(content.original) ? content.original : [];
+    const firstOrig = (originals[0] ?? null) as Record<string, unknown> | null;
+    const dlUrl =
+      (typeof firstOrig?.url === 'string' && firstOrig.url) ||
+      (typeof content.largeUrl === 'string' && content.largeUrl) ||
+      (typeof content.smallUrl === 'string' && content.smallUrl) ||
+      '';
+    if (!dlUrl.startsWith('http')) continue;
+
+    const kindRaw = typeof entry.contentKind === 'string' ? entry.contentKind.toLowerCase() : '';
+    const title =
+      (typeof firstOrig?.fileName === 'string' && firstOrig.fileName) ||
+      (typeof entry.title === 'string' && entry.title) ||
+      `SONY_${i + 1}`;
+    const isMovie =
+      kindRaw.includes('movie') ||
+      title.toLowerCase().endsWith('.mp4') ||
+      title.toLowerCase().endsWith('.mov');
+    const dotIdx = title.lastIndexOf('.');
+    const fileExt =
+      dotIdx >= 0 && dotIdx < title.length - 1
+        ? title.slice(dotIdx + 1).toUpperCase()
+        : isMovie
+          ? 'MP4'
+          : 'JPG';
+    const createdRaw = typeof entry.createdTime === 'string' ? entry.createdTime : '';
+    items.push({
+      uri: typeof entry.uri === 'string' && entry.uri ? entry.uri : dlUrl,
+      title,
+      kind: isMovie ? 'movie' : 'still',
+      createdTime: createdRaw.slice(0, 19).replace('T', ' '),
+      downloadUrl: dlUrl,
+      thumbnailUrl:
+        typeof content.thumbnailUrl === 'string' && content.thumbnailUrl.startsWith('http')
+          ? content.thumbnailUrl
+          : undefined,
+      fileExt,
+    });
+  }
+  return items;
+}
+
 

@@ -56,6 +56,7 @@ import de.alphaview.monitor.model.RailSide
 import de.alphaview.monitor.model.ShootModeOverride
 import de.alphaview.monitor.model.TransportMode
 import de.alphaview.monitor.model.UserSettings
+import de.alphaview.monitor.model.VideoProxyQuality
 import de.alphaview.monitor.model.ZebraLevel
 import de.alphaview.monitor.ui.theme.SignalRecRed
 import de.alphaview.monitor.ui.theme.TelemetryTextStyle
@@ -78,6 +79,8 @@ fun ConnectAndSettingsDialog(
     onToggleHistogram: (Boolean) -> Unit,
     onToggleFocusFrames: (Boolean) -> Unit,
     onToggleProxyVideo: (Boolean) -> Unit,
+    onSelectVideoProxyQuality: (VideoProxyQuality) -> Unit,
+    onToggleReleasePriorityFallback: (Boolean) -> Unit,
     onUpdateOverlays: (OverlaySettings) -> Unit,
     onSelectPostviewQuality: (PostviewTransferQuality) -> Unit,
     onExportPdf: () -> Unit,
@@ -217,6 +220,26 @@ fun ConnectAndSettingsDialog(
                     }
                 }
 
+                Spacer(Modifier.size(2.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Sofort-Auslöser (AF-Sperre überbrücken)", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                        Text(
+                            "Verhindert Foto-Hänger bei Sony Fokus-Priorität (AF-S/AF-C): löst bei Sperre kurz über MF aus und stellt AF sofort wieder her.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    Switch(
+                        checked = settings.releasePriorityFallback,
+                        onCheckedChange = onToggleReleasePriorityFallback,
+                    )
+                }
+
                 OutlinedTextField(
                     value = ssid,
                     onValueChange = { ssid = it },
@@ -286,9 +309,9 @@ fun ConnectAndSettingsDialog(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
-                        Text("720p Video-Clips für Galerie", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                        Text("Galerie Video-Clips (${settings.videoProxyQuality.shortLabel} · 30 fps)", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
                         Text(
-                            "Speichert bei Videoaufnahmen automatisch eine leichte 720p-MP4-Vorschau für Social Media.",
+                            "Speichert bei Videoaufnahmen sofort einen flüssigen 30-fps-Clip aus dem Livebild (${settings.videoProxyQuality.mbPerMinHint}). Volle 4K/60fps-Originale liegen auf der Kamera-SD (Galerie → Kamera-SD).",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
@@ -297,6 +320,22 @@ fun ConnectAndSettingsDialog(
                         checked = settings.recordProxyVideo,
                         onCheckedChange = onToggleProxyVideo,
                     )
+                }
+
+                if (settings.recordProxyVideo) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        VideoProxyQuality.entries.forEach { q ->
+                            ChoiceChipButton(
+                                label = q.label,
+                                selected = settings.videoProxyQuality == q,
+                                onClick = { onSelectVideoProxyQuality(q) },
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
+                    }
                 }
 
                 Spacer(Modifier.size(2.dp))

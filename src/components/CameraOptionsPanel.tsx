@@ -1,4 +1,5 @@
 import { X } from 'lucide-react';
+import { getVideoProxyPreset } from '../core/monitorMath';
 import type {
   AlphaViewSettings,
   CameraTelemetry,
@@ -246,7 +247,7 @@ export function CameraOptionsPanel({
           );
         })()}
 
-        {/* Extras: Live AF-Rahmen, 720p Clips & Demo-Modus-Test */}
+        {/* Extras: Live AF-Rahmen, Video-Clips & Demo-Modus-Test */}
         <div className="flex items-center gap-2 overflow-x-auto av-scroll-x pb-0.5">
           <span
             className="text-[11px] font-semibold w-14 shrink-0"
@@ -273,7 +274,7 @@ export function CameraOptionsPanel({
               className="min-h-[34px] px-3 rounded-xl border text-xs font-semibold whitespace-nowrap transition-colors"
               style={chipStyle(settings.recordProxyVideo)}
             >
-              720p Clips
+              {getVideoProxyPreset(settings.videoProxyQuality).shortLabel} Clips
             </button>
             {telemetry.transportKind === 'demo' && onSelectDemoShootMode && (
               <button

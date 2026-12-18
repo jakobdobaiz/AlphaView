@@ -4,7 +4,7 @@ import { CameraOptionsPanel } from './components/CameraOptionsPanel';
 import { ControlRail, type ActiveToolPanel } from './components/ControlRail';
 import { ExposurePanel } from './components/ExposurePanel';
 import { FocusPanel } from './components/FocusPanel';
-import { GallerySheet } from './components/GallerySheet';
+import { GallerySheet, type GalleryMediaTab } from './components/GallerySheet';
 import { LoupeZoomPanel } from './components/LoupeZoomPanel';
 import { MonitorViewport } from './components/MonitorViewport';
 import { OverlayPanel } from './components/OverlayPanel';
@@ -15,7 +15,11 @@ import { TopStatusBar } from './components/TopStatusBar';
 import { downloadAndroidProjectZip } from './core/androidExport';
 import { isDesktopApp, saveFileViaDesktop } from './core/desktopBridge';
 import { captureHighQualityPhoto } from './core/liveViewRenderer';
-import { computeLruPhotoBuffer, resolveEffectiveShootMode } from './core/monitorMath';
+import {
+  computeLruPhotoBuffer,
+  getVideoProxyPreset,
+  resolveEffectiveShootMode,
+} from './core/monitorMath';
 import { exportDiagnosticPdf } from './core/pdfReport';
 import { loadSettings, saveSettings } from './core/storage';
 import { TransportManager } from './core/transports';
@@ -23,6 +27,8 @@ import { useScreenWakeLock } from './hooks/usePWAInstall';
 import {
   DEFAULT_OVERLAY_TRANSFORM,
   type AlphaViewSettings,
+  type CameraSdMediaItem,
+  type CameraSdScanResult,
   type CameraTelemetry,
   type CapturedPhoto,
   type CapturedVideoClip,
@@ -60,7 +66,7 @@ export default function App() {
   const [selectedExpParam, setSelectedExpParam] = useState<ExposureParam>('iso');
   const [cleanMode, setCleanMode] = useState(false);
   const [galleryOpen, setGalleryOpen] = useState(false);
-  const [galleryInitialTab, setGalleryInitialTab] = useState<'photos' | 'videos'>('photos');
+  const [galleryInitialTab, setGalleryInitialTab] = useState<GalleryMediaTab>('photos');
   const [quickConnectOpen, setQuickConnectOpen] = useState(false);
   const [connectingTransport, setConnectingTransport] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -201,6 +207,10 @@ export default function App() {
   }, []);
 
   useEffect(() => {
+    managerRef.current.setReleasePriorityFallback(settings.releasePriorityFallback);
+  }, [settings.releasePriorityFallback]);
+
+  useEffect(() => {
     if (telemetry.recordingState !== 'recording') return;
     const id = window.setInterval(() => {
       setTelemetry((prev) =>
@@ -214,19 +224,20 @@ export default function App() {
     liveCanvasRef.current = canvas;
   }, []);
 
-  // Automatically record lightweight 720p Social-Media proxy clips from LiveView canvas during confirmed REC
+  // Automatically record smooth 30-FPS Social-Media clips in user-selected quality (720p / 1080p / 1080p HQ)
   useEffect(() => {
     const shouldRecord = telemetry.recordingState === 'recording' && settings.recordProxyVideo;
     if (shouldRecord && !mediaRecorderRef.current) {
       const canvas = liveCanvasRef.current;
+      const preset = getVideoProxyPreset(settings.videoProxyQuality);
       if (canvas && typeof canvas.captureStream === 'function' && typeof MediaRecorder !== 'undefined') {
         try {
-          videoThumbRef.current = canvas.toDataURL('image/jpeg', 0.72);
+          videoThumbRef.current = canvas.toDataURL('image/jpeg', 0.78);
         } catch {
           videoThumbRef.current = '';
         }
         try {
-          const stream = canvas.captureStream(25);
+          const stream = canvas.captureStream(preset.fps);
           const candidates = [
             'video/mp4',
             'video/webm;codecs=vp9',
@@ -235,8 +246,8 @@ export default function App() {
           ];
           const mimeType = candidates.find((m) => MediaRecorder.isTypeSupported(m)) ?? '';
           const recorder = mimeType
-            ? new MediaRecorder(stream, { mimeType, videoBitsPerSecond: 3_500_000 })
-            : new MediaRecorder(stream);
+            ? new MediaRecorder(stream, { mimeType, videoBitsPerSecond: preset.bitrateBps })
+            : new MediaRecorder(stream, { videoBitsPerSecond: preset.bitrateBps });
           videoChunksRef.current = [];
           videoRecStartRef.current = Date.now();
           recorder.ondataavailable = (ev) => {
@@ -259,13 +270,16 @@ export default function App() {
               now.getMinutes(),
             ).padStart(2, '0')}${String(now.getSeconds()).padStart(2, '0')}`;
             const durationSec = Math.max(1, Math.round((Date.now() - videoRecStartRef.current) / 1000));
+            const tag = preset.shortLabel.replace(/\s+/g, '_');
             const clip: CapturedVideoClip = {
               id: `vid_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-              filename: `AlphaView_720p_${stamp}.${ext}`,
+              filename: `AlphaView_${tag}_${stamp}.${ext}`,
               timestamp: Date.now(),
               durationSec,
-              width: 1280,
-              height: 720,
+              width: preset.width,
+              height: preset.height,
+              fps: preset.fps,
+              qualityLabel: `${preset.shortLabel} · ${preset.fps} fps`,
               sizeBytes: blob.size,
               blobUrl: URL.createObjectURL(blob),
               thumbUrl: videoThumbRef.current,
@@ -276,10 +290,10 @@ export default function App() {
             appendLog(
               'SYS',
               'info',
-              `720p Video-Clip bereit: ${clip.filename} (${Math.round(clip.sizeBytes / 1024)} KB).`,
+              `${preset.shortLabel} Video-Clip bereit (${preset.fps} fps): ${clip.filename} (${Math.round(clip.sizeBytes / 1024)} KB).`,
             );
             showSnackbar(
-              '720p Video-Clip bereit · Tippen für Galerie',
+              `${preset.shortLabel} Video-Clip bereit · Tippen für Galerie`,
               'success',
               clip.thumbUrl || undefined,
               'videos',
@@ -302,7 +316,13 @@ export default function App() {
         }
       }
     }
-  }, [telemetry.recordingState, settings.recordProxyVideo, appendLog, showSnackbar]);
+  }, [
+    telemetry.recordingState,
+    settings.recordProxyVideo,
+    settings.videoProxyQuality,
+    appendLog,
+    showSnackbar,
+  ]);
 
   const updateSettings = useCallback((patch: Partial<AlphaViewSettings>) => {
     setSettings((prev) => ({ ...prev, ...patch }));
@@ -661,7 +681,7 @@ export default function App() {
     setVideos((prev) =>
       prev.map((v) => (v.id === clip.id ? { ...v, savedToGallery: true } : v)),
     );
-    showSnackbar(`720p Clip gespeichert: ${clip.filename}`, 'success');
+    showSnackbar(`Video-Clip gespeichert: ${clip.filename}`, 'success');
   };
 
   const handleShareVideo = async (clip: CapturedVideoClip) => {
@@ -689,6 +709,90 @@ export default function App() {
     });
     showSnackbar('Video-Clip entfernt', 'info');
   };
+
+  const handleScanCameraSd = useCallback(async (): Promise<CameraSdScanResult> => {
+    const transport = managerRef.current.getActive();
+    if (!transport.listCameraSdMedia) {
+      return {
+        supported: false,
+        items: [],
+        message: 'Kamera-SD-Übertragung ist im aktuellen Verbindungsmodus nicht verfügbar.',
+      };
+    }
+    return transport.listCameraSdMedia();
+  }, []);
+
+  const handleDownloadCameraSdItem = useCallback(
+    async (item: CameraSdMediaItem) => {
+      const transport = managerRef.current.getActive();
+      showSnackbar(`Lade ${item.title} von Kamera-SD…`, 'loading');
+      if (telemetry.transportKind === 'demo') {
+        if (item.kind !== 'movie') {
+          const demoPhoto = await captureHighQualityPhoto(telemetry, 1.5);
+          const namedPhoto: CapturedPhoto = { ...demoPhoto, filename: item.title };
+          setPhotos((prev) => computeLruPhotoBuffer(prev, namedPhoto).items);
+          showSnackbar(`Original-Foto übertragen: ${item.title}`, 'success', namedPhoto.thumbUrl, 'photos');
+          return;
+        }
+        showSnackbar(
+          `Demo-Vorschau: Auf der echten ILCE-6600 wird ${item.title} direkt als Original-MP4 geladen.`,
+          'info',
+        );
+        return;
+      }
+
+      if (!transport.downloadCameraSdMedia) {
+        showSnackbar('SD-Download im aktuellen Transport nicht unterstützt.', 'info');
+        return;
+      }
+      const blob = await transport.downloadCameraSdMedia(item);
+      if (!blob || blob.size === 0) {
+        showSnackbar(`Download von ${item.title} fehlgeschlagen.`, 'info');
+        return;
+      }
+      const objectUrl = URL.createObjectURL(blob);
+      if (item.kind === 'movie') {
+        const clip: CapturedVideoClip = {
+          id: `sd_vid_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+          filename: item.title,
+          timestamp: Date.now(),
+          durationSec: 1,
+          width: 1920,
+          height: 1080,
+          fps: 50,
+          qualityLabel: 'Kamera-SD Original',
+          sizeBytes: blob.size,
+          blobUrl: objectUrl,
+          thumbUrl: '',
+          mimeType: blob.type || 'video/mp4',
+          savedToGallery: false,
+        };
+        setVideos((prev) => [clip, ...prev].slice(0, 60));
+        showSnackbar(`Original-Video übertragen: ${item.title}`, 'success', undefined, 'videos');
+      } else {
+        const photo: CapturedPhoto = {
+          id: `sd_img_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+          filename: item.title,
+          timestamp: Date.now(),
+          thumbUrl: objectUrl,
+          previewUrl: objectUrl,
+          hqBlobUrl: objectUrl,
+          hqSizeBytes: blob.size,
+          width: 6000,
+          height: 4000,
+          shutterSpeed: telemetry.shutterSpeed,
+          fNumber: telemetry.fNumber,
+          iso: telemetry.iso,
+          ev: telemetry.ev,
+          exposureMode: telemetry.exposureMode,
+          savedToGallery: false,
+        };
+        setPhotos((prev) => computeLruPhotoBuffer(prev, photo).items);
+        showSnackbar(`Original-Foto übertragen: ${item.title}`, 'success', objectUrl, 'photos');
+      }
+    },
+    [showSnackbar, telemetry],
+  );
 
   const handleOpenSettingsTab = useCallback((tab: SettingsTab) => {
     setSettingsTab(tab);
@@ -873,7 +977,7 @@ export default function App() {
         )}
       </main>
 
-      {/* Photo & 720p Video Gallery */}
+      {/* Photo, Video & Kamera-SD Gallery */}
       {galleryOpen && (
         <GallerySheet
           photos={photos}
@@ -889,6 +993,8 @@ export default function App() {
           onSaveVideo={handleSaveVideo}
           onShareVideo={handleShareVideo}
           onDeleteVideo={handleDeleteVideo}
+          onScanCameraSd={handleScanCameraSd}
+          onDownloadCameraSdItem={handleDownloadCameraSdItem}
           onCaptureNew={handleTakePhoto}
           onClose={() => setGalleryOpen(false)}
         />

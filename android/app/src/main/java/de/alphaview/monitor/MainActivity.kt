@@ -249,12 +249,17 @@ class MainActivity : ComponentActivity() {
                 )
             }
 
-            // Automatische 720p Social-Media-Proxy-Aufnahme während bestätigter Kamera-Videoaufnahme
+            LaunchedEffect(settings.releasePriorityFallback) {
+                wifiTransport.configureReleasePriorityFallback(settings.releasePriorityFallback)
+            }
+
+            // Automatische 30-fps Video-Clip-Aufnahme (720p / 1080p / 1080p HQ) während bestätigter Kamera-Videoaufnahme
             var proxyRecordingActive by remember { mutableStateOf(false) }
-            LaunchedEffect(cameraState.recordingState, settings.recordProxyVideo) {
+            LaunchedEffect(cameraState.recordingState, settings.recordProxyVideo, settings.videoProxyQuality) {
                 val shouldRecord = cameraState.recordingState == RecordingState.RECORDING && settings.recordProxyVideo
                 if (shouldRecord && !proxyRecordingActive) {
-                    val started = withContext(Dispatchers.Default) { videoRepo.startProxyRecording() }
+                    val q = settings.videoProxyQuality
+                    val started = withContext(Dispatchers.Default) { videoRepo.startProxyRecording(q) }
                     proxyRecordingActive = started
                 } else if (!shouldRecord && proxyRecordingActive) {
                     proxyRecordingActive = false
@@ -262,7 +267,7 @@ class MainActivity : ComponentActivity() {
                     if (savedClip != null) {
                         val mb = savedClip.sizeBytes / (1024f * 1024f)
                         showToast(
-                            text = "720p Video-Clip bereit (${"%.1f".format(mb)} MB) · Tippen für Galerie",
+                            text = "${savedClip.qualityLabel} bereit (${"%.1f".format(mb)} MB) · Tippen für Galerie",
                             kind = ToastKind.SUCCESS,
                             previewFile = savedClip.thumbFile,
                         )
@@ -274,9 +279,8 @@ class MainActivity : ComponentActivity() {
                 activeTransport.liveViewFrames.collect { frame ->
                     latestFrame = frame
                     if (latestRecState == RecordingState.RECORDING && latestRecordProxy) {
-                        withContext(Dispatchers.Default) {
-                            videoRepo.submitLiveViewFrame(frame.bitmap)
-                        }
+                        // O(1) nicht-blockierend – bremst LiveView-FPS niemals aus!
+                        videoRepo.submitLiveViewFrame(frame.bitmap)
                     }
                 }
             }
@@ -341,7 +345,7 @@ class MainActivity : ComponentActivity() {
                                 },
                                 onSaveVideo = { clip ->
                                     scope.launch {
-                                        showToast("Speichere 720p Video…", ToastKind.LOADING)
+                                        showToast("Speichere Video…", ToastKind.LOADING)
                                         val ok = videoRepo.saveClipToMediaStore(clip)
                                         showToast(
                                             if (ok) "Video in Filme/AlphaView gespeichert" else "Video-Speichern fehlgeschlagen",
@@ -354,7 +358,7 @@ class MainActivity : ComponentActivity() {
                                     val intent = videoRepo.buildShareClipIntent(clip)
                                     if (intent != null) {
                                         runCatching {
-                                            startActivity(Intent.createChooser(intent, "AlphaView 720p Clip teilen"))
+                                            startActivity(Intent.createChooser(intent, "AlphaView Video teilen"))
                                         }
                                     } else {
                                         showToast("Video zum Teilen nicht gefunden", ToastKind.ERROR)
@@ -363,6 +367,34 @@ class MainActivity : ComponentActivity() {
                                 onDeleteVideo = { clipId ->
                                     videoRepo.deleteClip(clipId)
                                     showToast("Video-Clip entfernt", ToastKind.INFO)
+                                },
+                                onScanCameraSd = { activeTransport.listCameraSdMedia() },
+                                onDownloadCameraSdItem = { sdItem, onProg ->
+                                    showToast("Lade ${sdItem.title} von Kamera-SD…", ToastKind.LOADING)
+                                    val bytes = activeTransport.downloadCameraSdMedia(sdItem, onProg)
+                                    if (bytes == null || bytes.isEmpty()) {
+                                        showToast("Download von Kamera fehlgeschlagen", ToastKind.ERROR)
+                                        false
+                                    } else if (sdItem.kind == "movie") {
+                                        val clip = videoRepo.ingestExternalCameraVideo(bytes, sdItem.title)
+                                        if (clip != null) {
+                                            showToast("Kamera-Video bereit (${clip.qualityLabel})", ToastKind.SUCCESS, clip.thumbFile)
+                                            true
+                                        } else {
+                                            showToast("Video konnte nicht importiert werden", ToastKind.ERROR)
+                                            false
+                                        }
+                                    } else {
+                                        val cached = photoRepo.ingestOriginalHqJpeg(
+                                            originalBytes = bytes,
+                                            shutter = cameraState.shutterSpeed,
+                                            fNumber = cameraState.fNumber,
+                                            iso = cameraState.iso,
+                                            ev = cameraState.ev,
+                                        )
+                                        showToast("Original-Foto von Kamera-SD geladen", ToastKind.SUCCESS, cached.thumbFile)
+                                        true
+                                    }
                                 },
                                 onClose = { showGallery = false },
                             )
@@ -431,6 +463,12 @@ class MainActivity : ComponentActivity() {
                                 },
                                 onToggleProxyVideo = { enabled ->
                                     scope.launch { settingsRepo.update { it.copy(recordProxyVideo = enabled) } }
+                                },
+                                onSelectVideoProxyQuality = { quality ->
+                                    scope.launch { settingsRepo.update { it.copy(videoProxyQuality = quality) } }
+                                },
+                                onToggleReleasePriorityFallback = { enabled ->
+                                    scope.launch { settingsRepo.update { it.copy(releasePriorityFallback = enabled) } }
                                 },
                                 onUpdateOverlays = { nextOverlays ->
                                     scope.launch { settingsRepo.update { it.copy(overlays = nextOverlays) } }

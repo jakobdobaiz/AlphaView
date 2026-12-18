@@ -4,6 +4,7 @@ import { getAndroidProjectFiles } from '../core/androidExport';
 import {
   DEFAULT_OVERLAY_TRANSFORM,
   THEME_OPTIONS,
+  VIDEO_PROXY_PRESETS,
   type AlphaViewSettings,
   type CameraTelemetry,
   type DiagnosticLogEntry,
@@ -472,33 +473,126 @@ export function SettingsSheet({
 
                 <button
                   type="button"
-                  aria-pressed={settings.recordProxyVideo}
-                  data-testid="settings-proxy-video-toggle"
+                  aria-pressed={settings.releasePriorityFallback}
+                  data-testid="settings-release-fallback-toggle"
                   onClick={() =>
-                    onUpdateSettings({ recordProxyVideo: !settings.recordProxyVideo })
+                    onUpdateSettings({
+                      releasePriorityFallback: !settings.releasePriorityFallback,
+                    })
                   }
                   className="w-full min-h-[52px] px-3.5 py-2.5 rounded-xl border flex items-center justify-between gap-3 text-left transition-colors"
                   style={{
-                    backgroundColor: settings.recordProxyVideo ? 'var(--av-accent-soft)' : 'var(--av-surface)',
-                    borderColor: settings.recordProxyVideo ? 'var(--av-accent)' : 'var(--av-border)',
+                    backgroundColor: settings.releasePriorityFallback
+                      ? 'var(--av-accent-soft)'
+                      : 'var(--av-surface)',
+                    borderColor: settings.releasePriorityFallback
+                      ? 'var(--av-accent)'
+                      : 'var(--av-border)',
                   }}
                 >
                   <div>
-                    <div className="text-sm font-semibold">720p Video-Clips für Galerie &amp; Social Media</div>
+                    <div className="text-sm font-semibold">
+                      Sofort-Auslöser (AF-Sperre überbrücken)
+                    </div>
                     <div className="text-xs" style={{ color: 'var(--av-text-muted)' }}>
-                      Speichert bei laufender Aufnahme automatisch einen leichten 720p-Clip ohne WLAN-Verzögerung.
+                      Wenn die Sony bei AF-S/AF-C blockiert (Fehler 1 / 40400), schaltet AlphaView kurz auf MF, löst sofort aus und stellt AF direkt wieder her.
                     </div>
                   </div>
                   <span
                     className="px-2.5 py-1 rounded-lg text-xs font-bold shrink-0"
                     style={{
-                      backgroundColor: settings.recordProxyVideo ? 'var(--av-accent)' : 'var(--av-bg)',
-                      color: settings.recordProxyVideo ? 'var(--av-accent-fg)' : 'var(--av-text-muted)',
+                      backgroundColor: settings.releasePriorityFallback
+                        ? 'var(--av-accent)'
+                        : 'var(--av-bg)',
+                      color: settings.releasePriorityFallback
+                        ? 'var(--av-accent-fg)'
+                        : 'var(--av-text-muted)',
                     }}
                   >
-                    {settings.recordProxyVideo ? 'AN' : 'AUS'}
+                    {settings.releasePriorityFallback ? 'AN' : 'AUS'}
                   </span>
                 </button>
+
+                <div
+                  className="rounded-xl border p-3.5 space-y-3"
+                  style={{
+                    backgroundColor: settings.recordProxyVideo
+                      ? 'var(--av-accent-soft)'
+                      : 'var(--av-surface)',
+                    borderColor: settings.recordProxyVideo
+                      ? 'var(--av-accent)'
+                      : 'var(--av-border)',
+                  }}
+                >
+                  <button
+                    type="button"
+                    aria-pressed={settings.recordProxyVideo}
+                    data-testid="settings-proxy-video-toggle"
+                    onClick={() =>
+                      onUpdateSettings({ recordProxyVideo: !settings.recordProxyVideo })
+                    }
+                    className="w-full flex items-center justify-between gap-3 text-left"
+                  >
+                    <div>
+                      <div className="text-sm font-semibold">
+                        Video-Clips für Galerie &amp; Social Media
+                      </div>
+                      <div className="text-xs" style={{ color: 'var(--av-text-muted)' }}>
+                        Konstanter 30-FPS-Mitschnitt ohne das Kamera-WLAN zu bremsen. Für volle 4K/60p-Originale nutze den Tab „Kamera-SD“ in der Galerie.
+                      </div>
+                    </div>
+                    <span
+                      className="px-2.5 py-1 rounded-lg text-xs font-bold shrink-0"
+                      style={{
+                        backgroundColor: settings.recordProxyVideo
+                          ? 'var(--av-accent)'
+                          : 'var(--av-bg)',
+                        color: settings.recordProxyVideo
+                          ? 'var(--av-accent-fg)'
+                          : 'var(--av-text-muted)',
+                      }}
+                    >
+                      {settings.recordProxyVideo ? 'AN' : 'AUS'}
+                    </span>
+                  </button>
+
+                  <div className="grid grid-cols-3 gap-2">
+                    {VIDEO_PROXY_PRESETS.map((preset) => {
+                      const active = settings.videoProxyQuality === preset.id;
+                      return (
+                        <button
+                          key={preset.id}
+                          type="button"
+                          aria-pressed={active}
+                          data-testid={`video-quality-${preset.id}`}
+                          onClick={() =>
+                            onUpdateSettings({
+                              videoProxyQuality: preset.id,
+                              recordProxyVideo: true,
+                            })
+                          }
+                          className="min-h-[54px] px-2.5 py-2 rounded-xl border text-left transition-colors flex flex-col justify-center"
+                          style={{
+                            backgroundColor: active ? 'var(--av-accent)' : 'var(--av-bg)',
+                            borderColor: active ? 'var(--av-accent)' : 'var(--av-border)',
+                            color: active ? 'var(--av-accent-fg)' : 'var(--av-text)',
+                          }}
+                        >
+                          <span className="text-xs font-bold leading-tight">{preset.label}</span>
+                          <span
+                            className="text-[10px] font-telemetry mt-0.5 leading-tight"
+                            style={{
+                              color: active ? 'var(--av-accent-fg)' : 'var(--av-text-muted)',
+                              opacity: active ? 0.9 : 1,
+                            }}
+                          >
+                            {preset.fps} fps · {preset.mbPerMinHint}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
 
                 <p className="text-xs" style={{ color: 'var(--av-text-muted)' }}>
                   Tipp: Im Monitor das Raster-Symbol lange gedrückt halten für Schnellauswahl, Spiegeln, Drehen &amp; direktes Verschieben im Bild.

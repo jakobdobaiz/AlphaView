@@ -16,6 +16,7 @@ import de.alphaview.monitor.model.RailSide
 import de.alphaview.monitor.model.ShootModeOverride
 import de.alphaview.monitor.model.TransportMode
 import de.alphaview.monitor.model.UserSettings
+import de.alphaview.monitor.model.VideoProxyQuality
 import de.alphaview.monitor.model.ZebraLevel
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
@@ -45,6 +46,8 @@ class SettingsRepository(private val context: Context) {
         val LOUPE_ZOOM = floatPreferencesKey("loupe_zoom")
         val SHOW_AF_FRAMES = booleanPreferencesKey("show_af_frames")
         val RECORD_PROXY_VIDEO = booleanPreferencesKey("record_proxy_video")
+        val VIDEO_PROXY_QUALITY = stringPreferencesKey("video_proxy_quality")
+        val RELEASE_PRIORITY_FALLBACK = booleanPreferencesKey("release_priority_fallback")
         val POSTVIEW_QUALITY = stringPreferencesKey("postview_quality")
         val OV_REELS = booleanPreferencesKey("ov_reels")
         val OV_PHI = booleanPreferencesKey("ov_phi")
@@ -88,6 +91,9 @@ class SettingsRepository(private val context: Context) {
             loupeZoom = (p[Keys.LOUPE_ZOOM] ?: 2.0f).coerceIn(1.0f, 4.0f),
             showCameraFocusFrames = p[Keys.SHOW_AF_FRAMES] ?: true,
             recordProxyVideo = p[Keys.RECORD_PROXY_VIDEO] ?: true,
+            videoProxyQuality = p[Keys.VIDEO_PROXY_QUALITY]?.let { runCatching { VideoProxyQuality.valueOf(it) }.getOrNull() }
+                ?: VideoProxyQuality.FHD_1080P,
+            releasePriorityFallback = p[Keys.RELEASE_PRIORITY_FALLBACK] ?: true,
             postviewQuality = p[Keys.POSTVIEW_QUALITY]?.let { runCatching { PostviewTransferQuality.valueOf(it) }.getOrNull() }
                 ?: PostviewTransferQuality.FAST_2M,
             overlays = OverlaySettings(
@@ -130,6 +136,8 @@ class SettingsRepository(private val context: Context) {
             p[Keys.LOUPE_ZOOM] = next.loupeZoom.coerceIn(1.0f, 4.0f)
             p[Keys.SHOW_AF_FRAMES] = next.showCameraFocusFrames
             p[Keys.RECORD_PROXY_VIDEO] = next.recordProxyVideo
+            p[Keys.VIDEO_PROXY_QUALITY] = next.videoProxyQuality.name
+            p[Keys.RELEASE_PRIORITY_FALLBACK] = next.releasePriorityFallback
             p[Keys.POSTVIEW_QUALITY] = next.postviewQuality.name
             p[Keys.OV_REELS] = next.overlays.reels916
             p[Keys.OV_PHI] = next.overlays.goldenRatio

@@ -12,10 +12,12 @@ import {
   deriveWifiCapabilities,
   formatFileSize,
   formatRecTimer,
+  getVideoProxyPreset,
   inferSonyShootMode,
   isExposureParamAutoControlled,
   mapSonyCameraStatusToRecordingState,
   mirrorFocusFrame,
+  parseSonyAvContentList,
   parseSonyFrameInfoPayload,
   parseSonyLiveViewPacket,
   resolveEffectiveShootMode,
@@ -406,4 +408,90 @@ test('resolveEffectiveShootMode respects auto detection and manual Foto/Video ov
   assert.equal(resolveEffectiveShootMode('still', 'movie'), 'movie');
   assert.equal(resolveEffectiveShootMode('movie', 'still'), 'still');
 });
+
+
+test('getVideoProxyPreset resolves 720p, 1080p, 1080p_hq and defaults safely to 1080p at 30 fps', () => {
+  const hd = getVideoProxyPreset('720p');
+  assert.equal(hd.width, 1280);
+  assert.equal(hd.height, 720);
+  assert.equal(hd.fps, 30);
+  assert.equal(hd.bitrateBps, 4_000_000);
+
+  const fhd = getVideoProxyPreset('1080p');
+  assert.equal(fhd.width, 1920);
+  assert.equal(fhd.height, 1080);
+  assert.equal(fhd.fps, 30);
+  assert.equal(fhd.bitrateBps, 8_000_000);
+
+  const hq = getVideoProxyPreset('1080p_hq');
+  assert.equal(hq.width, 1920);
+  assert.equal(hq.height, 1080);
+  assert.equal(hq.fps, 30);
+  assert.equal(hq.bitrateBps, 14_000_000);
+
+  const fallback = getVideoProxyPreset(undefined);
+  assert.equal(fallback.id, '1080p');
+  assert.equal(fallback.width, 1920);
+  assert.equal(fallback.height, 1080);
+  assert.equal(fallback.fps, 30);
+});
+
+test('parseSonyAvContentList parses Sony MP4 videos and 24MP JPEGs and skips invalid entries', () => {
+  const payload = [
+    {
+      uri: 'video:content?contentId=0001',
+      title: 'C0014.MP4',
+      contentKind: 'movie_mp4',
+      createdTime: '2026-12-18T11:20:00+01:00',
+      content: {
+        original: [
+          {
+            fileName: 'C0014.MP4',
+            url: 'http://192.168.122.1:8080/content/C0014.MP4',
+          },
+        ],
+        thumbnailUrl: 'http://192.168.122.1:8080/thumb/C0014.JPG',
+      },
+    },
+    {
+      uri: 'image:content?contentId=0002',
+      title: 'DSC04812.JPG',
+      contentKind: 'still',
+      createdTime: '2026-12-18T11:21:15+01:00',
+      content: {
+        original: [
+          {
+            fileName: 'DSC04812.JPG',
+            url: 'http://192.168.122.1:8080/content/DSC04812.JPG',
+          },
+        ],
+      },
+    },
+    {
+      uri: 'video:content?contentId=bad',
+      title: 'BROKEN.MP4',
+      contentKind: 'movie_mp4',
+      content: {
+        original: [{ url: 'not-a-valid-http-url' }],
+      },
+    },
+  ];
+
+  const items = parseSonyAvContentList(payload);
+  assert.equal(items.length, 2);
+
+  assert.equal(items[0].uri, 'video:content?contentId=0001');
+  assert.equal(items[0].title, 'C0014.MP4');
+  assert.equal(items[0].kind, 'movie');
+  assert.equal(items[0].fileExt, 'MP4');
+  assert.equal(items[0].downloadUrl, 'http://192.168.122.1:8080/content/C0014.MP4');
+  assert.equal(items[0].thumbnailUrl, 'http://192.168.122.1:8080/thumb/C0014.JPG');
+
+  assert.equal(items[1].uri, 'image:content?contentId=0002');
+  assert.equal(items[1].title, 'DSC04812.JPG');
+  assert.equal(items[1].kind, 'still');
+  assert.equal(items[1].fileExt, 'JPG');
+  assert.equal(items[1].downloadUrl, 'http://192.168.122.1:8080/content/DSC04812.JPG');
+});
+
 

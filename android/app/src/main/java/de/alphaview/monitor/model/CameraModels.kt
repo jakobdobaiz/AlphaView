@@ -93,6 +93,36 @@ enum class PostviewTransferQuality(val label: String, val sonyValue: String) {
     ORIGINAL("Original (24 MP)", "Original"),
 }
 
+enum class VideoProxyQuality(
+    val label: String,
+    val shortLabel: String,
+    val width: Int,
+    val height: Int,
+    val bitrateBps: Int,
+    val fps: Int,
+    val mbPerMinHint: String,
+) {
+    HD_720P("720p Kompakt", "720p", 1280, 720, 4_000_000, 30, "~30 MB/Min."),
+    FHD_1080P("1080p Full HD", "1080p", 1920, 1080, 8_000_000, 30, "~60 MB/Min."),
+    FHD_1080P_HQ("1080p HQ", "1080p HQ", 1920, 1080, 14_000_000, 30, "~105 MB/Min."),
+}
+
+data class CameraSdMediaItem(
+    val uri: String,
+    val title: String,
+    val kind: String, // "movie" | "still"
+    val createdTime: String,
+    val downloadUrl: String,
+    val thumbnailUrl: String? = null,
+    val fileExt: String = "MP4",
+)
+
+data class CameraSdScanResult(
+    val items: List<CameraSdMediaItem>,
+    val supported: Boolean,
+    val message: String,
+)
+
 data class OverlaySettings(
     val reels916: Boolean = false,
     val goldenRatio: Boolean = false,
@@ -178,6 +208,8 @@ data class UserSettings(
     val loupeZoom: Float = 2.0f,
     val showCameraFocusFrames: Boolean = true,
     val recordProxyVideo: Boolean = true,
+    val videoProxyQuality: VideoProxyQuality = VideoProxyQuality.FHD_1080P,
+    val releasePriorityFallback: Boolean = true,
     val postviewQuality: PostviewTransferQuality = PostviewTransferQuality.FAST_2M,
     val galleryViewMode: GalleryViewMode = GalleryViewMode.GRID,
     val overlays: OverlaySettings = OverlaySettings(),
@@ -238,6 +270,7 @@ data class CameraState(
     val canSetEv: Boolean = true,
     val focusPlane: Float = 0.42f,
     val halfPressActive: Boolean = false,
+    val shutterBusy: Boolean = false,
     val zoomRatio: Float = 1.0f,
     val isRecording: Boolean = false,
     val recordingState: RecordingState = RecordingState.IDLE,
@@ -279,6 +312,8 @@ data class CachedVideoClip(
     val sizeBytes: Long,
     val width: Int,
     val height: Int,
+    val fps: Int = 30,
+    val qualityLabel: String = "${height}p · 30 fps",
     val savedToMediaStore: Boolean = false,
 )
 

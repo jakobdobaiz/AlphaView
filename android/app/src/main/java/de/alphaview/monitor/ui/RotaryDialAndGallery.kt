@@ -58,11 +58,13 @@ import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.SelectAll
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Videocam
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -104,6 +106,8 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import de.alphaview.monitor.model.CachedPhoto
 import de.alphaview.monitor.model.CachedVideoClip
+import de.alphaview.monitor.model.CameraSdMediaItem
+import de.alphaview.monitor.model.CameraSdScanResult
 import de.alphaview.monitor.model.GalleryViewMode
 import de.alphaview.monitor.ui.theme.SignalRecRed
 import de.alphaview.monitor.ui.theme.TelemetryTextStyle
@@ -408,13 +412,20 @@ fun GalleryBrowserSheet(
     onSaveVideo: (CachedVideoClip) -> Unit,
     onShareVideo: (CachedVideoClip) -> Unit,
     onDeleteVideo: (String) -> Unit,
+    onScanCameraSd: suspend () -> CameraSdScanResult,
+    onDownloadCameraSdItem: suspend (CameraSdMediaItem, (Int) -> Unit) -> Boolean,
     onClose: () -> Unit,
 ) {
     val haptic = LocalHapticFeedback.current
-    var mediaTab by remember { mutableStateOf(0) } // 0 = Fotos, 1 = Videos (720p Social-Media-Proxy)
+    val scope = rememberCoroutineScope()
+    var mediaTab by remember { mutableStateOf(0) } // 0 = Fotos, 1 = Videos, 2 = Kamera-SD (avContent)
     var playingVideo by remember { mutableStateOf<CachedVideoClip?>(null) }
     var selectedId by remember(photos) { mutableStateOf(photos.firstOrNull()?.id) }
     var multiSelectedIds by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var sdLoading by remember { mutableStateOf(false) }
+    var sdResult by remember { mutableStateOf<CameraSdScanResult?>(null) }
+    var downloadingUri by remember { mutableStateOf<String?>(null) }
+    var downloadProgress by remember { mutableIntStateOf(0) }
     val selectionMode = mediaTab == 0 && multiSelectedIds.isNotEmpty()
     val activePhoto = photos.firstOrNull { it.id == selectedId } ?: photos.firstOrNull()
 
@@ -519,18 +530,18 @@ fun GalleryBrowserSheet(
                         ) {
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
-                                    text = if (mediaTab == 0) {
-                                        when (photos.size) {
+                                    text = when (mediaTab) {
+                                        0 -> when (photos.size) {
                                             0 -> "Galerie"
                                             1 -> "Galerie (1 Foto)"
                                             else -> "Galerie (${photos.size} Fotos)"
                                         }
-                                    } else {
-                                        when (videos.size) {
-                                            0 -> "Videos (720p)"
+                                        1 -> when (videos.size) {
+                                            0 -> "Videos"
                                             1 -> "Videos (1 Clip)"
                                             else -> "Videos (${videos.size} Clips)"
                                         }
+                                        else -> "Kamera-SD (Transfer)"
                                     },
                                     fontWeight = FontWeight.Bold,
                                     fontSize = 17.sp,
@@ -538,10 +549,10 @@ fun GalleryBrowserSheet(
                                     overflow = TextOverflow.Ellipsis,
                                 )
                                 Text(
-                                    text = if (mediaTab == 0) {
-                                        "Lange drücken für Mehrfachauswahl"
-                                    } else {
-                                        "Schlanke 720p MP4-Clips direkt für Social Media"
+                                    text = when (mediaTab) {
+                                        0 -> "Lange drücken für Mehrfachauswahl"
+                                        1 -> "30-fps MP4-Clips (720p / 1080p / HQ) & SD-Importe"
+                                        else -> "Original-Videos & Fotos direkt von der Sony SD-Karte"
                                     },
                                     fontSize = 11.sp,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -573,7 +584,7 @@ fun GalleryBrowserSheet(
                     }
                 }
 
-                // Fotos / Videos Umschalter
+                // Fotos / Videos / Kamera-SD Umschalter
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -583,7 +594,7 @@ fun GalleryBrowserSheet(
                         .padding(4.dp),
                     horizontalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
-                    listOf("Fotos (${photos.size})", "Videos (${videos.size})").forEachIndexed { idx, label ->
+                    listOf("Fotos (${photos.size})", "Videos (${videos.size})", "Kamera-SD").forEachIndexed { idx, label ->
                         val active = mediaTab == idx
                         Box(
                             modifier = Modifier
@@ -594,6 +605,13 @@ fun GalleryBrowserSheet(
                                 .clickable {
                                     mediaTab = idx
                                     if (idx != 0) multiSelectedIds = emptySet()
+                                    if (idx == 2 && sdResult == null && !sdLoading) {
+                                        scope.launch {
+                                            sdLoading = true
+                                            sdResult = onScanCameraSd()
+                                            sdLoading = false
+                                        }
+                                    }
                                 },
                             contentAlignment = Alignment.Center,
                         ) {
@@ -607,6 +625,127 @@ fun GalleryBrowserSheet(
                             )
                         }
                     }
+                }
+
+                if (mediaTab == 2) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Button(
+                            onClick = {
+                                if (!sdLoading) {
+                                    scope.launch {
+                                        sdLoading = true
+                                        sdResult = onScanCameraSd()
+                                        sdLoading = false
+                                    }
+                                }
+                            },
+                            shape = RoundedCornerShape(11.dp),
+                            enabled = !sdLoading && downloadingUri == null,
+                            modifier = Modifier.heightIn(min = 42.dp),
+                        ) {
+                            Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text(if (sdLoading) "Lese SD-Karte…" else "SD-Karte auslesen", fontSize = 12.sp)
+                        }
+                        sdResult?.let { res ->
+                            Text(
+                                text = res.message,
+                                fontSize = 11.sp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.weight(1f),
+                                maxLines = 3,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+
+                    val itemsList = sdResult?.items.orEmpty()
+                    if (sdLoading) {
+                        Box(modifier = Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
+                            CircularProgressIndicator()
+                        }
+                    } else if (itemsList.isEmpty()) {
+                        Box(modifier = Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
+                            Text(
+                                text = sdResult?.message
+                                    ?: "Tippe auf „SD-Karte auslesen“, um Original-Videos (volle Kamera-Auflösung & FPS) oder Fotos wie bei Imaging Edge direkt von deiner Sony ILCE-6600 zu laden.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(20.dp),
+                            )
+                        }
+                    } else {
+                        LazyColumn(
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            items(itemsList, key = { it.uri }) { sdItem ->
+                                val isBusy = downloadingUri == sdItem.uri
+                                Surface(
+                                    shape = RoundedCornerShape(12.dp),
+                                    color = MaterialTheme.colorScheme.surface,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .border(1.dp, MaterialTheme.colorScheme.outline, RoundedCornerShape(12.dp)),
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(10.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                    ) {
+                                        Icon(
+                                            imageVector = if (sdItem.kind == "movie") Icons.Rounded.Videocam else Icons.Rounded.Download,
+                                            contentDescription = null,
+                                            tint = MaterialTheme.colorScheme.primary,
+                                            modifier = Modifier.size(24.dp),
+                                        )
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(
+                                                text = sdItem.title,
+                                                fontWeight = FontWeight.SemiBold,
+                                                fontSize = 13.sp,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                            Text(
+                                                text = "${if (sdItem.kind == "movie") "Video" else "Foto"} · ${sdItem.fileExt}${if (sdItem.createdTime.isNotBlank()) " · ${sdItem.createdTime}" else ""}",
+                                                fontSize = 11.sp,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                maxLines = 1,
+                                            )
+                                        }
+                                        Button(
+                                            onClick = {
+                                                if (downloadingUri == null) {
+                                                    scope.launch {
+                                                        downloadingUri = sdItem.uri
+                                                        downloadProgress = 0
+                                                        onDownloadCameraSdItem(sdItem) { pct -> downloadProgress = pct }
+                                                        downloadingUri = null
+                                                    }
+                                                }
+                                            },
+                                            enabled = downloadingUri == null,
+                                            shape = RoundedCornerShape(10.dp),
+                                            modifier = Modifier.heightIn(min = 38.dp),
+                                            contentPadding = PaddingValues(horizontal = 12.dp),
+                                        ) {
+                                            Text(
+                                                text = if (isBusy) "$downloadProgress%" else "Laden",
+                                                fontSize = 12.sp,
+                                                maxLines = 1,
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    return@Column
                 }
 
                 if (mediaTab == 1) {
@@ -629,7 +768,7 @@ fun GalleryBrowserSheet(
                                     fontSize = 14.sp,
                                 )
                                 Text(
-                                    text = "Sobald du eine Videoaufnahme startest, speichert AlphaView automatisch eine schnelle 720p-MP4-Vorschau für Social Media (Original liegt in voller Qualität auf der SD-Karte).",
+                                    text = "Bei einer Videoaufnahme speichert AlphaView automatisch einen flüssigen 30-fps-Clip (720p / 1080p / 1080p HQ, wählbar in den Einstellungen). Originale in voller Kamera-FPS findest du auch unter „Kamera-SD“.",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
@@ -698,7 +837,7 @@ fun GalleryBrowserSheet(
                                                 horizontalArrangement = Arrangement.spacedBy(5.dp),
                                                 verticalAlignment = Alignment.CenterVertically,
                                             ) {
-                                                Text("720p MP4", color = Color(0xFF8BE2A8), fontSize = 10.sp, fontWeight = FontWeight.Bold)
+                                                Text(clip.qualityLabel, color = Color(0xFF8BE2A8), fontSize = 10.sp, fontWeight = FontWeight.Bold)
                                                 Text("$durText · ${"%.1f".format(sizeMb)} MB", style = TelemetryTextStyle, color = Color.White, fontSize = 10.sp)
                                             }
                                         }

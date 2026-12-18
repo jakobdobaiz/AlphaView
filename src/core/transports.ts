@@ -17,10 +17,13 @@ import {
   deriveWifiCapabilities,
   inferSonyShootMode,
   mapSonyCameraStatusToRecordingState,
+  parseSonyAvContentList,
 } from './monitorMath';
 import type {
   ActiveTransportKind,
   CameraFocusFrame,
+  CameraSdMediaItem,
+  CameraSdScanResult,
   CameraTelemetry,
   ExposureMode,
   FocusLockStatus,
@@ -80,6 +83,9 @@ export interface CameraTransport {
   stepZoom(direction: 'in' | 'out'): Promise<void>;
   toggleMovieRec(onStateChange?: (snap: CameraTelemetry) => void): Promise<boolean>;
   actTakePicture(): Promise<TakePictureResult>;
+  setReleasePriorityFallback?(enabled: boolean): void;
+  listCameraSdMedia?(): Promise<CameraSdScanResult>;
+  downloadCameraSdMedia?(item: CameraSdMediaItem): Promise<Blob | null>;
 }
 
 function makeFocusFramesAround(x: number, y: number, focused: boolean): CameraFocusFrame[] {
@@ -247,57 +253,80 @@ export class SonyWifiTransport implements CameraTransport {
     this.telemetry.wifiSignalBars = rtt < 45 ? 4 : rtt < 110 ? 3 : rtt < 220 ? 2 : 1;
   }
 
+  private releasePriorityFallback = true;
+  private rpcQueue: Promise<unknown> = Promise.resolve();
+
+  setReleasePriorityFallback(enabled: boolean): void {
+    this.releasePriorityFallback = enabled;
+  }
+
+  private callServiceRpc(
+    serviceUrl: string,
+    method: string,
+    params: unknown[] = [],
+    timeoutMs = 4500,
+    version = '1.0',
+  ): Promise<unknown[]> {
+    const run = async (): Promise<unknown[]> => {
+      if (isDesktopApp()) {
+        const resp = await callSonyRpcViaDesktop(
+          serviceUrl,
+          method,
+          params,
+          this.rpcId++,
+          timeoutMs,
+          version,
+        );
+        if (typeof resp._latencyMs === 'number') {
+          this.updateLatency(resp._latencyMs);
+        }
+        if (resp.error) {
+          throw new Error(`RPC ${resp.error[0]}: ${resp.error[1] || ''}`.trim());
+        }
+        return Array.isArray(resp.result) ? resp.result : [];
+      }
+
+      const controller = new AbortController();
+      const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+      const t0 = performance.now();
+      try {
+        const response = await fetch(serviceUrl, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            method,
+            params,
+            id: this.rpcId++,
+            version,
+          }),
+          signal: controller.signal,
+        });
+        if (!response.ok) {
+          throw new Error(`HTTP ${response.status}`);
+        }
+        const json = (await response.json()) as { result?: unknown[]; error?: [number, string] };
+        if (json.error) {
+          throw new Error(`RPC ${json.error[0]}: ${json.error[1] || ''}`.trim());
+        }
+        this.updateLatency(Math.max(1, Math.round(performance.now() - t0)));
+        return Array.isArray(json.result) ? json.result : [];
+      } finally {
+        window.clearTimeout(timer);
+      }
+    };
+
+    const next = this.rpcQueue.then(run, run);
+    this.rpcQueue = next.catch(() => undefined);
+    return next;
+  }
+
   private async callRpc(
     method: string,
     params: unknown[] = [],
     timeoutMs = 4500,
     version = '1.0',
   ): Promise<unknown[]> {
-    if (isDesktopApp()) {
-      const resp = await callSonyRpcViaDesktop(
-        this.endpointUrl,
-        method,
-        params,
-        this.rpcId++,
-        timeoutMs,
-        version,
-      );
-      if (typeof resp._latencyMs === 'number') {
-        this.updateLatency(resp._latencyMs);
-      }
-      if (resp.error) {
-        throw new Error(`RPC ${resp.error[0]}: ${resp.error[1] || ''}`.trim());
-      }
-      return Array.isArray(resp.result) ? resp.result : [];
-    }
-
-    const controller = new AbortController();
-    const timer = window.setTimeout(() => controller.abort(), timeoutMs);
-    const t0 = performance.now();
-    try {
-      const response = await fetch(this.endpointUrl, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          method,
-          params,
-          id: this.rpcId++,
-          version,
-        }),
-        signal: controller.signal,
-      });
-      if (!response.ok) {
-        throw new Error(`HTTP ${response.status}`);
-      }
-      const json = (await response.json()) as { result?: unknown[]; error?: [number, string] };
-      if (json.error) {
-        throw new Error(`RPC ${json.error[0]}: ${json.error[1] || ''}`.trim());
-      }
-      this.updateLatency(Math.max(1, Math.round(performance.now() - t0)));
-      return Array.isArray(json.result) ? json.result : [];
-    } finally {
-      window.clearTimeout(timer);
-    }
+    return this.callServiceRpc(this.endpointUrl, method, params, timeoutMs, version);
   }
 
   private applyAvailableApis(names: readonly string[]): void {
@@ -535,9 +564,11 @@ export class SonyWifiTransport implements CameraTransport {
   private startBackgroundLoops(): void {
     this.stopBackgroundLoops();
 
-    // 1. Poll Sony getEvent every 650ms for live dial/AF/REC/exposure sync
+    // 1. Poll Sony getEvent every 650ms for live dial/AF/REC/exposure sync (pauses while shutter is active)
     this.eventPollTimer = window.setInterval(() => {
-      void this.pollGetEventOnce();
+      if (!this.shutterInFlight) {
+        void this.pollGetEventOnce();
+      }
     }, 650);
 
     // 2. Stream real LiveView JPEG + Sony 0x02 focus frames via Desktop Bridge
@@ -650,7 +681,13 @@ export class SonyWifiTransport implements CameraTransport {
 
         await this.callRpc('setLiveviewFrameInfo', [{ frameInfo: true }]).catch(() => {});
         await this.callRpc('setPostviewImageSize', ['2M']).catch(() => {});
-        const lvResult = await this.callRpc('startLiveview').catch(() => []);
+        let lvResult: unknown[] = [];
+        if (this.availableApis.has('startLiveviewWithSize')) {
+          lvResult = await this.callRpc('startLiveviewWithSize', ['L']).catch(() => []);
+        }
+        if (typeof lvResult[0] !== 'string' || !lvResult[0]) {
+          lvResult = await this.callRpc('startLiveview').catch(() => []);
+        }
         const liveviewUrl = typeof lvResult[0] === 'string' ? lvResult[0] : '';
         if (liveviewUrl) {
           await startDesktopLiveView(liveviewUrl);
@@ -1114,70 +1151,107 @@ export class SonyWifiTransport implements CameraTransport {
         const extractPostviewUrl = (res: unknown[]): string =>
           Array.isArray(res[0]) && typeof res[0][0] === 'string' ? res[0][0] : '';
 
-        // Direct actTakePicture first — NEVER force actHalfPressShutter beforehand!
+        let temporaryMfOrigin: FocusMode | null = null;
         try {
-          const res = await this.callRpc('actTakePicture', [], 12000);
-          postviewUrl = extractPostviewUrl(res);
-        } catch (err) {
-          const msg = err instanceof Error ? err.message : String(err);
-          const isFocusBusy = msg.includes('40400') || msg.includes('40402');
-          const isTransient =
-            isFocusBusy || msg.includes('40401') || msg.includes('RPC 1') || msg.includes('RPC 5');
+          // Stage 1: Direct actTakePicture first (snappy 6.5s timeout, no forced half-press!)
+          try {
+            const res = await this.callRpc('actTakePicture', [], 6500);
+            postviewUrl = extractPostviewUrl(res);
+          } catch (err) {
+            let msg = err instanceof Error ? err.message : String(err);
+            let isFocusBusy = msg.includes('40400') || msg.includes('40402') || msg.includes('RPC 1');
+            const isTransient = isFocusBusy || msg.includes('40401') || msg.includes('RPC 5');
 
-          if (!isTransient) {
-            this.onLog('WLAN', 'error', `Auslösen fehlgeschlagen: ${msg}`);
-            throw err;
-          }
-
-          this.onLog(
-            'WLAN',
-            'warn',
-            `Auslöser-Neuversuch nach ${msg} [Status=${this.lastCameraStatus}, Fokus=${this.telemetry.focusStatus}]…`,
-          );
-
-          // Real settle wait + status refresh before single clean retry
-          await this.callRpc('cancelHalfPressShutter', [], 1500).catch(() => {});
-          this.telemetry.halfPressActive = false;
-          await sleep(260);
-          await this.pollGetEventOnce();
-
-          if (isFocusBusy && this.telemetry.canHalfPress && this.telemetry.focusMode !== 'MF') {
-            let locked = false;
-            try {
-              this.telemetry.halfPressActive = true;
-              await this.callRpc('actHalfPressShutter', [], 2500);
-              for (let i = 0; i < 6; i++) {
-                await sleep(110);
-                await this.pollGetEventOnce();
-                if (this.telemetry.focusStatus === 'focused') {
-                  locked = true;
-                  break;
-                }
-                if (this.telemetry.focusStatus === 'failed') break;
-              }
-            } catch {
-              locked = false;
+            if (!isTransient) {
+              this.onLog('WLAN', 'error', `Auslösen fehlgeschlagen: ${msg}`);
+              throw err;
             }
 
-            if (locked) {
+            this.onLog(
+              'WLAN',
+              'warn',
+              `Auslöser-Neuversuch nach ${msg} [Status=${this.lastCameraStatus}, Fokus=${this.telemetry.focusStatus}]…`,
+            );
+
+            await this.callRpc('cancelHalfPressShutter', [], 1500).catch(() => {});
+            this.telemetry.halfPressActive = false;
+            await sleep(200);
+            await this.pollGetEventOnce();
+
+            // Stage 2: Quick AF-assist retry
+            let stage2Succeeded = false;
+            if (isFocusBusy && this.telemetry.canHalfPress && this.telemetry.focusMode !== 'MF') {
+              let locked = false;
               try {
-                const retryRes = await this.callRpc('actTakePicture', [], 12000);
-                postviewUrl = extractPostviewUrl(retryRes);
-              } finally {
+                this.telemetry.halfPressActive = true;
+                await this.callRpc('actHalfPressShutter', [], 2500);
+                for (let i = 0; i < 5; i++) {
+                  await sleep(95);
+                  await this.pollGetEventOnce();
+                  if (this.telemetry.focusStatus === 'focused') {
+                    locked = true;
+                    break;
+                  }
+                  if (this.telemetry.focusStatus === 'failed') break;
+                }
+              } catch {
+                locked = false;
+              }
+
+              if (locked) {
+                try {
+                  const retryRes = await this.callRpc('actTakePicture', [], 6500);
+                  postviewUrl = extractPostviewUrl(retryRes);
+                  stage2Succeeded = true;
+                } catch (e2) {
+                  msg = e2 instanceof Error ? e2.message : String(e2);
+                } finally {
+                  await this.callRpc('cancelHalfPressShutter', [], 1500).catch(() => {});
+                  this.telemetry.halfPressActive = false;
+                }
+              } else {
                 await this.callRpc('cancelHalfPressShutter', [], 1500).catch(() => {});
                 this.telemetry.halfPressActive = false;
+                await sleep(180);
               }
             } else {
-              // Half-press didn't lock -> MUST release + wait 240ms before direct shot!
-              await this.callRpc('cancelHalfPressShutter', [], 1500).catch(() => {});
-              this.telemetry.halfPressActive = false;
-              await sleep(240);
-              const fallbackRes = await this.callRpc('actTakePicture', [], 12000);
-              postviewUrl = extractPostviewUrl(fallbackRes);
+              try {
+                const fallbackRes = await this.callRpc('actTakePicture', [], 6500);
+                postviewUrl = extractPostviewUrl(fallbackRes);
+                stage2Succeeded = true;
+              } catch (e2) {
+                msg = e2 instanceof Error ? e2.message : String(e2);
+              }
             }
-          } else {
-            const fallbackRes = await this.callRpc('actTakePicture', [], 12000);
-            postviewUrl = extractPostviewUrl(fallbackRes);
+
+            // Stage 3: Release-Priority MF bypass if Sony Focus Priority still blocks shutter
+            isFocusBusy = msg.includes('40400') || msg.includes('40402') || msg.includes('RPC 1');
+            const origFocus = this.telemetry.focusMode;
+            if (
+              !stage2Succeeded &&
+              this.releasePriorityFallback &&
+              isFocusBusy &&
+              origFocus !== 'MF' &&
+              (!this.telemetry.wifiCapabilitiesKnown || this.telemetry.canSetFocusMode)
+            ) {
+              await this.callRpc('setFocusMode', ['MF'], 2500);
+              temporaryMfOrigin = origFocus;
+              await sleep(150);
+              const mfShot = await this.callRpc('actTakePicture', [], 6500);
+              postviewUrl = extractPostviewUrl(mfShot);
+              this.onLog(
+                'WLAN',
+                'info',
+                'Sofort-Auslöser aktiv (Fokus-Sperre kurz überbrückt). Tipp: An der ILCE-6600 „Priorität bei AF-C → Auslösen“ setzen.',
+              );
+            } else if (!stage2Succeeded) {
+              throw new Error(msg);
+            }
+          }
+        } finally {
+          if (temporaryMfOrigin) {
+            await sleep(120);
+            await this.callRpc('setFocusMode', [temporaryMfOrigin], 2500).catch(() => {});
           }
         }
 
@@ -1199,6 +1273,86 @@ export class SonyWifiTransport implements CameraTransport {
       ev: this.telemetry.ev,
       postviewBlob,
     };
+  }
+
+  async listCameraSdMedia(): Promise<CameraSdScanResult> {
+    if (!this.telemetry.connected || !this.endpointUrl) {
+      return { items: [], supported: false, message: 'Keine Sony-Kamera per WLAN verbunden.' };
+    }
+    const avUrl = this.endpointUrl.replace('/sony/camera', '/sony/avContent');
+    let switched = false;
+    try {
+      if (this.availableApis.has('setCameraFunction')) {
+        await this.callRpc('setCameraFunction', ['Contents Transfer'], 4000);
+        switched = true;
+        await sleep(600);
+      }
+      let storageUri = 'storage:memoryCard1';
+      const srcRes = await this.callServiceRpc(
+        avUrl,
+        'getSourceList',
+        [{ scheme: 'storage' }],
+        4000,
+        '1.0',
+      ).catch(() => []);
+      if (Array.isArray(srcRes[0]) && srcRes[0][0] && typeof (srcRes[0][0] as { source?: string }).source === 'string') {
+        storageUri = (srcRes[0][0] as { source: string }).source;
+      }
+
+      const req = { uri: storageUri, stIdx: 0, cnt: 40, view: 'flat', sort: 'descending' };
+      let listRes = await this.callServiceRpc(avUrl, 'getContentList', [req], 5000, '1.3').catch(() => []);
+      if (!Array.isArray(listRes[0])) {
+        listRes = await this.callServiceRpc(
+          avUrl,
+          'getContentList',
+          [{ ...req, view: 'date' }],
+          5000,
+          '1.3',
+        ).catch(() => []);
+      }
+      if (!Array.isArray(listRes[0])) {
+        return {
+          items: [],
+          supported: false,
+          message:
+            'Die ILCE-6600 sperrt den SD-Transfer im Live-Remote-Modus. Für volle 4K/60fps-Videos: an der Kamera „An Smartphone senden“ oder Proxy-Aufnahme aktivieren.',
+        };
+      }
+      const items = parseSonyAvContentList(listRes[0]);
+      this.onLog('WLAN', 'info', `Kamera-SD ausgelesen: ${items.length} Dateien gefunden.`);
+      return {
+        items,
+        supported: true,
+        message:
+          items.length === 0
+            ? 'Keine Dateien auf der Kamera-SD gefunden.'
+            : `${items.length} Dateien direkt von der Kamera-SD bereit.`,
+      };
+    } catch {
+      return {
+        items: [],
+        supported: false,
+        message: 'Kamera-SD (avContent) aktuell nicht erreichbar – bitte Kamera-Modus prüfen.',
+      };
+    } finally {
+      if (switched) {
+        await this.callRpc('setCameraFunction', ['Remote Shooting'], 4000).catch(() => {});
+      }
+    }
+  }
+
+  async downloadCameraSdMedia(item: CameraSdMediaItem): Promise<Blob | null> {
+    if (!item.downloadUrl.startsWith('http')) return null;
+    if (isDesktopApp()) {
+      return fetchSonyImageViaDesktop(item.downloadUrl);
+    }
+    try {
+      const resp = await fetch(item.downloadUrl);
+      if (!resp.ok) return null;
+      return await resp.blob();
+    } catch {
+      return null;
+    }
   }
 }
 
@@ -1517,6 +1671,42 @@ export class DemoCameraTransport implements CameraTransport {
       ev: this.telemetry.ev,
     };
   }
+
+  async listCameraSdMedia(): Promise<CameraSdScanResult> {
+    return {
+      supported: true,
+      message: 'Demo-SD-Karte (ILCE-6600): Beispiel-Clips in voller Kamera-Qualität.',
+      items: [
+        {
+          uri: 'demo://sd/C0014.MP4',
+          title: 'C0014_XAVC_S_1080p50.MP4',
+          kind: 'movie',
+          createdTime: '2026-12-18 11:20:00',
+          downloadUrl: 'demo://sd/C0014.MP4',
+          fileExt: 'MP4',
+          resolutionHint: '1080p · 50 fps',
+        },
+        {
+          uri: 'demo://sd/C0015.MP4',
+          title: 'C0015_4K_25p_Proxy.MP4',
+          kind: 'movie',
+          createdTime: '2026-12-18 11:24:15',
+          downloadUrl: 'demo://sd/C0015.MP4',
+          fileExt: 'MP4',
+          resolutionHint: '4K · 25 fps',
+        },
+        {
+          uri: 'demo://sd/DSC04812.JPG',
+          title: 'DSC04812_Original_24MP.JPG',
+          kind: 'still',
+          createdTime: '2026-12-18 11:25:02',
+          downloadUrl: 'demo://sd/DSC04812.JPG',
+          fileExt: 'JPG',
+          resolutionHint: '24 MP Original',
+        },
+      ],
+    };
+  }
 }
 
 export class TransportManager {
@@ -1527,6 +1717,10 @@ export class TransportManager {
 
   getActive(): CameraTransport {
     return this.active;
+  }
+
+  setReleasePriorityFallback(enabled: boolean): void {
+    this.wifi.setReleasePriorityFallback(enabled);
   }
 
   setTelemetryListener(listener: TelemetryListener | null): void {

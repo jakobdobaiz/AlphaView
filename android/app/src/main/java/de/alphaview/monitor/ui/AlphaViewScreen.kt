@@ -1680,7 +1680,10 @@ private fun LandscapeControlRail(
                 },
             contentAlignment = Alignment.Center,
         ) {
-            if (state.recordingState == RecordingState.STARTING || state.recordingState == RecordingState.STOPPING) {
+            if (state.recordingState == RecordingState.STARTING ||
+                state.recordingState == RecordingState.STOPPING ||
+                (!isVideoPrimary && state.shutterBusy)
+            ) {
                 CircularProgressIndicator(
                     color = Color.White,
                     strokeWidth = 2.3.dp,
@@ -1916,7 +1919,10 @@ private fun PortraitBottomDock(
                         },
                     contentAlignment = Alignment.Center,
                 ) {
-                    if (state.recordingState == RecordingState.STARTING || state.recordingState == RecordingState.STOPPING) {
+                    if (state.recordingState == RecordingState.STARTING ||
+                        state.recordingState == RecordingState.STOPPING ||
+                        (!isVideoPrimary && state.shutterBusy)
+                    ) {
                         CircularProgressIndicator(
                             color = Color.White,
                             strokeWidth = 2.4.dp,
@@ -2842,7 +2848,7 @@ private fun CameraOptionsPanel(
                 }
             }
 
-            // Live-Monitor Extras: Fokusrahmen spiegeln + 720p Video-Clips
+            // Live-Monitor Extras: Fokusrahmen spiegeln + Video-Clips (720p/1080p/1080p HQ)
             Row(
                 modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -2853,7 +2859,7 @@ private fun CameraOptionsPanel(
                     haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                     onToggleFocusFrames()
                 }
-                OverlayToggleChip("720p Clips", settings.recordProxyVideo) {
+                OverlayToggleChip("${settings.videoProxyQuality.shortLabel} Clips", settings.recordProxyVideo) {
                     haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                     onToggleProxyVideo()
                 }

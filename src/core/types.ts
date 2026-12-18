@@ -10,6 +10,69 @@ export type TransportMode = 'auto' | 'wifi' | 'usb' | 'demo';
 
 export type ShootModeOverride = 'auto' | 'still' | 'movie';
 
+export type VideoProxyQuality = '720p' | '1080p' | '1080p_hq';
+
+export interface VideoProxyPreset {
+  id: VideoProxyQuality;
+  label: string;
+  shortLabel: string;
+  width: number;
+  height: number;
+  bitrateBps: number;
+  fps: number;
+  mbPerMinHint: string;
+}
+
+export const VIDEO_PROXY_PRESETS: ReadonlyArray<VideoProxyPreset> = [
+  {
+    id: '720p',
+    label: '720p Kompakt',
+    shortLabel: '720p',
+    width: 1280,
+    height: 720,
+    bitrateBps: 4_000_000,
+    fps: 30,
+    mbPerMinHint: '~30 MB/Min.',
+  },
+  {
+    id: '1080p',
+    label: '1080p Full HD',
+    shortLabel: '1080p',
+    width: 1920,
+    height: 1080,
+    bitrateBps: 8_000_000,
+    fps: 30,
+    mbPerMinHint: '~60 MB/Min.',
+  },
+  {
+    id: '1080p_hq',
+    label: '1080p HQ',
+    shortLabel: '1080p HQ',
+    width: 1920,
+    height: 1080,
+    bitrateBps: 14_000_000,
+    fps: 30,
+    mbPerMinHint: '~105 MB/Min.',
+  },
+];
+
+export interface CameraSdMediaItem {
+  uri: string;
+  title: string;
+  kind: 'movie' | 'still';
+  createdTime: string;
+  downloadUrl: string;
+  thumbnailUrl?: string;
+  fileExt: string;
+  resolutionHint?: string;
+}
+
+export interface CameraSdScanResult {
+  items: CameraSdMediaItem[];
+  supported: boolean;
+  message: string;
+}
+
 export type ActiveTransportKind = 'wifi' | 'usb' | 'demo' | 'disconnected';
 
 export type ExposureMode = 'M' | 'A' | 'S' | 'P';
@@ -175,6 +238,8 @@ export interface CapturedVideoClip {
   sizeBytes: number;
   width: number;
   height: number;
+  fps?: number;
+  qualityLabel?: string;
   mimeType: string;
   savedToGallery: boolean;
 }
@@ -213,6 +278,8 @@ export interface AlphaViewSettings {
   loupeZoom: number;
   showCameraFocusFrames: boolean;
   recordProxyVideo: boolean;
+  videoProxyQuality: VideoProxyQuality;
+  releasePriorityFallback: boolean;
   galleryViewMode: GalleryViewMode;
   overlays: OverlayFlags;
   overlayTransform: OverlayTransform;
@@ -239,6 +306,8 @@ export const DEFAULT_SETTINGS: AlphaViewSettings = {
   loupeZoom: 2.0,
   showCameraFocusFrames: true,
   recordProxyVideo: true,
+  videoProxyQuality: '1080p',
+  releasePriorityFallback: true,
   galleryViewMode: 'grid',
   overlays: {
     reels916: false,

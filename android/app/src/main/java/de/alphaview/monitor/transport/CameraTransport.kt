@@ -1,6 +1,8 @@
 package de.alphaview.monitor.transport
 
 import de.alphaview.monitor.model.ActiveTransportKind
+import de.alphaview.monitor.model.CameraSdMediaItem
+import de.alphaview.monitor.model.CameraSdScanResult
 import de.alphaview.monitor.model.CameraState
 import de.alphaview.monitor.model.ExposureMode
 import de.alphaview.monitor.model.FocusMode
@@ -39,6 +41,12 @@ interface CameraTransport {
     suspend fun pullFocus(step: Int)
     suspend fun toggleMovieRec()
     suspend fun actTakePicture()
+    suspend fun listCameraSdMedia(): CameraSdScanResult = CameraSdScanResult(
+        items = emptyList(),
+        supported = false,
+        message = "Kamera-Dateitransfer im aktuellen Modus nicht verfügbar.",
+    )
+    suspend fun downloadCameraSdMedia(item: CameraSdMediaItem, onProgress: (Int) -> Unit = {}): ByteArray? = null
 }
 
 class TransportManager(

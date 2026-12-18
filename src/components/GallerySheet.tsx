@@ -8,9 +8,12 @@ import {
   Download,
   Film,
   GalleryHorizontalEnd,
+  HardDrive,
   LayoutGrid,
   List,
+  Loader2,
   Maximize2,
+  RefreshCw,
   Share2,
   Trash2,
   X,
@@ -18,12 +21,20 @@ import {
   ZoomOut,
 } from 'lucide-react';
 import { formatFileSize, formatRecTimer } from '../core/monitorMath';
-import type { CapturedPhoto, CapturedVideoClip, GalleryViewMode } from '../core/types';
+import type {
+  CameraSdMediaItem,
+  CameraSdScanResult,
+  CapturedPhoto,
+  CapturedVideoClip,
+  GalleryViewMode,
+} from '../core/types';
+
+export type GalleryMediaTab = 'photos' | 'videos' | 'camera-sd';
 
 interface GallerySheetProps {
   photos: CapturedPhoto[];
   videos: CapturedVideoClip[];
-  initialTab?: 'photos' | 'videos';
+  initialTab?: GalleryMediaTab;
   viewMode: GalleryViewMode;
   onChangeViewMode: (mode: GalleryViewMode) => void;
   onSaveHq: (photo: CapturedPhoto) => void;
@@ -34,6 +45,8 @@ interface GallerySheetProps {
   onSaveVideo: (clip: CapturedVideoClip) => void;
   onShareVideo: (clip: CapturedVideoClip) => void;
   onDeleteVideo: (clipId: string) => void;
+  onScanCameraSd?: () => Promise<CameraSdScanResult>;
+  onDownloadCameraSdItem?: (item: CameraSdMediaItem) => Promise<void>;
   onCaptureNew: () => void;
   onClose: () => void;
 }
@@ -63,13 +76,49 @@ export function GallerySheet({
   onSaveVideo,
   onShareVideo,
   onDeleteVideo,
+  onScanCameraSd,
+  onDownloadCameraSdItem,
   onCaptureNew,
   onClose,
 }: GallerySheetProps) {
-  const [mediaTab, setMediaTab] = useState<'photos' | 'videos'>(initialTab);
+  const [mediaTab, setMediaTab] = useState<GalleryMediaTab>(initialTab);
   const [selectedId, setSelectedId] = useState<string | null>(photos[0]?.id ?? null);
   const [multiSelected, setMultiSelected] = useState<Set<string>>(new Set());
   const [zoom2x, setZoom2x] = useState(false);
+
+  const [sdScanning, setSdScanning] = useState(false);
+  const [sdResult, setSdResult] = useState<CameraSdScanResult | null>(null);
+  const [sdDownloadingUri, setSdDownloadingUri] = useState<string | null>(null);
+  const [sdDownloadedUris, setSdDownloadedUris] = useState<Set<string>>(new Set());
+
+  const handleScanSd = async () => {
+    if (!onScanCameraSd || sdScanning) return;
+    setSdScanning(true);
+    try {
+      const res = await onScanCameraSd();
+      setSdResult(res);
+    } finally {
+      setSdScanning(false);
+    }
+  };
+
+  useEffect(() => {
+    if (mediaTab === 'camera-sd' && !sdResult && !sdScanning && onScanCameraSd) {
+      void handleScanSd();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [mediaTab]);
+
+  const handleDownloadSd = async (item: CameraSdMediaItem) => {
+    if (!onDownloadCameraSdItem || sdDownloadingUri) return;
+    setSdDownloadingUri(item.uri);
+    try {
+      await onDownloadCameraSdItem(item);
+      setSdDownloadedUris((prev) => new Set(prev).add(item.uri));
+    } finally {
+      setSdDownloadingUri(null);
+    }
+  };
 
   const longPressTimerRef = useRef<number | null>(null);
   const longPressTriggeredRef = useRef(false);
@@ -230,17 +279,23 @@ export function GallerySheet({
                 <div className="min-w-0">
                   <h2 className="text-base font-bold truncate">
                     {mediaTab === 'videos'
-                      ? '720p Video-Clips (Social Media)'
-                      : viewMode === 'single' && activePhoto
-                        ? activePhoto.filename
-                        : 'Kamera-Galerie (Original-HQ)'}
+                      ? 'Video-Clips (Social Media & SD)'
+                      : mediaTab === 'camera-sd'
+                        ? 'Kamera-SD Übertragung (Original)'
+                        : viewMode === 'single' && activePhoto
+                          ? activePhoto.filename
+                          : 'Kamera-Galerie (Original-HQ)'}
                   </h2>
                   <p className="text-xs font-telemetry truncate" style={{ color: 'var(--av-text-muted)' }}>
                     {mediaTab === 'videos'
-                      ? `${videos.length} ${videos.length === 1 ? 'Clip' : 'Clips'} · Kompakt 720p für sofortiges Teilen`
-                      : activePhoto && (viewMode === 'single' || viewMode === 'preview')
-                        ? `${activeIndex + 1} / ${photos.length} · ${activePhoto.width}×${activePhoto.height} · ${formatFileSize(activePhoto.hqSizeBytes)} · ${activePhoto.shutterSpeed} · F${activePhoto.fNumber} · ISO ${activePhoto.iso}`
-                        : `${photos.length} ${photos.length === 1 ? 'Foto' : 'Fotos'} · Lange drücken für Auswahl`}
+                      ? `${videos.length} ${videos.length === 1 ? 'Clip' : 'Clips'} · 720p / 1080p Full HD (30 fps) & Kamera-Originale`
+                      : mediaTab === 'camera-sd'
+                        ? sdResult
+                          ? `${sdResult.items.length} Dateien auf Sony SD-Karte · Original-Auflösung & FPS`
+                          : 'Direktübertragung von der Sony SD-Karte (wie Imaging Edge)'
+                        : activePhoto && (viewMode === 'single' || viewMode === 'preview')
+                          ? `${activeIndex + 1} / ${photos.length} · ${activePhoto.width}×${activePhoto.height} · ${formatFileSize(activePhoto.hqSizeBytes)} · ${activePhoto.shutterSpeed} · F${activePhoto.fNumber} · ISO ${activePhoto.iso}`
+                          : `${photos.length} ${photos.length === 1 ? 'Foto' : 'Fotos'} · Lange drücken für Auswahl`}
                   </p>
                 </div>
 
@@ -302,6 +357,26 @@ export function GallerySheet({
                     <Film className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
                     <span>Videos ({videos.length})</span>
                   </button>
+                  {onScanCameraSd && (
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={mediaTab === 'camera-sd'}
+                      data-testid="gallery-tab-camera-sd"
+                      onClick={() => {
+                        setMultiSelected(new Set());
+                        setMediaTab('camera-sd');
+                      }}
+                      className="min-h-[36px] px-2.5 rounded-lg text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap transition-colors"
+                      style={{
+                        backgroundColor: mediaTab === 'camera-sd' ? 'var(--av-accent)' : 'transparent',
+                        color: mediaTab === 'camera-sd' ? 'var(--av-accent-fg)' : 'var(--av-text)',
+                      }}
+                    >
+                      <HardDrive className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                      <span>Kamera-SD</span>
+                    </button>
+                  )}
                 </div>
 
                 {mediaTab === 'photos' && photos.length > 0 && (
@@ -374,18 +449,147 @@ export function GallerySheet({
           )}
         </div>
 
-        {/* Videos Tab OR Photo Views */}
-        {mediaTab === 'videos' ? (
+        {/* Kamera-SD Tab, Videos Tab OR Photo Views */}
+        {mediaTab === 'camera-sd' ? (
+          <div
+            data-testid="gallery-camera-sd-view"
+            className="flex-1 overflow-y-auto p-4 space-y-3"
+          >
+            <div
+              className="rounded-xl border p-3.5 flex flex-wrap items-center justify-between gap-3"
+              style={{
+                backgroundColor: 'var(--av-surface)',
+                borderColor: 'var(--av-border)',
+              }}
+            >
+              <div className="space-y-0.5 min-w-0">
+                <div className="text-sm font-bold">
+                  Original-Dateien direkt von der Sony SD-Karte
+                </div>
+                <div className="text-xs leading-relaxed" style={{ color: 'var(--av-text-muted)' }}>
+                  Lädt fertige MP4-Videos (volle 4K/1080p-Auflösung &amp; 25–60 fps) und 24-MP-Fotos über Sonys Inhaltsübertragung herunter.
+                </div>
+              </div>
+              <button
+                type="button"
+                data-testid="camera-sd-scan-btn"
+                disabled={sdScanning}
+                onClick={() => void handleScanSd()}
+                className="min-h-[42px] px-4 rounded-xl text-xs sm:text-sm font-semibold flex items-center gap-2 whitespace-nowrap shrink-0"
+                style={{
+                  backgroundColor: 'var(--av-accent)',
+                  color: 'var(--av-accent-fg)',
+                  opacity: sdScanning ? 0.75 : 1,
+                }}
+              >
+                {sdScanning ? (
+                  <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" />
+                ) : (
+                  <RefreshCw className="w-4 h-4" aria-hidden="true" />
+                )}
+                <span>{sdScanning ? 'Lese SD-Karte…' : 'SD-Karte auslesen'}</span>
+              </button>
+            </div>
+
+            {sdResult?.message && (
+              <div
+                data-testid="camera-sd-status"
+                className="rounded-xl border px-3.5 py-2.5 text-xs leading-relaxed"
+                style={{
+                  backgroundColor: sdResult.supported ? 'var(--av-accent-soft)' : 'var(--av-surface)',
+                  borderColor: sdResult.supported ? 'var(--av-accent)' : 'var(--av-border)',
+                  color: 'var(--av-text)',
+                }}
+              >
+                {sdResult.message}
+              </div>
+            )}
+
+            {sdResult && sdResult.items.length > 0 && (
+              <div data-testid="camera-sd-list" className="space-y-2">
+                {sdResult.items.map((item) => {
+                  const isLoading = sdDownloadingUri === item.uri;
+                  const isDone = sdDownloadedUris.has(item.uri);
+                  return (
+                    <article
+                      key={item.uri}
+                      data-testid="camera-sd-item"
+                      className="rounded-xl border p-3 flex flex-wrap sm:flex-nowrap items-center justify-between gap-3"
+                      style={{
+                        backgroundColor: 'var(--av-surface)',
+                        borderColor: 'var(--av-border)',
+                      }}
+                    >
+                      <div className="flex items-center gap-3 min-w-0 flex-1">
+                        <div
+                          className="w-11 h-11 rounded-xl border flex items-center justify-center shrink-0"
+                          style={{
+                            backgroundColor: 'var(--av-bg)',
+                            borderColor: 'var(--av-border)',
+                            color: 'var(--av-accent)',
+                          }}
+                        >
+                          {item.kind === 'movie' ? (
+                            <Film className="w-5 h-5" aria-hidden="true" />
+                          ) : (
+                            <Camera className="w-5 h-5" aria-hidden="true" />
+                          )}
+                        </div>
+                        <div className="min-w-0 space-y-0.5">
+                          <div className="text-sm font-semibold truncate">{item.title}</div>
+                          <div
+                            className="text-xs font-telemetry truncate"
+                            style={{ color: 'var(--av-text-muted)' }}
+                          >
+                            {item.kind === 'movie'
+                              ? `Original-Video (${item.fileExt})`
+                              : `Original-Foto (${item.fileExt})`}
+                            {item.resolutionHint ? ` · ${item.resolutionHint}` : ''}
+                            {item.createdTime ? ` · ${item.createdTime.replace('T', ' ').slice(0, 16)}` : ''}
+                          </div>
+                        </div>
+                      </div>
+
+                      <button
+                        type="button"
+                        data-testid="camera-sd-download-btn"
+                        disabled={Boolean(sdDownloadingUri)}
+                        onClick={() => void handleDownloadSd(item)}
+                        className="min-h-[42px] px-4 rounded-xl text-xs font-semibold flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0"
+                        style={{
+                          backgroundColor: isDone ? 'var(--av-surface)' : 'var(--av-accent)',
+                          color: isDone ? 'var(--av-text)' : 'var(--av-accent-fg)',
+                          border: isDone ? '1px solid var(--av-border)' : 'none',
+                          opacity: sdDownloadingUri && !isLoading ? 0.5 : 1,
+                        }}
+                      >
+                        {isLoading ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
+                        ) : isDone ? (
+                          <Check className="w-3.5 h-3.5" aria-hidden="true" />
+                        ) : (
+                          <Download className="w-3.5 h-3.5" aria-hidden="true" />
+                        )}
+                        <span>{isLoading ? 'Lade…' : isDone ? 'Übertragen' : 'Laden'}</span>
+                      </button>
+                    </article>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        ) : mediaTab === 'videos' ? (
           videos.length === 0 ? (
             <div
               data-testid="gallery-videos-empty"
               className="flex-1 flex flex-col items-center justify-center p-8 text-center gap-3"
             >
               <Film className="w-10 h-10 opacity-45" aria-hidden="true" />
-              <p className="text-sm font-semibold">Noch keine 720p Video-Clips</p>
+              <p className="text-sm font-semibold">Noch keine Video-Clips</p>
               <p className="text-xs max-w-md leading-relaxed" style={{ color: 'var(--av-text-muted)' }}>
-                Sobald eine Videoaufnahme aktiv läuft, schneidet AlphaView automatisch einen kompakten
-                720p-Clip (~25 MB/Min.) für schnelles Social-Media-Teilen mit – ganz ohne das Kamera-WLAN zu bremsen.
+                Sobald eine Videoaufnahme aktiv läuft, schneidet AlphaView automatisch einen flüssigen
+                30-FPS-Clip in deiner gewählten Qualität (720p / 1080p Full HD / 1080p HQ) mit – oder lade
+                Original-MP4s direkt über den Tab „Kamera-SD“.
               </p>
             </div>
           ) : (
@@ -419,7 +623,7 @@ export function GallerySheet({
                         className="text-[11px] font-telemetry"
                         style={{ color: 'var(--av-text-muted)' }}
                       >
-                        720p Proxy · {formatRecTimer(clip.durationSec)} · {formatFileSize(clip.sizeBytes)}
+                        {clip.qualityLabel ?? `${clip.height}p · ${clip.fps ?? 30} fps`} · {formatRecTimer(clip.durationSec)} · {formatFileSize(clip.sizeBytes)}
                       </div>
                     </div>
                     <div className="flex items-center gap-2">

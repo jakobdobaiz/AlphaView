@@ -408,7 +408,7 @@ class MainActivity : ComponentActivity() {
                                                 ev = cameraState.ev,
                                             )
                                             if (autoSaveToGallery) {
-                                                photoRepo.saveToMediaStore(cached)
+                                                photoRepo.saveOriginalToMediaStore(cached)
                                             }
                                             showToast(
                                                 if (autoSaveToGallery) "Original-Foto in Galerie gespeichert" else "Original-Foto geladen",

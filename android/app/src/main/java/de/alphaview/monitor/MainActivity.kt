@@ -369,31 +369,54 @@ class MainActivity : ComponentActivity() {
                                     showToast("Video-Clip entfernt", ToastKind.INFO)
                                 },
                                 onScanCameraSd = { activeTransport.listCameraSdMedia() },
-                                onDownloadCameraSdItem = { sdItem, onProg ->
-                                    showToast("Lade ${sdItem.title} von Kamera-SD…", ToastKind.LOADING)
-                                    val bytes = activeTransport.downloadCameraSdMedia(sdItem, onProg)
-                                    if (bytes == null || bytes.isEmpty()) {
-                                        showToast("Download von Kamera fehlgeschlagen", ToastKind.ERROR)
-                                        false
-                                    } else if (sdItem.kind == "movie") {
-                                        val clip = videoRepo.ingestExternalCameraVideo(bytes, sdItem.title)
-                                        if (clip != null) {
-                                            showToast("Kamera-Video bereit (${clip.qualityLabel})", ToastKind.SUCCESS, clip.thumbFile)
-                                            true
-                                        } else {
-                                            showToast("Video konnte nicht importiert werden", ToastKind.ERROR)
+                                onDownloadCameraSdItem = { sdItem, autoSaveToGallery, onProg ->
+                                    showToast("HQ-Transfer: ${sdItem.title}…", ToastKind.LOADING)
+                                    if (sdItem.kind == "movie") {
+                                        val destFile = videoRepo.createTempCameraVideoFile()
+                                        val ok = activeTransport.downloadCameraSdMediaToFile(sdItem, destFile, onProg)
+                                        if (!ok) {
+                                            showToast("HQ-Transfer abgebrochen oder fehlgeschlagen", ToastKind.ERROR)
                                             false
+                                        } else {
+                                            val clip = videoRepo.ingestExternalCameraVideoFile(destFile, sdItem.title)
+                                            if (clip != null) {
+                                                if (autoSaveToGallery) {
+                                                    videoRepo.saveClipToMediaStore(clip)
+                                                }
+                                                showToast(
+                                                    if (autoSaveToGallery) "Gespeichert: ${clip.qualityLabel}" else "Bereit: ${clip.qualityLabel}",
+                                                    ToastKind.SUCCESS,
+                                                    clip.thumbFile,
+                                                )
+                                                true
+                                            } else {
+                                                showToast("Video konnte nicht importiert werden", ToastKind.ERROR)
+                                                false
+                                            }
                                         }
                                     } else {
-                                        val cached = photoRepo.ingestOriginalHqJpeg(
-                                            originalBytes = bytes,
-                                            shutter = cameraState.shutterSpeed,
-                                            fNumber = cameraState.fNumber,
-                                            iso = cameraState.iso,
-                                            ev = cameraState.ev,
-                                        )
-                                        showToast("Original-Foto von Kamera-SD geladen", ToastKind.SUCCESS, cached.thumbFile)
-                                        true
+                                        val bytes = activeTransport.downloadCameraSdMedia(sdItem, onProg)
+                                        if (bytes == null || bytes.isEmpty()) {
+                                            showToast("Download von Kamera fehlgeschlagen", ToastKind.ERROR)
+                                            false
+                                        } else {
+                                            val cached = photoRepo.ingestOriginalHqJpeg(
+                                                originalBytes = bytes,
+                                                shutter = cameraState.shutterSpeed,
+                                                fNumber = cameraState.fNumber,
+                                                iso = cameraState.iso,
+                                                ev = cameraState.ev,
+                                            )
+                                            if (autoSaveToGallery) {
+                                                photoRepo.saveToMediaStore(cached)
+                                            }
+                                            showToast(
+                                                if (autoSaveToGallery) "Original-Foto in Galerie gespeichert" else "Original-Foto geladen",
+                                                ToastKind.SUCCESS,
+                                                cached.thumbFile,
+                                            )
+                                            true
+                                        }
                                     }
                                 },
                                 onClose = { showGallery = false },

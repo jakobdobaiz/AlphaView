@@ -7,6 +7,7 @@ import {
   ChevronRight,
   Download,
   Film,
+  FolderOpen,
   GalleryHorizontalEnd,
   HardDrive,
   LayoutGrid,
@@ -46,7 +47,8 @@ interface GallerySheetProps {
   onShareVideo: (clip: CapturedVideoClip) => void;
   onDeleteVideo: (clipId: string) => void;
   onScanCameraSd?: () => Promise<CameraSdScanResult>;
-  onDownloadCameraSdItem?: (item: CameraSdMediaItem) => Promise<void>;
+  onDownloadCameraSdItem?: (item: CameraSdMediaItem, autoSaveToDevice: boolean) => Promise<void>;
+  onImportLocalSdFiles?: (files: FileList) => Promise<void>;
   onCaptureNew: () => void;
   onClose: () => void;
 }
@@ -78,6 +80,7 @@ export function GallerySheet({
   onDeleteVideo,
   onScanCameraSd,
   onDownloadCameraSdItem,
+  onImportLocalSdFiles,
   onCaptureNew,
   onClose,
 }: GallerySheetProps) {
@@ -88,8 +91,14 @@ export function GallerySheet({
 
   const [sdScanning, setSdScanning] = useState(false);
   const [sdResult, setSdResult] = useState<CameraSdScanResult | null>(null);
+  const [sdFilter, setSdFilter] = useState<'all' | 'movie' | 'still'>('all');
+  const [sdSelectedUris, setSdSelectedUris] = useState<Set<string>>(new Set());
+  const [sdAutoSave, setSdAutoSave] = useState(true);
   const [sdDownloadingUri, setSdDownloadingUri] = useState<string | null>(null);
+  const [sdQueuePos, setSdQueuePos] = useState<{ index: number; total: number } | null>(null);
   const [sdDownloadedUris, setSdDownloadedUris] = useState<Set<string>>(new Set());
+  const sdCancelRef = useRef(false);
+  const localSdInputRef = useRef<HTMLInputElement | null>(null);
 
   const handleScanSd = async () => {
     if (!onScanCameraSd || sdScanning) return;
@@ -97,6 +106,7 @@ export function GallerySheet({
     try {
       const res = await onScanCameraSd();
       setSdResult(res);
+      setSdSelectedUris(new Set());
     } finally {
       setSdScanning(false);
     }
@@ -109,14 +119,38 @@ export function GallerySheet({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [mediaTab]);
 
-  const handleDownloadSd = async (item: CameraSdMediaItem) => {
-    if (!onDownloadCameraSdItem || sdDownloadingUri) return;
-    setSdDownloadingUri(item.uri);
+  const toggleSdSelection = (uri: string) => {
+    if (sdDownloadingUri) return;
+    setSdSelectedUris((prev) => {
+      const next = new Set(prev);
+      if (next.has(uri)) next.delete(uri);
+      else next.add(uri);
+      return next;
+    });
+  };
+
+  // Serial HQ Transfer Queue (1 file at a time — never overloads camera Wi-Fi or app memory!)
+  const startSerialSdTransfer = async (itemsToLoad: CameraSdMediaItem[]) => {
+    if (!onDownloadCameraSdItem || sdDownloadingUri || itemsToLoad.length === 0) return;
+    sdCancelRef.current = false;
     try {
-      await onDownloadCameraSdItem(item);
-      setSdDownloadedUris((prev) => new Set(prev).add(item.uri));
+      for (let i = 0; i < itemsToLoad.length; i++) {
+        if (sdCancelRef.current) break;
+        const item = itemsToLoad[i];
+        setSdQueuePos({ index: i + 1, total: itemsToLoad.length });
+        setSdDownloadingUri(item.uri);
+        await onDownloadCameraSdItem(item, sdAutoSave);
+        setSdDownloadedUris((prev) => new Set(prev).add(item.uri));
+        setSdSelectedUris((prev) => {
+          const next = new Set(prev);
+          next.delete(item.uri);
+          return next;
+        });
+      }
     } finally {
       setSdDownloadingUri(null);
+      setSdQueuePos(null);
+      sdCancelRef.current = false;
     }
   };
 
@@ -279,20 +313,20 @@ export function GallerySheet({
                 <div className="min-w-0">
                   <h2 className="text-base font-bold truncate">
                     {mediaTab === 'videos'
-                      ? 'Video-Clips (Social Media & SD)'
+                      ? 'Video-Clips (Social Media & HQ-Originale)'
                       : mediaTab === 'camera-sd'
-                        ? 'Kamera-SD Übertragung (Original)'
+                        ? 'HQ-Transfer (Kamera-SD · 60fps & 4K)'
                         : viewMode === 'single' && activePhoto
                           ? activePhoto.filename
                           : 'Kamera-Galerie (Original-HQ)'}
                   </h2>
                   <p className="text-xs font-telemetry truncate" style={{ color: 'var(--av-text-muted)' }}>
                     {mediaTab === 'videos'
-                      ? `${videos.length} ${videos.length === 1 ? 'Clip' : 'Clips'} · 720p / 1080p Full HD (30 fps) & Kamera-Originale`
+                      ? `${videos.length} ${videos.length === 1 ? 'Clip' : 'Clips'} · 720p bis 1440p QHD (60 fps) & Kamera-Originale`
                       : mediaTab === 'camera-sd'
                         ? sdResult
-                          ? `${sdResult.items.length} Dateien auf Sony SD-Karte · Original-Auflösung & FPS`
-                          : 'Direktübertragung von der Sony SD-Karte (wie Imaging Edge)'
+                          ? `${sdResult.items.length} Dateien auf Sony SD-Karte · Speicherschonende 1-nach-1 Warteschlange`
+                          : 'Echte 60/120-fps- & 4K-Originale direkt von deiner Sony ILCE-6600'
                         : activePhoto && (viewMode === 'single' || viewMode === 'preview')
                           ? `${activeIndex + 1} / ${photos.length} · ${activePhoto.width}×${activePhoto.height} · ${formatFileSize(activePhoto.hqSizeBytes)} · ${activePhoto.shutterSpeed} · F${activePhoto.fNumber} · ISO ${activePhoto.iso}`
                           : `${photos.length} ${photos.length === 1 ? 'Foto' : 'Fotos'} · Lange drücken für Auswahl`}
@@ -374,7 +408,7 @@ export function GallerySheet({
                       }}
                     >
                       <HardDrive className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-                      <span>Kamera-SD</span>
+                      <span>HQ-Transfer</span>
                     </button>
                   )}
                 </div>
@@ -449,136 +483,302 @@ export function GallerySheet({
           )}
         </div>
 
-        {/* Kamera-SD Tab, Videos Tab OR Photo Views */}
-        {mediaTab === 'camera-sd' ? (
-          <div
-            data-testid="gallery-camera-sd-view"
-            className="flex-1 overflow-y-auto p-4 space-y-3"
-          >
+        {/* HQ-Transfer (Kamera-SD), Videos Tab OR Photo Views */}
+        {mediaTab === 'camera-sd' ? (() => {
+          const allSdItems = sdResult?.items ?? [];
+          const filteredSdItems =
+            sdFilter === 'all'
+              ? allSdItems
+              : allSdItems.filter((it) => it.kind === sdFilter);
+          const selectedSdList = filteredSdItems.filter((it) => sdSelectedUris.has(it.uri));
+
+          return (
             <div
-              className="rounded-xl border p-3.5 flex flex-wrap items-center justify-between gap-3"
-              style={{
-                backgroundColor: 'var(--av-surface)',
-                borderColor: 'var(--av-border)',
-              }}
+              data-testid="gallery-camera-sd-view"
+              className="flex-1 overflow-y-auto p-4 space-y-3"
             >
-              <div className="space-y-0.5 min-w-0">
-                <div className="text-sm font-bold">
-                  Original-Dateien direkt von der Sony SD-Karte
-                </div>
-                <div className="text-xs leading-relaxed" style={{ color: 'var(--av-text-muted)' }}>
-                  Lädt fertige MP4-Videos (volle 4K/1080p-Auflösung &amp; 25–60 fps) und 24-MP-Fotos über Sonys Inhaltsübertragung herunter.
-                </div>
-              </div>
-              <button
-                type="button"
-                data-testid="camera-sd-scan-btn"
-                disabled={sdScanning}
-                onClick={() => void handleScanSd()}
-                className="min-h-[42px] px-4 rounded-xl text-xs sm:text-sm font-semibold flex items-center gap-2 whitespace-nowrap shrink-0"
-                style={{
-                  backgroundColor: 'var(--av-accent)',
-                  color: 'var(--av-accent-fg)',
-                  opacity: sdScanning ? 0.75 : 1,
-                }}
-              >
-                {sdScanning ? (
-                  <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" />
-                ) : (
-                  <RefreshCw className="w-4 h-4" aria-hidden="true" />
-                )}
-                <span>{sdScanning ? 'Lese SD-Karte…' : 'SD-Karte auslesen'}</span>
-              </button>
-            </div>
-
-            {sdResult?.message && (
+              {/* HQ-Transfer Steuerkarte */}
               <div
-                data-testid="camera-sd-status"
-                className="rounded-xl border px-3.5 py-2.5 text-xs leading-relaxed"
+                className="rounded-xl border p-3.5 space-y-3"
                 style={{
-                  backgroundColor: sdResult.supported ? 'var(--av-accent-soft)' : 'var(--av-surface)',
-                  borderColor: sdResult.supported ? 'var(--av-accent)' : 'var(--av-border)',
-                  color: 'var(--av-text)',
+                  backgroundColor: 'var(--av-surface)',
+                  borderColor: 'var(--av-border)',
                 }}
               >
-                {sdResult.message}
-              </div>
-            )}
-
-            {sdResult && sdResult.items.length > 0 && (
-              <div data-testid="camera-sd-list" className="space-y-2">
-                {sdResult.items.map((item) => {
-                  const isLoading = sdDownloadingUri === item.uri;
-                  const isDone = sdDownloadedUris.has(item.uri);
-                  return (
-                    <article
-                      key={item.uri}
-                      data-testid="camera-sd-item"
-                      className="rounded-xl border p-3 flex flex-wrap sm:flex-nowrap items-center justify-between gap-3"
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="space-y-0.5 min-w-0">
+                    <div className="text-sm font-bold">
+                      HQ-Transfer-Tool (echte 60/120 fps &amp; 4K 2160p Originale)
+                    </div>
+                    <div className="text-xs leading-relaxed" style={{ color: 'var(--av-text-muted)' }}>
+                      Lädt Original-Dateien geordnet <strong>nacheinander (1 nach der anderen)</strong> ohne App- oder WLAN-Überlastung.
+                      ILCE-6600 Sensor-Originale: Full HD bis echte 60/120 fps · 4K 2160p bis 30 fps.
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      data-testid="camera-sd-scan-btn"
+                      disabled={sdScanning || Boolean(sdDownloadingUri)}
+                      onClick={() => void handleScanSd()}
+                      className="min-h-[42px] px-3.5 rounded-xl text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap"
                       style={{
-                        backgroundColor: 'var(--av-surface)',
-                        borderColor: 'var(--av-border)',
+                        backgroundColor: 'var(--av-accent)',
+                        color: 'var(--av-accent-fg)',
+                        opacity: sdScanning ? 0.75 : 1,
                       }}
                     >
-                      <div className="flex items-center gap-3 min-w-0 flex-1">
-                        <div
-                          className="w-11 h-11 rounded-xl border flex items-center justify-center shrink-0"
+                      {sdScanning ? (
+                        <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" />
+                      ) : (
+                        <RefreshCw className="w-4 h-4" aria-hidden="true" />
+                      )}
+                      <span>{sdScanning ? 'Lese SD…' : 'SD-Karte auslesen'}</span>
+                    </button>
+
+                    {onImportLocalSdFiles && (
+                      <>
+                        <input
+                          ref={localSdInputRef}
+                          type="file"
+                          multiple
+                          accept="video/*,image/*"
+                          className="hidden"
+                          onChange={(e) => {
+                            if (e.target.files && e.target.files.length > 0) {
+                              void onImportLocalSdFiles(e.target.files);
+                              e.target.value = '';
+                            }
+                          }}
+                        />
+                        <button
+                          type="button"
+                          data-testid="hq-import-local-btn"
+                          onClick={() => localSdInputRef.current?.click()}
+                          className="min-h-[42px] px-3.5 rounded-xl border text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap"
                           style={{
                             backgroundColor: 'var(--av-bg)',
                             borderColor: 'var(--av-border)',
-                            color: 'var(--av-accent)',
                           }}
                         >
-                          {item.kind === 'movie' ? (
-                            <Film className="w-5 h-5" aria-hidden="true" />
-                          ) : (
-                            <Camera className="w-5 h-5" aria-hidden="true" />
-                          )}
-                        </div>
-                        <div className="min-w-0 space-y-0.5">
-                          <div className="text-sm font-semibold truncate">{item.title}</div>
-                          <div
-                            className="text-xs font-telemetry truncate"
-                            style={{ color: 'var(--av-text-muted)' }}
-                          >
-                            {item.kind === 'movie'
-                              ? `Original-Video (${item.fileExt})`
-                              : `Original-Foto (${item.fileExt})`}
-                            {item.resolutionHint ? ` · ${item.resolutionHint}` : ''}
-                            {item.createdTime ? ` · ${item.createdTime.replace('T', ' ').slice(0, 16)}` : ''}
-                          </div>
-                        </div>
-                      </div>
+                          <FolderOpen className="w-4 h-4" aria-hidden="true" />
+                          <span>USB / SD-Ordner importieren</span>
+                        </button>
+                      </>
+                    )}
+                  </div>
+                </div>
 
-                      <button
-                        type="button"
-                        data-testid="camera-sd-download-btn"
-                        disabled={Boolean(sdDownloadingUri)}
-                        onClick={() => void handleDownloadSd(item)}
-                        className="min-h-[42px] px-4 rounded-xl text-xs font-semibold flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0"
+                {/* Filter + Auto-Speichern + Mehrfach-Warteschlange */}
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t" style={{ borderColor: 'var(--av-border)' }}>
+                  <div className="flex items-center gap-1.5">
+                    {(
+                      [
+                        ['all', `Alle (${allSdItems.length})`],
+                        ['movie', 'Videos (60p / 4K)'],
+                        ['still', 'Fotos (24 MP)'],
+                      ] as const
+                    ).map(([id, label]) => {
+                      const active = sdFilter === id;
+                      return (
+                        <button
+                          key={id}
+                          type="button"
+                          aria-pressed={active}
+                          data-testid={`hq-filter-${id}`}
+                          onClick={() => setSdFilter(id)}
+                          className="min-h-[34px] px-3 rounded-lg border text-xs font-semibold whitespace-nowrap transition-colors"
+                          style={{
+                            backgroundColor: active ? 'var(--av-accent)' : 'var(--av-bg)',
+                            borderColor: active ? 'var(--av-accent)' : 'var(--av-border)',
+                            color: active ? 'var(--av-accent-fg)' : 'var(--av-text)',
+                          }}
+                        >
+                          {label}
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  <button
+                    type="button"
+                    aria-pressed={sdAutoSave}
+                    data-testid="hq-autosave-toggle"
+                    onClick={() => setSdAutoSave((v) => !v)}
+                    className="min-h-[34px] px-3 rounded-lg border text-xs font-semibold flex items-center gap-2 whitespace-nowrap"
+                    style={{
+                      backgroundColor: sdAutoSave ? 'var(--av-accent-soft)' : 'var(--av-bg)',
+                      borderColor: sdAutoSave ? 'var(--av-accent)' : 'var(--av-border)',
+                    }}
+                  >
+                    <span>Direkt auf Gerät speichern</span>
+                    <span
+                      className="px-1.5 py-0.5 rounded text-[10px] font-bold"
+                      style={{
+                        backgroundColor: sdAutoSave ? 'var(--av-accent)' : 'var(--av-surface)',
+                        color: sdAutoSave ? 'var(--av-accent-fg)' : 'var(--av-text-muted)',
+                      }}
+                    >
+                      {sdAutoSave ? 'AN' : 'AUS'}
+                    </span>
+                  </button>
+                </div>
+              </div>
+
+              {/* Aktive serielle Warteschlange */}
+              {sdQueuePos && (
+                <div
+                  data-testid="hq-queue-progress"
+                  className="rounded-xl border px-3.5 py-2.5 flex items-center justify-between gap-3"
+                  style={{
+                    backgroundColor: 'var(--av-accent-soft)',
+                    borderColor: 'var(--av-accent)',
+                  }}
+                >
+                  <div className="flex items-center gap-2 text-xs font-semibold">
+                    <Loader2 className="w-4 h-4 animate-spin shrink-0" aria-hidden="true" />
+                    <span>
+                      HQ-Warteschlange aktiv: Datei {sdQueuePos.index} von {sdQueuePos.total} (speicherschonend nacheinander)…
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      sdCancelRef.current = true;
+                    }}
+                    className="min-h-[32px] px-3 rounded-lg border text-xs font-semibold whitespace-nowrap"
+                    style={{ backgroundColor: 'var(--av-bg)', borderColor: 'var(--av-border)' }}
+                  >
+                    Stopp
+                  </button>
+                </div>
+              )}
+
+              {/* Batch-Start Button bei Mehrfachauswahl */}
+              {selectedSdList.length > 0 && !sdDownloadingUri && (
+                <div className="flex items-center justify-between gap-2 rounded-xl border p-2.5" style={{ backgroundColor: 'var(--av-accent-soft)', borderColor: 'var(--av-accent)' }}>
+                  <span className="text-xs font-semibold">
+                    {selectedSdList.length} {selectedSdList.length === 1 ? 'Original-Datei' : 'Original-Dateien'} markiert
+                  </span>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setSdSelectedUris(new Set())}
+                      className="min-h-[36px] px-3 rounded-lg border text-xs font-medium"
+                      style={{ backgroundColor: 'var(--av-bg)', borderColor: 'var(--av-border)' }}
+                    >
+                      Leeren
+                    </button>
+                    <button
+                      type="button"
+                      data-testid="hq-queue-start-btn"
+                      onClick={() => void startSerialSdTransfer(selectedSdList)}
+                      className="min-h-[36px] px-3.5 rounded-lg text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap"
+                      style={{ backgroundColor: 'var(--av-accent)', color: 'var(--av-accent-fg)' }}
+                    >
+                      <Download className="w-3.5 h-3.5" aria-hidden="true" />
+                      <span>{selectedSdList.length} nacheinander in HQ laden</span>
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {sdResult?.message && (
+                <div
+                  data-testid="camera-sd-status"
+                  className="rounded-xl border px-3.5 py-2 text-xs leading-relaxed"
+                  style={{
+                    backgroundColor: 'var(--av-surface)',
+                    borderColor: 'var(--av-border)',
+                    color: 'var(--av-text-muted)',
+                  }}
+                >
+                  {sdResult.message}
+                </div>
+              )}
+
+              {filteredSdItems.length > 0 && (
+                <div data-testid="camera-sd-list" className="space-y-2">
+                  {filteredSdItems.map((item) => {
+                    const isLoading = sdDownloadingUri === item.uri;
+                    const isDone = sdDownloadedUris.has(item.uri);
+                    const isSelected = sdSelectedUris.has(item.uri);
+                    return (
+                      <article
+                        key={item.uri}
+                        data-testid="camera-sd-item"
+                        className="rounded-xl border p-3 flex flex-wrap sm:flex-nowrap items-center justify-between gap-3 transition-colors"
                         style={{
-                          backgroundColor: isDone ? 'var(--av-surface)' : 'var(--av-accent)',
-                          color: isDone ? 'var(--av-text)' : 'var(--av-accent-fg)',
-                          border: isDone ? '1px solid var(--av-border)' : 'none',
-                          opacity: sdDownloadingUri && !isLoading ? 0.5 : 1,
+                          backgroundColor: isSelected ? 'var(--av-accent-soft)' : 'var(--av-surface)',
+                          borderColor: isSelected ? 'var(--av-accent)' : 'var(--av-border)',
                         }}
                       >
-                        {isLoading ? (
-                          <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
-                        ) : isDone ? (
-                          <Check className="w-3.5 h-3.5" aria-hidden="true" />
-                        ) : (
-                          <Download className="w-3.5 h-3.5" aria-hidden="true" />
-                        )}
-                        <span>{isLoading ? 'Lade…' : isDone ? 'Übertragen' : 'Laden'}</span>
-                      </button>
-                    </article>
-                  );
-                })}
-              </div>
-            )}
-          </div>
-        ) : mediaTab === 'videos' ? (
+                        <button
+                          type="button"
+                          onClick={() => toggleSdSelection(item.uri)}
+                          className="flex items-center gap-3 min-w-0 flex-1 text-left"
+                        >
+                          <div
+                            className="w-11 h-11 rounded-xl border flex items-center justify-center shrink-0 transition-colors"
+                            style={{
+                              backgroundColor: isSelected ? 'var(--av-accent)' : 'var(--av-bg)',
+                              borderColor: isSelected ? 'var(--av-accent)' : 'var(--av-border)',
+                              color: isSelected ? 'var(--av-accent-fg)' : 'var(--av-accent)',
+                            }}
+                          >
+                            {isSelected ? (
+                              <Check className="w-5 h-5" aria-hidden="true" />
+                            ) : item.kind === 'movie' ? (
+                              <Film className="w-5 h-5" aria-hidden="true" />
+                            ) : (
+                              <Camera className="w-5 h-5" aria-hidden="true" />
+                            )}
+                          </div>
+                          <div className="min-w-0 space-y-0.5">
+                            <div className="text-sm font-semibold truncate">{item.title}</div>
+                            <div
+                              className="text-xs font-telemetry truncate"
+                              style={{ color: 'var(--av-text-muted)' }}
+                            >
+                              {item.kind === 'movie'
+                                ? `Original-Video (${item.fileExt})`
+                                : `Original-Foto (${item.fileExt})`}
+                              {item.resolutionHint ? ` · ${item.resolutionHint}` : ''}
+                              {item.createdTime ? ` · ${item.createdTime.replace('T', ' ').slice(0, 16)}` : ''}
+                            </div>
+                          </div>
+                        </button>
+
+                        <button
+                          type="button"
+                          data-testid="camera-sd-download-btn"
+                          disabled={Boolean(sdDownloadingUri)}
+                          onClick={() => void startSerialSdTransfer([item])}
+                          className="min-h-[42px] px-4 rounded-xl text-xs font-semibold flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0"
+                          style={{
+                            backgroundColor: isDone ? 'var(--av-bg)' : 'var(--av-accent)',
+                            color: isDone ? 'var(--av-text)' : 'var(--av-accent-fg)',
+                            border: isDone ? '1px solid var(--av-border)' : 'none',
+                            opacity: sdDownloadingUri && !isLoading ? 0.5 : 1,
+                          }}
+                        >
+                          {isLoading ? (
+                            <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
+                          ) : isDone ? (
+                            <Check className="w-3.5 h-3.5" aria-hidden="true" />
+                          ) : (
+                            <Download className="w-3.5 h-3.5" aria-hidden="true" />
+                          )}
+                          <span>{isLoading ? 'Übertrage…' : isDone ? 'Übertragen' : 'HQ Laden'}</span>
+                        </button>
+                      </article>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          );
+        })() : mediaTab === 'videos' ? (
           videos.length === 0 ? (
             <div
               data-testid="gallery-videos-empty"
@@ -587,9 +787,8 @@ export function GallerySheet({
               <Film className="w-10 h-10 opacity-45" aria-hidden="true" />
               <p className="text-sm font-semibold">Noch keine Video-Clips</p>
               <p className="text-xs max-w-md leading-relaxed" style={{ color: 'var(--av-text-muted)' }}>
-                Sobald eine Videoaufnahme aktiv läuft, schneidet AlphaView automatisch einen flüssigen
-                30-FPS-Clip in deiner gewählten Qualität (720p / 1080p Full HD / 1080p HQ) mit – oder lade
-                Original-MP4s direkt über den Tab „Kamera-SD“.
+                Sobald eine Videoaufnahme aktiv läuft, schneidet AlphaView automatisch einen Clip in deiner gewählten
+                Qualität (720p bis 1440p QHD · 60 fps) mit – oder lade echte 60/120-fps- &amp; 4K-Originale über den Tab „HQ-Transfer“.
               </p>
             </div>
           ) : (

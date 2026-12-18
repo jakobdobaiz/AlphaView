@@ -538,7 +538,7 @@ export function SettingsSheet({
                         Video-Clips für Galerie &amp; Social Media
                       </div>
                       <div className="text-xs" style={{ color: 'var(--av-text-muted)' }}>
-                        Konstanter 30-FPS-Mitschnitt ohne das Kamera-WLAN zu bremsen. Für volle 4K/60p-Originale nutze den Tab „Kamera-SD“ in der Galerie.
+                        Schneller Live-Mitschnitt bis 1440p QHD · 60 fps ohne das Kamera-WLAN zu bremsen. Für echte Sensor-60fps &amp; 4K (2160p) nutze Galerie → „HQ-Transfer“.
                       </div>
                     </div>
                     <span
@@ -556,7 +556,7 @@ export function SettingsSheet({
                     </span>
                   </button>
 
-                  <div className="grid grid-cols-3 gap-2">
+                  <div className="grid grid-cols-2 gap-2">
                     {VIDEO_PROXY_PRESETS.map((preset) => {
                       const active = settings.videoProxyQuality === preset.id;
                       return (
@@ -571,7 +571,7 @@ export function SettingsSheet({
                               recordProxyVideo: true,
                             })
                           }
-                          className="min-h-[54px] px-2.5 py-2 rounded-xl border text-left transition-colors flex flex-col justify-center"
+                          className="min-h-[54px] px-3 py-2 rounded-xl border text-left transition-colors flex flex-col justify-center"
                           style={{
                             backgroundColor: active ? 'var(--av-accent)' : 'var(--av-bg)',
                             borderColor: active ? 'var(--av-accent)' : 'var(--av-border)',
@@ -586,7 +586,7 @@ export function SettingsSheet({
                               opacity: active ? 0.9 : 1,
                             }}
                           >
-                            {preset.fps} fps · {preset.mbPerMinHint}
+                            {preset.width}×{preset.height} · {preset.fps} fps · {preset.mbPerMinHint}
                           </span>
                         </button>
                       );

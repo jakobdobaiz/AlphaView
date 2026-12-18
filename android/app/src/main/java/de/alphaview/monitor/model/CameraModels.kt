@@ -104,7 +104,8 @@ enum class VideoProxyQuality(
 ) {
     HD_720P("720p Kompakt", "720p", 1280, 720, 4_000_000, 30, "~30 MB/Min."),
     FHD_1080P("1080p Full HD", "1080p", 1920, 1080, 8_000_000, 30, "~60 MB/Min."),
-    FHD_1080P_HQ("1080p HQ", "1080p HQ", 1920, 1080, 14_000_000, 30, "~105 MB/Min."),
+    FHD_1080P_60("1080p 60fps", "1080p 60", 1920, 1080, 16_000_000, 60, "~120 MB/Min."),
+    QHD_1440P_60("1440p QHD 60fps", "1440p 60", 2560, 1440, 24_000_000, 60, "~180 MB/Min."),
 }
 
 data class CameraSdMediaItem(
@@ -115,6 +116,7 @@ data class CameraSdMediaItem(
     val downloadUrl: String,
     val thumbnailUrl: String? = null,
     val fileExt: String = "MP4",
+    val resolutionHint: String = "",
 )
 
 data class CameraSdScanResult(

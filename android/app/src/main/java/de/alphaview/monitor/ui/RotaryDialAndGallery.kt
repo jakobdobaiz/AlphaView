@@ -67,6 +67,7 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
@@ -413,19 +414,26 @@ fun GalleryBrowserSheet(
     onShareVideo: (CachedVideoClip) -> Unit,
     onDeleteVideo: (String) -> Unit,
     onScanCameraSd: suspend () -> CameraSdScanResult,
-    onDownloadCameraSdItem: suspend (CameraSdMediaItem, (Int) -> Unit) -> Boolean,
+    onDownloadCameraSdItem: suspend (CameraSdMediaItem, Boolean, (Int) -> Unit) -> Boolean,
     onClose: () -> Unit,
 ) {
     val haptic = LocalHapticFeedback.current
     val scope = rememberCoroutineScope()
-    var mediaTab by remember { mutableStateOf(0) } // 0 = Fotos, 1 = Videos, 2 = Kamera-SD (avContent)
+    var mediaTab by remember { mutableStateOf(0) } // 0 = Fotos, 1 = Videos, 2 = HQ-Transfer (Kamera-SD)
     var playingVideo by remember { mutableStateOf<CachedVideoClip?>(null) }
     var selectedId by remember(photos) { mutableStateOf(photos.firstOrNull()?.id) }
     var multiSelectedIds by remember { mutableStateOf<Set<String>>(emptySet()) }
     var sdLoading by remember { mutableStateOf(false) }
     var sdResult by remember { mutableStateOf<CameraSdScanResult?>(null) }
+    var sdFilter by remember { mutableStateOf(0) } // 0 = Alle, 1 = Videos, 2 = Fotos
+    var sdSelectedUris by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var sdCompletedUris by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var sdAutoSaveGallery by remember { mutableStateOf(true) }
+    var transferJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
     var downloadingUri by remember { mutableStateOf<String?>(null) }
     var downloadProgress by remember { mutableIntStateOf(0) }
+    var queueIndex by remember { mutableIntStateOf(0) }
+    var queueTotal by remember { mutableIntStateOf(0) }
     val selectionMode = mediaTab == 0 && multiSelectedIds.isNotEmpty()
     val activePhoto = photos.firstOrNull { it.id == selectedId } ?: photos.firstOrNull()
 
@@ -594,7 +602,7 @@ fun GalleryBrowserSheet(
                         .padding(4.dp),
                     horizontalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
-                    listOf("Fotos (${photos.size})", "Videos (${videos.size})", "Kamera-SD").forEachIndexed { idx, label ->
+                    listOf("Fotos (${photos.size})", "Videos (${videos.size})", "HQ-Transfer").forEachIndexed { idx, label ->
                         val active = mediaTab == idx
                         Box(
                             modifier = Modifier
@@ -628,6 +636,33 @@ fun GalleryBrowserSheet(
                 }
 
                 if (mediaTab == 2) {
+                    fun startSerialTransfer(itemsToTransfer: List<CameraSdMediaItem>) {
+                        if (itemsToTransfer.isEmpty() || transferJob?.isActive == true) return
+                        transferJob = scope.launch {
+                            queueTotal = itemsToTransfer.size
+                            queueIndex = 0
+                            try {
+                                itemsToTransfer.forEachIndexed { i, item ->
+                                    queueIndex = i + 1
+                                    downloadingUri = item.uri
+                                    downloadProgress = 0
+                                    val ok = onDownloadCameraSdItem(item, sdAutoSaveGallery) { pct ->
+                                        downloadProgress = pct
+                                    }
+                                    if (ok) {
+                                        sdCompletedUris = sdCompletedUris + item.uri
+                                        sdSelectedUris = sdSelectedUris - item.uri
+                                    }
+                                }
+                            } finally {
+                                downloadingUri = null
+                                queueIndex = 0
+                                queueTotal = 0
+                                transferJob = null
+                            }
+                        }
+                    }
+
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -639,6 +674,7 @@ fun GalleryBrowserSheet(
                                     scope.launch {
                                         sdLoading = true
                                         sdResult = onScanCameraSd()
+                                        sdSelectedUris = emptySet()
                                         sdLoading = false
                                     }
                                 }
@@ -649,21 +685,107 @@ fun GalleryBrowserSheet(
                         ) {
                             Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
                             Spacer(Modifier.width(6.dp))
-                            Text(if (sdLoading) "Lese SD-Karte…" else "SD-Karte auslesen", fontSize = 12.sp)
+                            Text(if (sdLoading) "Lese SD…" else "SD auslesen", fontSize = 12.sp)
                         }
-                        sdResult?.let { res ->
+                        OutlinedButton(
+                            onClick = { sdAutoSaveGallery = !sdAutoSaveGallery },
+                            shape = RoundedCornerShape(11.dp),
+                            modifier = Modifier.weight(1f).heightIn(min = 42.dp),
+                            contentPadding = PaddingValues(horizontal = 8.dp),
+                        ) {
                             Text(
-                                text = res.message,
+                                text = if (sdAutoSaveGallery) "Auto-Galerie: AN" else "Auto-Galerie: AUS",
                                 fontSize = 11.sp,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.weight(1f),
-                                maxLines = 3,
+                                maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                             )
                         }
                     }
 
-                    val itemsList = sdResult?.items.orEmpty()
+                    // Filter-Leiste: Alle | Videos (60fps / 4K) | Fotos (24 MP)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        listOf("Alle", "Videos (60p/4K)", "Fotos (24MP)").forEachIndexed { idx, label ->
+                            val selected = sdFilter == idx
+                            OutlinedButton(
+                                onClick = { sdFilter = idx },
+                                shape = RoundedCornerShape(10.dp),
+                                modifier = Modifier.weight(1f).heightIn(min = 36.dp),
+                                colors = ButtonDefaults.outlinedButtonColors(
+                                    containerColor = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surface,
+                                    contentColor = if (selected) Color.White else MaterialTheme.colorScheme.onSurface,
+                                ),
+                                contentPadding = PaddingValues(horizontal = 6.dp),
+                            ) {
+                                Text(label, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            }
+                        }
+                    }
+
+                    // Aktive serielle Warteschlange (1 Datei nach der anderen -> 0 App-Überlastung)
+                    if (downloadingUri != null) {
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = MaterialTheme.colorScheme.primaryContainer,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = "HQ-Streaming ($queueIndex/$queueTotal) · $downloadProgress% (1 nach der anderen)",
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                    )
+                                    LinearProgressIndicator(
+                                        progress = { (downloadProgress / 100f).coerceIn(0f, 1f) },
+                                        modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
+                                    )
+                                }
+                                OutlinedButton(
+                                    onClick = { transferJob?.cancel() },
+                                    shape = RoundedCornerShape(9.dp),
+                                    contentPadding = PaddingValues(horizontal = 10.dp),
+                                    modifier = Modifier.heightIn(min = 34.dp),
+                                ) {
+                                    Text("Stopp", fontSize = 11.sp)
+                                }
+                            }
+                        }
+                    }
+
+                    val rawItems = sdResult?.items.orEmpty()
+                    val itemsList = when (sdFilter) {
+                        1 -> rawItems.filter { it.kind == "movie" }
+                        2 -> rawItems.filter { it.kind != "movie" }
+                        else -> rawItems
+                    }
+
+                    if (sdSelectedUris.isNotEmpty() && downloadingUri == null) {
+                        val selectedItems = itemsList.filter { it.uri in sdSelectedUris }
+                        if (selectedItems.isNotEmpty()) {
+                            Button(
+                                onClick = { startSerialTransfer(selectedItems) },
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier.fillMaxWidth().heightIn(min = 44.dp),
+                            ) {
+                                Icon(Icons.Rounded.Download, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text(
+                                    "${selectedItems.size} Original-Dateien nacheinander laden",
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Bold,
+                                )
+                            }
+                        }
+                    }
+
                     if (sdLoading) {
                         Box(modifier = Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
                             CircularProgressIndicator()
@@ -672,7 +794,7 @@ fun GalleryBrowserSheet(
                         Box(modifier = Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
                             Text(
                                 text = sdResult?.message
-                                    ?: "Tippe auf „SD-Karte auslesen“, um Original-Videos (volle Kamera-Auflösung & FPS) oder Fotos wie bei Imaging Edge direkt von deiner Sony ILCE-6600 zu laden.",
+                                    ?: "HQ-Transfer (speicherschonend, 1 Datei nach der anderen): Lädt echte 1080p-60fps/120fps- oder 4K-2160p-Originale direkt auf den Speicher – ohne die App zu überfordern.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 modifier = Modifier.padding(20.dp),
@@ -685,12 +807,21 @@ fun GalleryBrowserSheet(
                         ) {
                             items(itemsList, key = { it.uri }) { sdItem ->
                                 val isBusy = downloadingUri == sdItem.uri
+                                val isChecked = sdItem.uri in sdSelectedUris
+                                val isDone = sdItem.uri in sdCompletedUris
                                 Surface(
                                     shape = RoundedCornerShape(12.dp),
-                                    color = MaterialTheme.colorScheme.surface,
+                                    color = if (isChecked) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.4f) else MaterialTheme.colorScheme.surface,
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .border(1.dp, MaterialTheme.colorScheme.outline, RoundedCornerShape(12.dp)),
+                                        .border(
+                                            width = if (isChecked) 2.dp else 1.dp,
+                                            color = if (isChecked) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline,
+                                            shape = RoundedCornerShape(12.dp),
+                                        )
+                                        .clickable(enabled = downloadingUri == null) {
+                                            sdSelectedUris = if (isChecked) sdSelectedUris - sdItem.uri else sdSelectedUris + sdItem.uri
+                                        },
                                 ) {
                                     Row(
                                         modifier = Modifier.padding(10.dp),
@@ -698,7 +829,7 @@ fun GalleryBrowserSheet(
                                         horizontalArrangement = Arrangement.spacedBy(10.dp),
                                     ) {
                                         Icon(
-                                            imageVector = if (sdItem.kind == "movie") Icons.Rounded.Videocam else Icons.Rounded.Download,
+                                            imageVector = if (isChecked) Icons.Rounded.CheckCircle else if (sdItem.kind == "movie") Icons.Rounded.Videocam else Icons.Rounded.Download,
                                             contentDescription = null,
                                             tint = MaterialTheme.colorScheme.primary,
                                             modifier = Modifier.size(24.dp),
@@ -711,31 +842,33 @@ fun GalleryBrowserSheet(
                                                 maxLines = 1,
                                                 overflow = TextOverflow.Ellipsis,
                                             )
+                                            val meta = buildString {
+                                                append(if (sdItem.kind == "movie") "Video" else "Foto")
+                                                append(" · ")
+                                                append(sdItem.resolutionHint.ifBlank { sdItem.fileExt })
+                                                if (sdItem.createdTime.isNotBlank()) append(" · ${sdItem.createdTime}")
+                                            }
                                             Text(
-                                                text = "${if (sdItem.kind == "movie") "Video" else "Foto"} · ${sdItem.fileExt}${if (sdItem.createdTime.isNotBlank()) " · ${sdItem.createdTime}" else ""}",
+                                                text = meta,
                                                 fontSize = 11.sp,
                                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                                 maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
                                             )
                                         }
                                         Button(
-                                            onClick = {
-                                                if (downloadingUri == null) {
-                                                    scope.launch {
-                                                        downloadingUri = sdItem.uri
-                                                        downloadProgress = 0
-                                                        onDownloadCameraSdItem(sdItem) { pct -> downloadProgress = pct }
-                                                        downloadingUri = null
-                                                    }
-                                                }
-                                            },
+                                            onClick = { startSerialTransfer(listOf(sdItem)) },
                                             enabled = downloadingUri == null,
                                             shape = RoundedCornerShape(10.dp),
                                             modifier = Modifier.heightIn(min = 38.dp),
                                             contentPadding = PaddingValues(horizontal = 12.dp),
                                         ) {
                                             Text(
-                                                text = if (isBusy) "$downloadProgress%" else "Laden",
+                                                text = when {
+                                                    isBusy -> "$downloadProgress%"
+                                                    isDone -> "Fertig"
+                                                    else -> "HQ Laden"
+                                                },
                                                 fontSize = 12.sp,
                                                 maxLines = 1,
                                             )

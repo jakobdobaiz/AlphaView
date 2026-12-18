@@ -10,7 +10,7 @@ export type TransportMode = 'auto' | 'wifi' | 'usb' | 'demo';
 
 export type ShootModeOverride = 'auto' | 'still' | 'movie';
 
-export type VideoProxyQuality = '720p' | '1080p' | '1080p_hq';
+export type VideoProxyQuality = '720p' | '1080p' | '1080p_60' | '1440p_60';
 
 export interface VideoProxyPreset {
   id: VideoProxyQuality;
@@ -45,14 +45,24 @@ export const VIDEO_PROXY_PRESETS: ReadonlyArray<VideoProxyPreset> = [
     mbPerMinHint: '~60 MB/Min.',
   },
   {
-    id: '1080p_hq',
-    label: '1080p HQ',
-    shortLabel: '1080p HQ',
+    id: '1080p_60',
+    label: '1080p 60fps',
+    shortLabel: '1080p 60',
     width: 1920,
     height: 1080,
-    bitrateBps: 14_000_000,
-    fps: 30,
-    mbPerMinHint: '~105 MB/Min.',
+    bitrateBps: 16_000_000,
+    fps: 60,
+    mbPerMinHint: '~120 MB/Min.',
+  },
+  {
+    id: '1440p_60',
+    label: '1440p QHD 60fps',
+    shortLabel: '1440p 60',
+    width: 2560,
+    height: 1440,
+    bitrateBps: 24_000_000,
+    fps: 60,
+    mbPerMinHint: '~180 MB/Min.',
   },
 ];
 

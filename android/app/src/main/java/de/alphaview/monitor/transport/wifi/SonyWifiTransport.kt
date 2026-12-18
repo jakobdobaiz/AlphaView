@@ -51,6 +51,7 @@ import java.io.DataInputStream
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.InetAddress
+import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -105,7 +106,7 @@ class SonyWifiTransport(
     @Volatile
     private var liveViewClient: OkHttpClient = wifiBinder.createBoundOkHttpClient(null, 4L, 6L, 4L)
     @Volatile
-    private var downloadClient: OkHttpClient = wifiBinder.createBoundOkHttpClient(null, 5L, 45L, 8L)
+    private var downloadClient: OkHttpClient = wifiBinder.createBoundOkHttpClient(null, 5L, 120L, 15L)
 
     @Volatile
     private var endpointUrl: String = ""
@@ -167,7 +168,7 @@ class SonyWifiTransport(
         // Teilt sich den warmen Keep-Alive ConnectionPool mit rpcClient -> 0ms TCP-Handshake & knackige 6s-Grenze gegen Hänger!
         captureClient = baseRpc.newBuilder().readTimeout(6L, TimeUnit.SECONDS).build()
         liveViewClient = wifiBinder.createBoundOkHttpClient(network, connectTimeoutSec = 4L, readTimeoutSec = 6L, writeTimeoutSec = 4L)
-        downloadClient = wifiBinder.createBoundOkHttpClient(network, connectTimeoutSec = 5L, readTimeoutSec = 45L, writeTimeoutSec = 8L)
+        downloadClient = wifiBinder.createBoundOkHttpClient(network, connectTimeoutSec = 5L, readTimeoutSec = 120L, writeTimeoutSec = 15L)
     }
 
     override suspend fun connect(
@@ -1753,6 +1754,12 @@ class SonyWifiTransport(
                         .ifBlank { "SONY_${i + 1}" }
                     val isMovie = kindRaw.contains("movie") || fileName.endsWith(".mp4", true) || fileName.endsWith(".mov", true)
                     val ext = fileName.substringAfterLast('.', if (isMovie) "MP4" else "JPG").uppercase()
+                    val resHint = when {
+                        kindRaw.contains("4k") || fileName.contains("4k", true) -> "4K 2160p Original"
+                        kindRaw.contains("xavcs") -> "XAVC S Original (bis 60/120 fps)"
+                        isMovie -> "Original-MP4 (Kamera-FPS)"
+                        else -> "24 MP Original"
+                    }
                     add(
                         CameraSdMediaItem(
                             uri = item.optString("uri").ifBlank { dlUrl },
@@ -1762,6 +1769,7 @@ class SonyWifiTransport(
                             downloadUrl = dlUrl,
                             thumbnailUrl = content.optString("thumbnailUrl").takeIf { it.startsWith("http") },
                             fileExt = ext,
+                            resolutionHint = resHint,
                         )
                     )
                 }
@@ -1770,7 +1778,7 @@ class SonyWifiTransport(
             CameraSdScanResult(
                 items = parsed,
                 supported = true,
-                message = if (parsed.isEmpty()) "Keine übertragenen Dateien auf der SD-Karte gefunden." else "${parsed.size} Dateien auf der Kamera-SD bereit.",
+                message = if (parsed.isEmpty()) "Keine übertragenen Dateien auf der SD-Karte gefunden." else "${parsed.size} Original-Dateien auf der Kamera-SD bereit.",
             )
         } finally {
             if (switchedToTransfer) {
@@ -1782,12 +1790,82 @@ class SonyWifiTransport(
         }
     }
 
+    /**
+     * Speicherschonender HQ-Streaming-Download direkt auf den Gerätespeicher (64-KB-Puffer, 0 MB RAM-Last):
+     * Auch 500+ MB große 1080p-60fps- oder 4K-MP4s werden flüssig und ohne App-Überlastung übertragen.
+     */
+    override suspend fun downloadCameraSdMediaToFile(
+        item: CameraSdMediaItem,
+        destFile: java.io.File,
+        onProgress: (Int) -> Unit,
+    ): Boolean = withContext(Dispatchers.IO) {
+        if (!item.downloadUrl.startsWith("http")) return@withContext false
+        pauseEventPollingUntilMs.set(System.currentTimeMillis() + 180_000L)
+        var switchedToTransfer = false
+        try {
+            if ("setCameraFunction" in availableApis) {
+                val sw = callRpcFull("setCameraFunction", JSONArray().put("Contents Transfer"), captureClient)
+                if (sw != null && !sw.has("error")) {
+                    switchedToTransfer = true
+                    delay(450L)
+                }
+            }
+            downloadClient.newCall(Request.Builder().url(item.downloadUrl).build()).execute().use { resp ->
+                if (!resp.isSuccessful) return@withContext false
+                val body = resp.body ?: return@withContext false
+                val total = body.contentLength()
+                val buf = ByteArray(64 * 1024)
+                var readSum = 0L
+                var lastReportedPct = -1
+                java.io.FileOutputStream(destFile).use { out ->
+                    body.byteStream().use { inp ->
+                        while (isActive) {
+                            val n = inp.read(buf)
+                            if (n <= 0) break
+                            out.write(buf, 0, n)
+                            readSum += n
+                            if (total > 0L) {
+                                val pct = ((readSum * 100L) / total).toInt().coerceIn(1, 99)
+                                if (pct != lastReportedPct) {
+                                    lastReportedPct = pct
+                                    onProgress(pct)
+                                }
+                            }
+                        }
+                    }
+                }
+                if (!isActive || readSum <= 0L) {
+                    runCatching { destFile.delete() }
+                    return@withContext false
+                }
+                onProgress(100)
+                logSink(
+                    LogTag.WLAN,
+                    "HQ-Transfer fertig: ${item.title} (${String.format(Locale.GERMANY, "%.1f", readSum / (1024.0 * 1024.0))} MB).",
+                    false,
+                )
+                true
+            }
+        } catch (err: Exception) {
+            runCatching { destFile.delete() }
+            logSink(LogTag.WLAN, "HQ-Transfer fehlgeschlagen (${item.title}): ${err.message}", true)
+            false
+        } finally {
+            if (switchedToTransfer) {
+                callRpcFull("setCameraFunction", JSONArray().put("Remote Shooting"), captureClient)
+                delay(400L)
+                ensureStreamAlive()
+            }
+            pauseEventPollingUntilMs.set(System.currentTimeMillis() + 300L)
+        }
+    }
+
     override suspend fun downloadCameraSdMedia(
         item: CameraSdMediaItem,
         onProgress: (Int) -> Unit,
     ): ByteArray? = withContext(Dispatchers.IO) {
         if (!item.downloadUrl.startsWith("http")) return@withContext null
-        pauseEventPollingUntilMs.set(System.currentTimeMillis() + 30_000L)
+        pauseEventPollingUntilMs.set(System.currentTimeMillis() + 60_000L)
         var switchedToTransfer = false
         try {
             if ("setCameraFunction" in availableApis) {
@@ -1805,7 +1883,7 @@ class SonyWifiTransport(
                 val buf = ByteArray(32 * 1024)
                 var readSum = 0L
                 body.byteStream().use { inp ->
-                    while (true) {
+                    while (isActive) {
                         val n = inp.read(buf)
                         if (n <= 0) break
                         out.write(buf, 0, n)

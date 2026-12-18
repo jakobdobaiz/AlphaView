@@ -1675,25 +1675,34 @@ export class DemoCameraTransport implements CameraTransport {
   async listCameraSdMedia(): Promise<CameraSdScanResult> {
     return {
       supported: true,
-      message: 'Demo-SD-Karte (ILCE-6600): Beispiel-Clips in voller Kamera-Qualität.',
+      message: 'Demo-SD-Karte (ILCE-6600): Beispiel-Originale in echter 60/120-fps- & 4K-Qualität.',
       items: [
         {
-          uri: 'demo://sd/C0014.MP4',
-          title: 'C0014_XAVC_S_1080p50.MP4',
+          uri: 'demo://sd/C0016.MP4',
+          title: 'C0016_XAVC_S_1080p60.MP4',
           kind: 'movie',
           createdTime: '2026-12-18 11:20:00',
-          downloadUrl: 'demo://sd/C0014.MP4',
+          downloadUrl: 'demo://sd/C0016.MP4',
           fileExt: 'MP4',
-          resolutionHint: '1080p · 50 fps',
+          resolutionHint: '1080p · echte 60 fps (XAVC S HD)',
         },
         {
-          uri: 'demo://sd/C0015.MP4',
-          title: 'C0015_4K_25p_Proxy.MP4',
+          uri: 'demo://sd/C0017.MP4',
+          title: 'C0017_XAVC_S_4K_30p.MP4',
           kind: 'movie',
           createdTime: '2026-12-18 11:24:15',
-          downloadUrl: 'demo://sd/C0015.MP4',
+          downloadUrl: 'demo://sd/C0017.MP4',
           fileExt: 'MP4',
-          resolutionHint: '4K · 25 fps',
+          resolutionHint: '4K 2160p · 30 fps (XAVC S 4K)',
+        },
+        {
+          uri: 'demo://sd/C0018.MP4',
+          title: 'C0018_XAVC_S_1080p120.MP4',
+          kind: 'movie',
+          createdTime: '2026-12-18 11:24:48',
+          downloadUrl: 'demo://sd/C0018.MP4',
+          fileExt: 'MP4',
+          resolutionHint: '1080p · 120 fps Zeitlupe',
         },
         {
           uri: 'demo://sd/DSC04812.JPG',

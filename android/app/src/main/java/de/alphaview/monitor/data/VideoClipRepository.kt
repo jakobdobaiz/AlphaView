@@ -39,12 +39,12 @@ import java.util.UUID
 import java.util.concurrent.atomic.AtomicReference
 
 /**
- * Hardware-beschleunigter Multi-Qualitäts-Video-Recorder (720p / 1080p / 1080p HQ · konstante 30 FPS)
- * sowie Speicher für direkt von der Sony SD-Karte (avContent) geladene Original-/Proxy-MP4s:
+ * Hardware-beschleunigter Multi-Qualitäts-Video-Recorder (720p / 1080p / 1080p 60fps / 1440p QHD 60fps)
+ * sowie speicherschonender Import direkt von der Sony SD-Karte (avContent) für echte 60fps / 4K-Originale:
  * - Entkoppelt den LiveView-Decoder vollständig vom H.264-Encoder (O(1) Frame-Referenz, 0 FPS-Verlust im Livebild).
- * - Ein dedizierter 30-FPS-Taktgeber speist den Hardware-Encoder mit gleichmäßigen 33ms-Intervallen,
- *   sodass keine ruckelnden 15-FPS-Sprünge entstehen.
- * - Unterstützt zusätzlich den direkten Import echter Kamera-MP4-Dateien von der SD-Karte.
+ * - Ein nanosekunden-genauer Taktgeber (30 fps oder 60 fps) speist den Hardware-Encoder driftfrei.
+ * - Bei Geräten ohne 1440p60-Hardware-Profil fällt der Encoder automatisch sauber auf 1080p60 / 1080p30 zurück.
+ * - Große 4K-/60fps-Kamera-MP4s werden direkt als Datei auf den Speicher gestreamt (kein RAM-Überlauf).
  */
 class VideoClipRepository(
     private val context: Context,
@@ -76,56 +76,79 @@ class VideoClipRepository(
     private val drawPaint = Paint(Paint.FILTER_BITMAP_FLAG or Paint.DITHER_FLAG)
 
     fun startProxyRecording(quality: VideoProxyQuality = VideoProxyQuality.FHD_1080P): Boolean {
+        var resolvedQuality = quality
         val started = synchronized(lock) {
             if (activeRecording) return true
             val id = UUID.randomUUID().toString()
             val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.GERMANY).format(Date())
-            val tag = quality.shortLabel.replace(" ", "_")
-            val filename = "AlphaView_${tag}_$stamp.mp4"
             val mp4File = File(clipsDir, "${id}.mp4")
             val thumbFile = File(clipsDir, "${id}_thumb.jpg")
 
-            runCatching {
-                val format = MediaFormat.createVideoFormat(
-                    MediaFormat.MIMETYPE_VIDEO_AVC,
-                    quality.width,
-                    quality.height,
-                ).apply {
-                    setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
-                    setInteger(MediaFormat.KEY_BIT_RATE, quality.bitrateBps)
-                    setInteger(MediaFormat.KEY_FRAME_RATE, quality.fps)
-                    setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
-                }
-                val codec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
-                codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-                val surface = codec.createInputSurface()
-                codec.start()
-
-                val mediaMuxer = MediaMuxer(mp4File.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
-
-                encoder = codec
-                inputSurface = surface
-                muxer = mediaMuxer
-                trackIndex = -1
-                muxerStarted = false
-                currentQuality = quality
-                currentId = id
-                currentFilename = filename
-                currentMp4File = mp4File
-                currentThumbFile = thumbFile
-                startTimeMs = System.currentTimeMillis()
-                encodedFrameCount = 0
-                activeRecording = true
-                true
-            }.getOrElse {
-                releaseRecorderLocked()
-                runCatching { mp4File.delete() }
-                false
+            // Fallback-Kette falls das Smartphone-Hardware-Profil 1440p60 nicht direkt akzeptiert
+            val candidates = when (quality) {
+                VideoProxyQuality.QHD_1440P_60 -> listOf(
+                    VideoProxyQuality.QHD_1440P_60,
+                    VideoProxyQuality.FHD_1080P_60,
+                    VideoProxyQuality.FHD_1080P,
+                )
+                VideoProxyQuality.FHD_1080P_60 -> listOf(
+                    VideoProxyQuality.FHD_1080P_60,
+                    VideoProxyQuality.FHD_1080P,
+                )
+                else -> listOf(quality)
             }
+
+            var ok = false
+            for (cand in candidates) {
+                val attempt = runCatching {
+                    val format = MediaFormat.createVideoFormat(
+                        MediaFormat.MIMETYPE_VIDEO_AVC,
+                        cand.width,
+                        cand.height,
+                    ).apply {
+                        setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
+                        setInteger(MediaFormat.KEY_BIT_RATE, cand.bitrateBps)
+                        setInteger(MediaFormat.KEY_FRAME_RATE, cand.fps)
+                        setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
+                    }
+                    val codec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+                    codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                    val surface = codec.createInputSurface()
+                    codec.start()
+
+                    val mediaMuxer = MediaMuxer(mp4File.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+
+                    val tag = cand.shortLabel.replace(" ", "_")
+                    encoder = codec
+                    inputSurface = surface
+                    muxer = mediaMuxer
+                    trackIndex = -1
+                    muxerStarted = false
+                    currentQuality = cand
+                    resolvedQuality = cand
+                    currentId = id
+                    currentFilename = "AlphaView_${tag}_$stamp.mp4"
+                    currentMp4File = mp4File
+                    currentThumbFile = thumbFile
+                    startTimeMs = System.currentTimeMillis()
+                    encodedFrameCount = 0
+                    activeRecording = true
+                    true
+                }.getOrElse {
+                    releaseRecorderLocked()
+                    runCatching { mp4File.delete() }
+                    false
+                }
+                if (attempt) {
+                    ok = true
+                    break
+                }
+            }
+            ok
         }
 
         if (started) {
-            startFramePacer(quality)
+            startFramePacer(resolvedQuality)
         }
         return started
     }
@@ -141,19 +164,21 @@ class VideoClipRepository(
 
     private fun startFramePacer(quality: VideoProxyQuality) {
         pacerJob?.cancel()
-        val intervalMs = (1000L / quality.fps.coerceAtLeast(24)).coerceAtLeast(20L)
+        val targetFps = quality.fps.coerceIn(24, 60)
+        val intervalNs = 1_000_000_000L / targetFps.toLong()
         pacerJob = encoderScope.launch {
-            var nextTickMs = System.currentTimeMillis()
+            var nextTickNs = System.nanoTime()
             while (isActive && activeRecording) {
                 val bmp = latestFrameRef.get()
                 if (bmp != null && !bmp.isRecycled) {
                     encodeSingleFrame(bmp, quality.width, quality.height)
                 }
-                nextTickMs += intervalMs
-                val waitMs = (nextTickMs - System.currentTimeMillis()).coerceIn(4L, intervalMs)
-                if (System.currentTimeMillis() - nextTickMs > intervalMs * 4L) {
-                    nextTickMs = System.currentTimeMillis()
+                nextTickNs += intervalNs
+                val nowNs = System.nanoTime()
+                if (nowNs - nextTickNs > intervalNs * 4L) {
+                    nextTickNs = nowNs
                 }
+                val waitMs = ((nextTickNs - System.nanoTime()) / 1_000_000L).coerceIn(2L, 40L)
                 delay(waitMs)
             }
         }
@@ -255,22 +280,28 @@ class VideoClipRepository(
         }
     }
 
+    fun createTempCameraVideoFile(): File {
+        val id = UUID.randomUUID().toString()
+        return File(clipsDir, "${id}.mp4")
+    }
+
     /**
-     * Importiert eine direkt von der Sony ILCE-6600 SD-Karte (avContent) geladene MP4-Datei
-     * in voller nativer Kamera-Auflösung und nativer Bildrate (z. B. 1080p/4K · 25/50/60 fps).
+     * Speicherschonender Import einer direkt auf Disk gestreamten Sony-SD-MP4-Datei
+     * in voller nativer Kamera-Auflösung und echten FPS (z. B. 1080p · 60/120 fps oder 4K 2160p · 30 fps).
      */
-    suspend fun ingestExternalCameraVideo(
-        videoBytes: ByteArray,
+    suspend fun ingestExternalCameraVideoFile(
+        mp4File: File,
         originalFilename: String,
     ): CachedVideoClip? = withContext(Dispatchers.IO) {
-        if (videoBytes.size < 4096) return@withContext null
-        val id = UUID.randomUUID().toString()
+        if (!mp4File.exists() || mp4File.length() < 4096L) {
+            runCatching { mp4File.delete() }
+            return@withContext null
+        }
+        val id = mp4File.nameWithoutExtension.ifBlank { UUID.randomUUID().toString() }
         val safeName = originalFilename.replace(Regex("[^A-Za-z0-9._-]"), "_").ifBlank { "Sony_SD_$id.mp4" }
-        val mp4File = File(clipsDir, "${id}.mp4")
         val thumbFile = File(clipsDir, "${id}_thumb.jpg")
 
         runCatching {
-            mp4File.writeBytes(videoBytes)
             var width = 1920
             var height = 1080
             var durationSec = 1
@@ -283,9 +314,14 @@ class VideoClipRepository(
                 height = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull() ?: height
                 val durMs = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 1000L
                 durationSec = (durMs / 1000L).toInt().coerceAtLeast(1)
-                val frameCount = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_FRAME_COUNT)?.toIntOrNull()
-                if (frameCount != null && durMs > 0L) {
-                    fps = ((frameCount * 1000L) / durMs).toInt().coerceIn(24, 120)
+                val capFps = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_CAPTURE_FRAMERATE)?.toFloatOrNull()
+                if (capFps != null && capFps >= 20f) {
+                    fps = Math.round(capFps).coerceIn(24, 120)
+                } else {
+                    val frameCount = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_FRAME_COUNT)?.toIntOrNull()
+                    if (frameCount != null && durMs > 0L) {
+                        fps = ((frameCount * 1000L) / durMs).toInt().coerceIn(24, 120)
+                    }
                 }
                 val frameBmp = retriever.getFrameAtTime(0L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
                 if (frameBmp != null) {
@@ -301,7 +337,8 @@ class VideoClipRepository(
             }
 
             val resTag = when {
-                height >= 2000 -> "4K"
+                height >= 2000 -> "4K 2160p"
+                height >= 1400 -> "1440p QHD"
                 height >= 1000 -> "1080p"
                 else -> "${height}p"
             }
@@ -326,6 +363,19 @@ class VideoClipRepository(
             runCatching { thumbFile.delete() }
             null
         }
+    }
+
+    suspend fun ingestExternalCameraVideo(
+        videoBytes: ByteArray,
+        originalFilename: String,
+    ): CachedVideoClip? = withContext(Dispatchers.IO) {
+        if (videoBytes.size < 4096) return@withContext null
+        val file = createTempCameraVideoFile()
+        runCatching { file.writeBytes(videoBytes) }.onFailure {
+            runCatching { file.delete() }
+            return@withContext null
+        }
+        ingestExternalCameraVideoFile(file, originalFilename)
     }
 
     private fun appendClipLocked(clip: CachedVideoClip) {

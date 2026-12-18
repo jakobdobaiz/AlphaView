@@ -47,6 +47,18 @@ interface CameraTransport {
         message = "Kamera-Dateitransfer im aktuellen Modus nicht verfügbar.",
     )
     suspend fun downloadCameraSdMedia(item: CameraSdMediaItem, onProgress: (Int) -> Unit = {}): ByteArray? = null
+    suspend fun downloadCameraSdMediaToFile(
+        item: CameraSdMediaItem,
+        destFile: java.io.File,
+        onProgress: (Int) -> Unit = {},
+    ): Boolean {
+        val bytes = downloadCameraSdMedia(item, onProgress) ?: return false
+        if (bytes.isEmpty()) return false
+        return runCatching {
+            destFile.writeBytes(bytes)
+            true
+        }.getOrDefault(false)
+    }
 }
 
 class TransportManager(

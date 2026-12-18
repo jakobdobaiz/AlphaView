@@ -410,7 +410,7 @@ test('resolveEffectiveShootMode respects auto detection and manual Foto/Video ov
 });
 
 
-test('getVideoProxyPreset resolves 720p, 1080p, 1080p_hq and defaults safely to 1080p at 30 fps', () => {
+test('getVideoProxyPreset resolves 720p, 1080p, 1080p_60, 1440p_60, legacy 1080p_hq and defaults safely', () => {
   const hd = getVideoProxyPreset('720p');
   assert.equal(hd.width, 1280);
   assert.equal(hd.height, 720);
@@ -423,11 +423,20 @@ test('getVideoProxyPreset resolves 720p, 1080p, 1080p_hq and defaults safely to 
   assert.equal(fhd.fps, 30);
   assert.equal(fhd.bitrateBps, 8_000_000);
 
-  const hq = getVideoProxyPreset('1080p_hq');
-  assert.equal(hq.width, 1920);
-  assert.equal(hq.height, 1080);
-  assert.equal(hq.fps, 30);
-  assert.equal(hq.bitrateBps, 14_000_000);
+  const fhd60 = getVideoProxyPreset('1080p_60');
+  assert.equal(fhd60.width, 1920);
+  assert.equal(fhd60.height, 1080);
+  assert.equal(fhd60.fps, 60);
+  assert.equal(fhd60.bitrateBps, 16_000_000);
+
+  const qhd60 = getVideoProxyPreset('1440p_60');
+  assert.equal(qhd60.width, 2560);
+  assert.equal(qhd60.height, 1440);
+  assert.equal(qhd60.fps, 60);
+  assert.equal(qhd60.bitrateBps, 24_000_000);
+
+  // Legacy saved '1080p_hq' maps cleanly to '1080p_60'
+  assert.equal(getVideoProxyPreset('1080p_hq').id, '1080p_60');
 
   const fallback = getVideoProxyPreset(undefined);
   assert.equal(fallback.id, '1080p');
@@ -436,21 +445,21 @@ test('getVideoProxyPreset resolves 720p, 1080p, 1080p_hq and defaults safely to 
   assert.equal(fallback.fps, 30);
 });
 
-test('parseSonyAvContentList parses Sony MP4 videos and 24MP JPEGs and skips invalid entries', () => {
+test('parseSonyAvContentList parses Sony MP4 videos and 24MP JPEGs with resolutionHint and skips invalid entries', () => {
   const payload = [
     {
       uri: 'video:content?contentId=0001',
-      title: 'C0014.MP4',
-      contentKind: 'movie_mp4',
+      title: 'C0017_4K.MP4',
+      contentKind: 'movie_xavcs_4k',
       createdTime: '2026-12-18T11:20:00+01:00',
       content: {
         original: [
           {
-            fileName: 'C0014.MP4',
-            url: 'http://192.168.122.1:8080/content/C0014.MP4',
+            fileName: 'C0017_4K.MP4',
+            url: 'http://192.168.122.1:8080/content/C0017_4K.MP4',
           },
         ],
-        thumbnailUrl: 'http://192.168.122.1:8080/thumb/C0014.JPG',
+        thumbnailUrl: 'http://192.168.122.1:8080/thumb/C0017.JPG',
       },
     },
     {
@@ -481,16 +490,18 @@ test('parseSonyAvContentList parses Sony MP4 videos and 24MP JPEGs and skips inv
   assert.equal(items.length, 2);
 
   assert.equal(items[0].uri, 'video:content?contentId=0001');
-  assert.equal(items[0].title, 'C0014.MP4');
+  assert.equal(items[0].title, 'C0017_4K.MP4');
   assert.equal(items[0].kind, 'movie');
   assert.equal(items[0].fileExt, 'MP4');
-  assert.equal(items[0].downloadUrl, 'http://192.168.122.1:8080/content/C0014.MP4');
-  assert.equal(items[0].thumbnailUrl, 'http://192.168.122.1:8080/thumb/C0014.JPG');
+  assert.equal(items[0].resolutionHint, '4K 2160p Original');
+  assert.equal(items[0].downloadUrl, 'http://192.168.122.1:8080/content/C0017_4K.MP4');
+  assert.equal(items[0].thumbnailUrl, 'http://192.168.122.1:8080/thumb/C0017.JPG');
 
   assert.equal(items[1].uri, 'image:content?contentId=0002');
   assert.equal(items[1].title, 'DSC04812.JPG');
   assert.equal(items[1].kind, 'still');
   assert.equal(items[1].fileExt, 'JPG');
+  assert.equal(items[1].resolutionHint, '24 MP Original');
   assert.equal(items[1].downloadUrl, 'http://192.168.122.1:8080/content/DSC04812.JPG');
 });
 

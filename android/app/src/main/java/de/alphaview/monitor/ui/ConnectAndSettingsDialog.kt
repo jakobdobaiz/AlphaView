@@ -309,9 +309,13 @@ fun ConnectAndSettingsDialog(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
-                        Text("Galerie Video-Clips (${settings.videoProxyQuality.shortLabel} · 30 fps)", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
                         Text(
-                            "Speichert bei Videoaufnahmen sofort einen flüssigen 30-fps-Clip aus dem Livebild (${settings.videoProxyQuality.mbPerMinHint}). Volle 4K/60fps-Originale liegen auf der Kamera-SD (Galerie → Kamera-SD).",
+                            "Galerie Video-Clips (${settings.videoProxyQuality.shortLabel} · ${settings.videoProxyQuality.fps} fps)",
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        Text(
+                            "Live-Mitschnitt (${settings.videoProxyQuality.mbPerMinHint}). Für echte Sensor-60fps & 4K (2160p) direkt von der Kamera nutze Galerie → HQ-Transfer.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
@@ -323,11 +327,25 @@ fun ConnectAndSettingsDialog(
                 }
 
                 if (settings.recordProxyVideo) {
+                    val qualityList = VideoProxyQuality.entries
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
-                        VideoProxyQuality.entries.forEach { q ->
+                        qualityList.take(2).forEach { q ->
+                            ChoiceChipButton(
+                                label = q.label,
+                                selected = settings.videoProxyQuality == q,
+                                onClick = { onSelectVideoProxyQuality(q) },
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        qualityList.drop(2).forEach { q ->
                             ChoiceChipButton(
                                 label = q.label,
                                 selected = settings.videoProxyQuality == q,

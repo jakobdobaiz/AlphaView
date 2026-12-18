@@ -723,9 +723,9 @@ export default function App() {
   }, []);
 
   const handleDownloadCameraSdItem = useCallback(
-    async (item: CameraSdMediaItem) => {
+    async (item: CameraSdMediaItem, autoSaveToDevice: boolean) => {
       const transport = managerRef.current.getActive();
-      showSnackbar(`Lade ${item.title} von Kamera-SD…`, 'loading');
+      showSnackbar(`HQ-Transfer: ${item.title}…`, 'loading');
       if (telemetry.transportKind === 'demo') {
         if (item.kind !== 'movie') {
           const demoPhoto = await captureHighQualityPhoto(telemetry, 1.5);
@@ -735,7 +735,7 @@ export default function App() {
           return;
         }
         showSnackbar(
-          `Demo-Vorschau: Auf der echten ILCE-6600 wird ${item.title} direkt als Original-MP4 geladen.`,
+          `Demo-Vorschau: Auf der echten ILCE-6600 wird ${item.title} (${item.resolutionHint || 'Original-MP4'}) unkomprimiert geladen.`,
           'info',
         );
         return;
@@ -752,24 +752,55 @@ export default function App() {
       }
       const objectUrl = URL.createObjectURL(blob);
       if (item.kind === 'movie') {
+        let savedDirect = false;
+        if (autoSaveToDevice) {
+          if (isDesktopApp()) {
+            const res = await saveFileViaDesktop('video', item.title, blob).catch(() => ({ ok: false }));
+            savedDirect = res.ok;
+          } else {
+            const a = document.createElement('a');
+            a.href = objectUrl;
+            a.download = item.title;
+            a.click();
+            savedDirect = true;
+          }
+        }
         const clip: CapturedVideoClip = {
           id: `sd_vid_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
           filename: item.title,
           timestamp: Date.now(),
           durationSec: 1,
-          width: 1920,
-          height: 1080,
-          fps: 50,
-          qualityLabel: 'Kamera-SD Original',
+          width: item.resolutionHint?.includes('4K') ? 3840 : 1920,
+          height: item.resolutionHint?.includes('4K') ? 2160 : 1080,
+          fps: item.resolutionHint?.includes('60') ? 60 : 30,
+          qualityLabel: item.resolutionHint || 'Kamera-SD Original',
           sizeBytes: blob.size,
           blobUrl: objectUrl,
           thumbUrl: '',
           mimeType: blob.type || 'video/mp4',
-          savedToGallery: false,
+          savedToGallery: savedDirect,
         };
         setVideos((prev) => [clip, ...prev].slice(0, 60));
-        showSnackbar(`Original-Video übertragen: ${item.title}`, 'success', undefined, 'videos');
+        showSnackbar(
+          savedDirect ? `Original-Video direkt gespeichert: ${item.title}` : `Original-Video bereit: ${item.title}`,
+          'success',
+          undefined,
+          'videos',
+        );
       } else {
+        let savedDirect = false;
+        if (autoSaveToDevice) {
+          if (isDesktopApp()) {
+            const res = await saveFileViaDesktop('photo', item.title, blob).catch(() => ({ ok: false }));
+            savedDirect = res.ok;
+          } else {
+            const a = document.createElement('a');
+            a.href = objectUrl;
+            a.download = item.title;
+            a.click();
+            savedDirect = true;
+          }
+        }
         const photo: CapturedPhoto = {
           id: `sd_img_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
           filename: item.title,
@@ -785,10 +816,87 @@ export default function App() {
           iso: telemetry.iso,
           ev: telemetry.ev,
           exposureMode: telemetry.exposureMode,
-          savedToGallery: false,
+          savedToGallery: savedDirect,
         };
         setPhotos((prev) => computeLruPhotoBuffer(prev, photo).items);
-        showSnackbar(`Original-Foto übertragen: ${item.title}`, 'success', objectUrl, 'photos');
+        showSnackbar(
+          savedDirect ? `Original-Foto gespeichert: ${item.title}` : `Original-Foto bereit: ${item.title}`,
+          'success',
+          objectUrl,
+          'photos',
+        );
+      }
+    },
+    [showSnackbar, telemetry],
+  );
+
+  const handleImportLocalSdFiles = useCallback(
+    async (files: FileList) => {
+      let importedVideos = 0;
+      let importedPhotos = 0;
+      for (const file of Array.from(files)) {
+        const objectUrl = URL.createObjectURL(file);
+        if (file.type.startsWith('video/') || /\.(mp4|mov|mkv|webm)$/i.test(file.name)) {
+          const meta = await new Promise<{ w: number; h: number; dur: number }>((resolve) => {
+            const vid = document.createElement('video');
+            vid.preload = 'metadata';
+            vid.onloadedmetadata = () => {
+              resolve({
+                w: vid.videoWidth || 1920,
+                h: vid.videoHeight || 1080,
+                dur: Math.max(1, Math.round(vid.duration || 1)),
+              });
+            };
+            vid.onerror = () => resolve({ w: 1920, h: 1080, dur: 1 });
+            vid.src = objectUrl;
+          });
+          const resLabel =
+            meta.h >= 2000 ? '4K 2160p' : meta.h >= 1400 ? '1440p QHD' : `${meta.h}p`;
+          const clip: CapturedVideoClip = {
+            id: `local_vid_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+            filename: file.name,
+            timestamp: file.lastModified || Date.now(),
+            durationSec: meta.dur,
+            width: meta.w,
+            height: meta.h,
+            qualityLabel: `USB/SD Original · ${resLabel}`,
+            sizeBytes: file.size,
+            blobUrl: objectUrl,
+            thumbUrl: '',
+            mimeType: file.type || 'video/mp4',
+            savedToGallery: true,
+          };
+          setVideos((prev) => [clip, ...prev].slice(0, 60));
+          importedVideos++;
+        } else if (file.type.startsWith('image/') || /\.(jpe?g|png|webp)$/i.test(file.name)) {
+          const photo: CapturedPhoto = {
+            id: `local_img_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+            filename: file.name,
+            timestamp: file.lastModified || Date.now(),
+            thumbUrl: objectUrl,
+            previewUrl: objectUrl,
+            hqBlobUrl: objectUrl,
+            hqSizeBytes: file.size,
+            width: 6000,
+            height: 4000,
+            shutterSpeed: telemetry.shutterSpeed,
+            fNumber: telemetry.fNumber,
+            iso: telemetry.iso,
+            ev: telemetry.ev,
+            exposureMode: telemetry.exposureMode,
+            savedToGallery: true,
+          };
+          setPhotos((prev) => computeLruPhotoBuffer(prev, photo).items);
+          importedPhotos++;
+        }
+      }
+      if (importedVideos > 0 || importedPhotos > 0) {
+        showSnackbar(
+          `SD-Import abgeschlossen: ${importedVideos} Videos, ${importedPhotos} Fotos`,
+          'success',
+          undefined,
+          importedVideos > 0 ? 'videos' : 'photos',
+        );
       }
     },
     [showSnackbar, telemetry],
@@ -995,6 +1103,7 @@ export default function App() {
           onDeleteVideo={handleDeleteVideo}
           onScanCameraSd={handleScanCameraSd}
           onDownloadCameraSdItem={handleDownloadCameraSdItem}
+          onImportLocalSdFiles={handleImportLocalSdFiles}
           onCaptureNew={handleTakePhoto}
           onClose={() => setGalleryOpen(false)}
         />

@@ -878,8 +878,11 @@ export function resolveEffectiveShootMode(
   return detectedShootMode;
 }
 
-/** Resolves a selectable video quality preset (720p / 1080p / 1080p HQ) with 1080p Full HD as default. */
-export function getVideoProxyPreset(quality?: VideoProxyQuality): VideoProxyPreset {
+/** Resolves a selectable video quality preset (720p / 1080p / 1080p 60fps / 1440p QHD 60fps) with 1080p Full HD as default. */
+export function getVideoProxyPreset(quality?: VideoProxyQuality | string): VideoProxyPreset {
+  if (quality === '1080p_hq') {
+    return VIDEO_PROXY_PRESETS[2];
+  }
   return (
     VIDEO_PROXY_PRESETS.find((p) => p.id === quality) ??
     VIDEO_PROXY_PRESETS[1]
@@ -888,7 +891,7 @@ export function getVideoProxyPreset(quality?: VideoProxyQuality): VideoProxyPres
 
 /**
  * Parses Sony ScalarWebAPI `/sony/avContent` `getContentList` entries into clean downloadable
- * SD-card video/photo descriptors (Imaging Edge-style direct transfer).
+ * SD-card video/photo descriptors (Imaging Edge-style direct HQ transfer).
  */
 export function parseSonyAvContentList(rawItems: unknown): CameraSdMediaItem[] {
   if (!Array.isArray(rawItems)) return [];
@@ -925,6 +928,14 @@ export function parseSonyAvContentList(rawItems: unknown): CameraSdMediaItem[] {
           ? 'MP4'
           : 'JPG';
     const createdRaw = typeof entry.createdTime === 'string' ? entry.createdTime : '';
+    const resolutionHint =
+      kindRaw.includes('4k') || title.toLowerCase().includes('4k')
+        ? '4K 2160p Original'
+        : kindRaw.includes('xavcs')
+          ? 'XAVC S Original (bis 60/120 fps)'
+          : isMovie
+            ? 'Original-MP4 (Kamera-FPS)'
+            : '24 MP Original';
     items.push({
       uri: typeof entry.uri === 'string' && entry.uri ? entry.uri : dlUrl,
       title,
@@ -936,6 +947,7 @@ export function parseSonyAvContentList(rawItems: unknown): CameraSdMediaItem[] {
           ? content.thumbnailUrl
           : undefined,
       fileExt,
+      resolutionHint,
     });
   }
   return items;

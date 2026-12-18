@@ -31,14 +31,23 @@ export interface BrowserConstraintCheck {
 export function evaluateBrowserTransportConstraints(
   protocol: string,
   hasWebUsb: boolean,
+  isDesktop = false,
 ): BrowserConstraintCheck {
+  if (isDesktop) {
+    return {
+      isHttpsMixedContentBlocked: false,
+      webUsbSupported: hasWebUsb,
+      summary:
+        'Windows Desktop-App aktiv: Lokale Sony-WLAN-Bridge verbindet sich direkt und ohne Browser-Blockade mit http://192.168.122.1.',
+    };
+  }
   const isHttps = protocol === 'https:';
   if (isHttps) {
     return {
       isHttpsMixedContentBlocked: true,
       webUsbSupported: hasWebUsb,
       summary:
-        'HTTPS-Browser blockieren direkte HTTP-Aufrufe an http://192.168.122.1 (Mixed Content). Für 1-Tap-WLAN direkt zu DIRECT-3KE1:ILCE-6600 nutze die native Android-APK (bindProcessToNetwork) oder USB-OTG.',
+        'HTTPS-Browser blockieren direkte HTTP-Aufrufe an http://192.168.122.1 (Mixed Content). Für direktes WLAN nutze die Android-APK (Pixel 7a) oder die Windows-App (.exe für Surface Pro 12 / PC).',
     };
   }
   return {

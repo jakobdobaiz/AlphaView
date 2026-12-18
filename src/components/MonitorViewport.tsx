@@ -1,11 +1,23 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Camera, Eye, RefreshCw, SlidersHorizontal, Square, Video, WifiOff } from 'lucide-react';
+import {
+  Camera,
+  Eye,
+  Focus,
+  Loader2,
+  RefreshCw,
+  SlidersHorizontal,
+  Square,
+  Video,
+  WifiOff,
+} from 'lucide-react';
 import { applyMonitorShaders, renderDemoScene } from '../core/liveViewRenderer';
 import {
   clampOverlayOffset,
   computeGoldenSpiralGeometry,
   computeHistogramFromRgba,
   computeImageRect,
+  formatRecTimer,
+  mirrorFocusFrame,
   screenToNormalizedCameraPoint,
   transformOverlayPoint,
 } from '../core/monitorMath';
@@ -26,12 +38,15 @@ interface MonitorViewportProps {
   shutterFlashTick: number;
   onExitCleanMode: () => void;
   onPrimaryTrigger: () => void;
+  onTriggerRefocus: () => void;
   onTouchAf: (normX: number, normY: number) => void;
   onUpdateOverlayTransform: (patch: Partial<OverlayTransform>) => void;
   onRetryConnect: () => void;
   onSwitchToDemo: () => void;
   onOpenQuickConnect: () => void;
   onOpenSettings: () => void;
+  onCanvasReady?: (canvas: HTMLCanvasElement | null) => void;
+  getLiveFrame?: () => ImageBitmap | null;
 }
 
 const STREAM_W = 640;
@@ -58,12 +73,15 @@ export function MonitorViewport({
   shutterFlashTick,
   onExitCleanMode,
   onPrimaryTrigger,
+  onTriggerRefocus,
   onTouchAf,
   onUpdateOverlayTransform,
   onRetryConnect,
   onSwitchToDemo,
   onOpenQuickConnect,
   onOpenSettings,
+  onCanvasReady,
+  getLiveFrame,
 }: MonitorViewportProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const displayCanvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -71,8 +89,10 @@ export function MonitorViewport({
 
   const telemetryRef = useRef(telemetry);
   const settingsRef = useRef(settings);
+  const getLiveFrameRef = useRef(getLiveFrame);
   telemetryRef.current = telemetry;
   settingsRef.current = settings;
+  getLiveFrameRef.current = getLiveFrame;
 
   const [imageRect, setImageRect] = useState<ImageRect>({ x: 0, y: 0, width: 0, height: 0 });
   const [flashVisible, setFlashVisible] = useState(false);
@@ -115,6 +135,15 @@ export function MonitorViewport({
     }
   }, [settings.histogramEnabled]);
 
+  // Expose LiveView canvas to parent for 720p proxy video recording
+  useEffect(() => {
+    if (!onCanvasReady) return;
+    onCanvasReady(telemetry.connected && imageRect.width > 0 ? displayCanvasRef.current : null);
+    return () => {
+      onCanvasReady(null);
+    };
+  }, [onCanvasReady, telemetry.connected, imageRect.width]);
+
   // 25-30 FPS LiveView render loop
   useEffect(() => {
     if (!sourceCanvasRef.current) {
@@ -142,7 +171,13 @@ export function MonitorViewport({
         const sCtx = sourceCanvas.getContext('2d', { willReadFrequently: true });
         if (sCtx) {
           const timeSec = now / 1000;
-          renderDemoScene(sCtx, STREAM_W, STREAM_H, curTel, timeSec);
+          const liveBmp = curTel.transportKind === 'wifi' ? getLiveFrameRef.current?.() ?? null : null;
+          if (liveBmp) {
+            sCtx.clearRect(0, 0, STREAM_W, STREAM_H);
+            sCtx.drawImage(liveBmp, 0, 0, STREAM_W, STREAM_H);
+          } else {
+            renderDemoScene(sCtx, STREAM_W, STREAM_H, curTel, timeSec);
+          }
           applyMonitorShaders(sourceCanvas, displayCanvas, {
             peakingEnabled: curSet.peakingEnabled,
             peakingColor: curSet.peakingColor,
@@ -261,7 +296,9 @@ export function MonitorViewport({
     : '';
 
   const loupeScale = settings.loupeEnabled ? Math.max(1, Math.min(4, settings.loupeZoom)) : 1;
-  const isVideoPrimary = telemetry.shootMode === 'movie' || telemetry.isRecording;
+  const recState = telemetry.recordingState;
+  const isVideoPrimary = telemetry.shootMode === 'movie' || recState !== 'idle';
+  const recTransitioning = recState === 'starting' || recState === 'stopping';
 
   const evVal = histogram?.exposureBalanceEv ?? 0;
   let meterColor = '#8BE2A8';
@@ -448,6 +485,60 @@ export function MonitorViewport({
             })()}
           </svg>
 
+          {/* Mirrored Sony Camera Live Focus / Face / Tracking Frames (Liveview Frame Info) */}
+          {settings.showCameraFocusFrames && telemetry.cameraFocusFrames.length > 0 && (
+            <div
+              data-testid="camera-focus-frames"
+              className="absolute inset-0 pointer-events-none"
+            >
+              {telemetry.cameraFocusFrames.map((ff, idx) => {
+                const m = mirrorFocusFrame(ff, settings.mirrorEnabled);
+                const wPct = Math.max(2, (m.right - m.left) * 100);
+                const hPct = Math.max(2, (m.bottom - m.top) * 100);
+                const color =
+                  m.status === 'focused'
+                    ? '#22C55E'
+                    : m.status === 'selected'
+                      ? '#F59E0B'
+                      : m.status === 'main'
+                        ? '#38BDF8'
+                        : 'rgba(255,255,255,0.88)';
+                const isFace = m.category === 'face';
+                return (
+                  <div
+                    key={`${ff.category}_${idx}`}
+                    data-testid="camera-focus-frame-item"
+                    data-focus-state={m.status}
+                    className={`absolute transition-all duration-150 ${
+                      isFace ? 'rounded-md border-2' : ''
+                    }`}
+                    style={{
+                      left: `${m.left * 100}%`,
+                      top: `${m.top * 100}%`,
+                      width: `${wPct}%`,
+                      height: `${hPct}%`,
+                      borderColor: isFace ? color : undefined,
+                      color,
+                      filter: 'drop-shadow(0 1px 2px rgba(0,0,0,0.85))',
+                    }}
+                  >
+                    {!isFace && (
+                      <>
+                        <span className="absolute top-0 left-0 w-3 h-3 border-t-2 border-l-2 border-current" />
+                        <span className="absolute top-0 right-0 w-3 h-3 border-t-2 border-r-2 border-current" />
+                        <span className="absolute bottom-0 left-0 w-3 h-3 border-b-2 border-l-2 border-current" />
+                        <span className="absolute bottom-0 right-0 w-3 h-3 border-b-2 border-r-2 border-current" />
+                        {m.status === 'focused' && (
+                          <span className="absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 w-1.5 h-1.5 rounded-full bg-current" />
+                        )}
+                      </>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+
           {/* Animated Touch-AF Reticle */}
           {telemetry.touchAf && !cleanMode && (
             <div
@@ -462,7 +553,14 @@ export function MonitorViewport({
               <div
                 className="w-12 h-12 relative drop-shadow-[0_1px_2px_rgba(0,0,0,0.9)]"
                 style={{
-                  color: telemetry.halfPressActive ? '#22c55e' : '#ffffff',
+                  color:
+                    telemetry.focusStatus === 'focused' || telemetry.halfPressActive
+                      ? '#22c55e'
+                      : telemetry.focusStatus === 'focusing'
+                        ? '#F59E0B'
+                        : telemetry.focusStatus === 'failed'
+                          ? '#EF4444'
+                          : '#ffffff',
                 }}
               >
                 <span className="absolute top-0 left-0 w-3 h-3 border-t-2 border-l-2 border-current" />
@@ -472,6 +570,52 @@ export function MonitorViewport({
                 <span className="absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 w-1.5 h-1.5 rounded-full bg-current" />
               </div>
             </div>
+          )}
+
+          {/* Unmistakable Confirmed REC Tally Border + Live Status Pill */}
+          {recState !== 'idle' && (
+            <>
+              <div
+                data-testid="rec-tally-border"
+                className={`absolute inset-0 pointer-events-none border-[3px] ${
+                  recState === 'recording' ? 'animate-pulse' : ''
+                }`}
+                style={{
+                  borderColor:
+                    recState === 'recording'
+                      ? '#D93025'
+                      : recState === 'starting'
+                        ? '#D9822B'
+                        : '#64748B',
+                }}
+              />
+              <div
+                data-testid="rec-tally-badge"
+                className="absolute top-2.5 left-1/2 -translate-x-1/2 px-3 py-1 rounded-full text-[11px] font-telemetry font-bold text-white shadow-lg flex items-center gap-1.5 pointer-events-none whitespace-nowrap"
+                style={{
+                  backgroundColor:
+                    recState === 'recording'
+                      ? 'rgba(217, 48, 37, 0.94)'
+                      : recState === 'starting'
+                        ? 'rgba(217, 130, 43, 0.94)'
+                        : 'rgba(75, 85, 99, 0.94)',
+                }}
+              >
+                <span
+                  className={`w-2 h-2 rounded-full bg-white ${
+                    recState === 'recording' ? 'animate-pulse' : ''
+                  }`}
+                  aria-hidden="true"
+                />
+                <span>
+                  {recState === 'recording'
+                    ? `REC ${formatRecTimer(telemetry.recSeconds)}`
+                    : recState === 'starting'
+                      ? 'Starte REC…'
+                      : 'Stoppe Aufnahme…'}
+                </span>
+              </div>
+            </>
           )}
 
           {/* Subtle top-left active helper tags */}
@@ -622,38 +766,75 @@ export function MonitorViewport({
         </div>
       )}
 
-      {/* Clean Mode: Floating Shutter Button + ONE Compact Restore Icon Button (NO long text!) */}
+      {/* Clean Mode: Floating Shutter + AF Refocus Button + ONE Compact Restore Icon Button */}
       {cleanMode && (
         <>
-          <button
-            type="button"
-            onClick={(e) => {
-              e.stopPropagation();
-              onPrimaryTrigger();
-            }}
-            data-testid="clean-shutter-button"
-            aria-label={isVideoPrimary ? 'Aufnahme starten oder stoppen' : 'Foto auslösen'}
-            className="absolute bottom-6 left-1/2 -translate-x-1/2 md:bottom-auto md:top-1/2 md:left-auto md:right-6 md:translate-x-0 md:-translate-y-1/2 w-[60px] h-[60px] rounded-full p-1.5 bg-black/35 backdrop-blur-md border-[2.5px] flex items-center justify-center transition-transform duration-150 active:scale-90"
-            style={{
-              borderColor: isVideoPrimary ? 'var(--av-rec)' : 'rgba(255,255,255,0.92)',
-            }}
-          >
-            <span
-              className="w-full h-full rounded-full flex items-center justify-center"
+          <div className="absolute bottom-6 left-1/2 -translate-x-1/2 md:bottom-auto md:top-1/2 md:left-auto md:right-6 md:translate-x-0 md:-translate-y-1/2 flex md:flex-col items-center gap-3">
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                onTriggerRefocus();
+              }}
+              data-testid="clean-af-button"
+              aria-label="Erneut fokussieren (Auslöser antippen)"
+              title="Erneut fokussieren"
+              className="w-11 h-11 rounded-full bg-black/55 backdrop-blur-md border-2 flex items-center justify-center transition-all active:scale-90"
               style={{
-                backgroundColor: isVideoPrimary ? 'var(--av-rec)' : 'rgba(255,255,255,0.92)',
-                color: isVideoPrimary ? '#ffffff' : '#141816',
+                borderColor:
+                  telemetry.focusStatus === 'focused'
+                    ? '#22C55E'
+                    : telemetry.focusStatus === 'focusing'
+                      ? '#F59E0B'
+                      : telemetry.focusStatus === 'failed'
+                        ? '#EF4444'
+                        : 'rgba(255,255,255,0.45)',
+                color:
+                  telemetry.focusStatus === 'focused'
+                    ? '#22C55E'
+                    : telemetry.focusStatus === 'focusing'
+                      ? '#F59E0B'
+                      : telemetry.focusStatus === 'failed'
+                        ? '#EF4444'
+                        : '#ffffff',
               }}
             >
-              {telemetry.isRecording ? (
-                <Square className="w-5 h-5 fill-current" aria-hidden="true" />
-              ) : isVideoPrimary ? (
-                <Video className="w-5 h-5" aria-hidden="true" />
-              ) : (
-                <Camera className="w-5 h-5" aria-hidden="true" />
-              )}
-            </span>
-          </button>
+              <Focus className="w-5 h-5" aria-hidden="true" />
+            </button>
+
+            <button
+              type="button"
+              disabled={recTransitioning}
+              onClick={(e) => {
+                e.stopPropagation();
+                onPrimaryTrigger();
+              }}
+              data-testid="clean-shutter-button"
+              aria-label={isVideoPrimary ? 'Aufnahme starten oder stoppen' : 'Foto auslösen'}
+              className="w-[60px] h-[60px] rounded-full p-1.5 bg-black/35 backdrop-blur-md border-[2.5px] flex items-center justify-center transition-transform duration-150 active:scale-90 disabled:opacity-60"
+              style={{
+                borderColor: isVideoPrimary ? 'var(--av-rec)' : 'rgba(255,255,255,0.92)',
+              }}
+            >
+              <span
+                className="w-full h-full rounded-full flex items-center justify-center"
+                style={{
+                  backgroundColor: isVideoPrimary ? 'var(--av-rec)' : 'rgba(255,255,255,0.92)',
+                  color: isVideoPrimary ? '#ffffff' : '#141816',
+                }}
+              >
+                {recTransitioning ? (
+                  <Loader2 className="w-5 h-5 animate-spin" aria-hidden="true" />
+                ) : recState === 'recording' ? (
+                  <Square className="w-5 h-5 fill-current" aria-hidden="true" />
+                ) : isVideoPrimary ? (
+                  <Video className="w-5 h-5" aria-hidden="true" />
+                ) : (
+                  <Camera className="w-5 h-5" aria-hidden="true" />
+                )}
+              </span>
+            </button>
+          </div>
 
           <button
             type="button"

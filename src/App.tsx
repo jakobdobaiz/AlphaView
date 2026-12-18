@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { CheckCircle2, Info, Loader2, X } from 'lucide-react';
+import { CameraOptionsPanel } from './components/CameraOptionsPanel';
 import { ControlRail, type ActiveToolPanel } from './components/ControlRail';
 import { ExposurePanel } from './components/ExposurePanel';
 import { FocusPanel } from './components/FocusPanel';
@@ -12,6 +13,7 @@ import { QuickConnectSheet } from './components/QuickConnectSheet';
 import { SettingsSheet, type SettingsTab } from './components/SettingsSheet';
 import { TopStatusBar } from './components/TopStatusBar';
 import { downloadAndroidProjectZip } from './core/androidExport';
+import { isDesktopApp, saveFileViaDesktop } from './core/desktopBridge';
 import { captureHighQualityPhoto } from './core/liveViewRenderer';
 import { computeLruPhotoBuffer } from './core/monitorMath';
 import { exportDiagnosticPdf } from './core/pdfReport';
@@ -23,12 +25,14 @@ import {
   type AlphaViewSettings,
   type CameraTelemetry,
   type CapturedPhoto,
+  type CapturedVideoClip,
   type DiagnosticLogEntry,
   type ExposureParam,
   type FocusMode,
   type FocusPullStep,
   type LogCategory,
   type LogLevel,
+  type MeteringMode,
   type OverlayFlags,
   type OverlayTransform,
   type TransportMode,
@@ -41,6 +45,7 @@ interface ToastState {
   text: string;
   kind: ToastKind;
   thumbUrl?: string;
+  openGalleryTab?: 'photos' | 'videos';
 }
 
 export default function App() {
@@ -54,6 +59,7 @@ export default function App() {
   const [selectedExpParam, setSelectedExpParam] = useState<ExposureParam>('iso');
   const [cleanMode, setCleanMode] = useState(false);
   const [galleryOpen, setGalleryOpen] = useState(false);
+  const [galleryInitialTab, setGalleryInitialTab] = useState<'photos' | 'videos'>('photos');
   const [quickConnectOpen, setQuickConnectOpen] = useState(false);
   const [connectingTransport, setConnectingTransport] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -62,8 +68,15 @@ export default function App() {
   useScreenWakeLock(telemetry.connected);
 
   const [photos, setPhotos] = useState<CapturedPhoto[]>([]);
+  const [videos, setVideos] = useState<CapturedVideoClip[]>([]);
   const [capturingPhoto, setCapturingPhoto] = useState(false);
   const [shutterFlashTick, setShutterFlashTick] = useState(0);
+
+  const liveCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const videoChunksRef = useRef<Blob[]>([]);
+  const videoRecStartRef = useRef<number>(0);
+  const videoThumbRef = useRef<string>('');
 
   const [logs, setLogs] = useState<DiagnosticLogEntry[]>([]);
   const [toast, setToast] = useState<ToastState | null>(null);
@@ -72,13 +85,18 @@ export default function App() {
   const snackbarTimerRef = useRef<number | null>(null);
 
   const showSnackbar = useCallback(
-    (msg: string, kind: ToastKind = 'success', thumbUrl?: string) => {
+    (
+      msg: string,
+      kind: ToastKind = 'success',
+      thumbUrl?: string,
+      openGalleryTab?: 'photos' | 'videos',
+    ) => {
       setToastDragX(0);
-      setToast({ id: Date.now(), text: msg, kind, thumbUrl });
+      setToast({ id: Date.now(), text: msg, kind, thumbUrl, openGalleryTab });
       if (snackbarTimerRef.current !== null) {
         window.clearTimeout(snackbarTimerRef.current);
       }
-      const timeout = kind === 'loading' ? 9000 : 3200;
+      const timeout = kind === 'loading' ? 9000 : 3400;
       snackbarTimerRef.current = window.setTimeout(() => {
         setToast(null);
       }, timeout);
@@ -106,6 +124,20 @@ export default function App() {
 
   const syncTelemetry = useCallback(() => {
     setTelemetry(managerRef.current.getActive().getTelemetry());
+  }, []);
+
+  useEffect(() => {
+    const mgr = managerRef.current;
+    mgr.setTelemetryListener((snap) => {
+      setTelemetry(snap);
+    });
+    return () => {
+      mgr.setTelemetryListener(null);
+    };
+  }, []);
+
+  const getLiveFrame = useCallback(() => {
+    return managerRef.current.getActive().getLatestLiveFrame?.() ?? null;
   }, []);
 
   const connectTransport = useCallback(
@@ -168,14 +200,108 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    if (!telemetry.isRecording) return;
+    if (telemetry.recordingState !== 'recording') return;
     const id = window.setInterval(() => {
       setTelemetry((prev) =>
-        prev.isRecording ? { ...prev, recSeconds: prev.recSeconds + 1 } : prev,
+        prev.recordingState === 'recording' ? { ...prev, recSeconds: prev.recSeconds + 1 } : prev,
       );
     }, 1000);
     return () => window.clearInterval(id);
-  }, [telemetry.isRecording]);
+  }, [telemetry.recordingState]);
+
+  const handleCanvasReady = useCallback((canvas: HTMLCanvasElement | null) => {
+    liveCanvasRef.current = canvas;
+  }, []);
+
+  // Automatically record lightweight 720p Social-Media proxy clips from LiveView canvas during confirmed REC
+  useEffect(() => {
+    const shouldRecord = telemetry.recordingState === 'recording' && settings.recordProxyVideo;
+    if (shouldRecord && !mediaRecorderRef.current) {
+      const canvas = liveCanvasRef.current;
+      if (canvas && typeof canvas.captureStream === 'function' && typeof MediaRecorder !== 'undefined') {
+        try {
+          videoThumbRef.current = canvas.toDataURL('image/jpeg', 0.72);
+        } catch {
+          videoThumbRef.current = '';
+        }
+        try {
+          const stream = canvas.captureStream(25);
+          const candidates = [
+            'video/mp4',
+            'video/webm;codecs=vp9',
+            'video/webm;codecs=vp8',
+            'video/webm',
+          ];
+          const mimeType = candidates.find((m) => MediaRecorder.isTypeSupported(m)) ?? '';
+          const recorder = mimeType
+            ? new MediaRecorder(stream, { mimeType, videoBitsPerSecond: 3_500_000 })
+            : new MediaRecorder(stream);
+          videoChunksRef.current = [];
+          videoRecStartRef.current = Date.now();
+          recorder.ondataavailable = (ev) => {
+            if (ev.data && ev.data.size > 0) {
+              videoChunksRef.current.push(ev.data);
+            }
+          };
+          recorder.onstop = () => {
+            stream.getTracks().forEach((t) => t.stop());
+            const chunks = videoChunksRef.current;
+            videoChunksRef.current = [];
+            if (chunks.length === 0) return;
+            const resolvedMime = recorder.mimeType || mimeType || 'video/webm';
+            const ext = resolvedMime.includes('mp4') ? 'mp4' : 'webm';
+            const blob = new Blob(chunks, { type: resolvedMime });
+            const now = new Date();
+            const stamp = `${now.getFullYear()}${String(now.getMonth() + 1).padStart(2, '0')}${String(
+              now.getDate(),
+            ).padStart(2, '0')}_${String(now.getHours()).padStart(2, '0')}${String(
+              now.getMinutes(),
+            ).padStart(2, '0')}${String(now.getSeconds()).padStart(2, '0')}`;
+            const durationSec = Math.max(1, Math.round((Date.now() - videoRecStartRef.current) / 1000));
+            const clip: CapturedVideoClip = {
+              id: `vid_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+              filename: `AlphaView_720p_${stamp}.${ext}`,
+              timestamp: Date.now(),
+              durationSec,
+              width: 1280,
+              height: 720,
+              sizeBytes: blob.size,
+              blobUrl: URL.createObjectURL(blob),
+              thumbUrl: videoThumbRef.current,
+              mimeType: resolvedMime,
+              savedToGallery: false,
+            };
+            setVideos((prev) => [clip, ...prev].slice(0, 60));
+            appendLog(
+              'SYS',
+              'info',
+              `720p Video-Clip bereit: ${clip.filename} (${Math.round(clip.sizeBytes / 1024)} KB).`,
+            );
+            showSnackbar(
+              '720p Video-Clip bereit · Tippen für Galerie',
+              'success',
+              clip.thumbUrl || undefined,
+              'videos',
+            );
+          };
+          recorder.start(400);
+          mediaRecorderRef.current = recorder;
+        } catch {
+          // Browser environment without MediaRecorder canvas capture
+        }
+      }
+    } else if (!shouldRecord && mediaRecorderRef.current) {
+      const rec = mediaRecorderRef.current;
+      mediaRecorderRef.current = null;
+      if (rec.state !== 'inactive') {
+        try {
+          rec.stop();
+        } catch {
+          // Ignore stop race
+        }
+      }
+    }
+  }, [telemetry.recordingState, settings.recordProxyVideo, appendLog, showSnackbar]);
 
   const updateSettings = useCallback((patch: Partial<AlphaViewSettings>) => {
     setSettings((prev) => ({ ...prev, ...patch }));
@@ -264,6 +390,45 @@ export default function App() {
     syncTelemetry();
   };
 
+  const handleTriggerRefocus = async () => {
+    if (!telemetry.connected) return;
+    if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
+      navigator.vibrate(12);
+    }
+    // Optimistically reflect focusing state immediately
+    setTelemetry((prev) => ({ ...prev, focusStatus: 'focusing', halfPressActive: true }));
+    const locked = await managerRef.current.getActive().triggerRefocus();
+    syncTelemetry();
+    if (!locked) {
+      showSnackbar('Fokus konnte nicht scharfstellen', 'info');
+    }
+  };
+
+  const handleSetWhiteBalance = async (wb: string) => {
+    await managerRef.current.getActive().setWhiteBalance(wb);
+    syncTelemetry();
+  };
+
+  const handleSetDriveMode = async (drive: string) => {
+    await managerRef.current.getActive().setDriveMode(drive);
+    syncTelemetry();
+  };
+
+  const handleSetSelfTimer = async (sec: number) => {
+    await managerRef.current.getActive().setSelfTimer(sec);
+    syncTelemetry();
+  };
+
+  const handleSetMeteringMode = async (mode: MeteringMode) => {
+    await managerRef.current.getActive().setMeteringMode(mode);
+    syncTelemetry();
+  };
+
+  const handleSetDemoShootMode = async (mode: 'still' | 'movie') => {
+    await managerRef.current.getActive().setShootMode(mode);
+    syncTelemetry();
+  };
+
   const handleTouchAf = async (normX: number, normY: number) => {
     await managerRef.current.getActive().setTouchAf(normX, normY);
     syncTelemetry();
@@ -290,11 +455,21 @@ export default function App() {
   };
 
   const handleToggleRec = async () => {
+    if (telemetry.recordingState === 'starting' || telemetry.recordingState === 'stopping') return;
     if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
       navigator.vibrate(15);
     }
-    const started = await managerRef.current.getActive().toggleMovieRec();
-    appendLog('SYS', 'info', started ? 'Videoaufnahme gestartet.' : 'Videoaufnahme gestoppt.');
+    const starting = telemetry.recordingState === 'idle';
+    setTelemetry((prev) => ({
+      ...prev,
+      recordingState: starting ? 'starting' : 'stopping',
+    }));
+    const confirmedRecording = await managerRef.current.getActive().toggleMovieRec();
+    appendLog(
+      'SYS',
+      'info',
+      confirmedRecording ? 'Videoaufnahme bestätigt (REC aktiv).' : 'Videoaufnahme gestoppt.',
+    );
     syncTelemetry();
   };
 
@@ -306,15 +481,46 @@ export default function App() {
     setCapturingPhoto(true);
     setShutterFlashTick((t) => t + 1);
     try {
-      await managerRef.current.getActive().actTakePicture();
+      const picResult = await managerRef.current.getActive().actTakePicture();
       const snap = managerRef.current.getActive().getTelemetry();
-      const captured = await captureHighQualityPhoto(snap, performance.now() / 1000);
+      let captured: CapturedPhoto;
+      if (picResult.postviewBlob) {
+        const blob = picResult.postviewBlob;
+        const url = URL.createObjectURL(blob);
+        const now = new Date();
+        const stamp = `${now.getFullYear()}${String(now.getMonth() + 1).padStart(2, '0')}${String(
+          now.getDate(),
+        ).padStart(2, '0')}_${String(now.getHours()).padStart(2, '0')}${String(
+          now.getMinutes(),
+        ).padStart(2, '0')}${String(now.getSeconds()).padStart(2, '0')}`;
+        captured = {
+          id: `cam_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+          timestamp: Date.now(),
+          filename: `ILCE6600_${stamp}.jpg`,
+          thumbUrl: url,
+          previewUrl: url,
+          hqBlobUrl: url,
+          hqSizeBytes: blob.size,
+          width: 1616,
+          height: 1080,
+          shutterSpeed: picResult.shutter,
+          fNumber: picResult.aperture,
+          iso: picResult.iso,
+          ev: picResult.ev,
+          exposureMode: snap.exposureMode,
+          savedToGallery: false,
+        };
+      } else {
+        captured = await captureHighQualityPhoto(snap, performance.now() / 1000);
+      }
       setPhotos((prev) => {
         const { items, evicted } = computeLruPhotoBuffer(prev, captured, 500);
         evicted.forEach((old) => {
           URL.revokeObjectURL(old.thumbUrl);
-          URL.revokeObjectURL(old.previewUrl);
-          URL.revokeObjectURL(old.hqBlobUrl);
+          if (old.previewUrl !== old.thumbUrl) URL.revokeObjectURL(old.previewUrl);
+          if (old.hqBlobUrl !== old.thumbUrl && old.hqBlobUrl !== old.previewUrl) {
+            URL.revokeObjectURL(old.hqBlobUrl);
+          }
         });
         return items;
       });
@@ -323,13 +529,34 @@ export default function App() {
         'info',
         `Foto aufgenommen: ${captured.filename} (${Math.round(captured.hqSizeBytes / 1024)} KB).`,
       );
-      showSnackbar('Foto bereit · Tippen für Galerie', 'success', captured.thumbUrl);
+      showSnackbar('Foto bereit · Tippen für Galerie', 'success', captured.thumbUrl, 'photos');
+    } catch (err) {
+      showSnackbar(
+        `Auslösen fehlgeschlagen: ${err instanceof Error ? err.message : 'Bitte kurz neu fokussieren'}`,
+        'info',
+      );
     } finally {
       setCapturingPhoto(false);
     }
   };
 
-  const handleSaveHq = (photo: CapturedPhoto) => {
+  const handleSaveHq = async (photo: CapturedPhoto) => {
+    if (isDesktopApp()) {
+      try {
+        const resp = await fetch(photo.hqBlobUrl);
+        const blob = await resp.blob();
+        const saved = await saveFileViaDesktop('photo', photo.filename, blob);
+        if (saved.ok) {
+          setPhotos((prev) =>
+            prev.map((p) => (p.id === photo.id ? { ...p, savedToGallery: true } : p)),
+          );
+          showSnackbar(`In Bilder\\AlphaView gespeichert: ${photo.filename}`, 'success', photo.thumbUrl);
+          return;
+        }
+      } catch {
+        // Fall back to standard browser download
+      }
+    }
     const a = document.createElement('a');
     a.href = photo.hqBlobUrl;
     a.download = photo.filename;
@@ -399,6 +626,59 @@ export default function App() {
     showSnackbar(`${photoIds.length} Bilder aus Zwischenspeicher entfernt`, 'info');
   };
 
+  const handleSaveVideo = async (clip: CapturedVideoClip) => {
+    if (isDesktopApp()) {
+      try {
+        const resp = await fetch(clip.blobUrl);
+        const blob = await resp.blob();
+        const saved = await saveFileViaDesktop('video', clip.filename, blob);
+        if (saved.ok) {
+          setVideos((prev) =>
+            prev.map((v) => (v.id === clip.id ? { ...v, savedToGallery: true } : v)),
+          );
+          showSnackbar(`In Videos\\AlphaView gespeichert: ${clip.filename}`, 'success');
+          return;
+        }
+      } catch {
+        // Fall back to standard browser download
+      }
+    }
+    const a = document.createElement('a');
+    a.href = clip.blobUrl;
+    a.download = clip.filename;
+    a.click();
+    setVideos((prev) =>
+      prev.map((v) => (v.id === clip.id ? { ...v, savedToGallery: true } : v)),
+    );
+    showSnackbar(`720p Clip gespeichert: ${clip.filename}`, 'success');
+  };
+
+  const handleShareVideo = async (clip: CapturedVideoClip) => {
+    try {
+      const resp = await fetch(clip.blobUrl);
+      const blob = await resp.blob();
+      const file = new File([blob], clip.filename, { type: clip.mimeType || 'video/mp4' });
+      if (navigator.share && navigator.canShare?.({ files: [file] })) {
+        await navigator.share({ files: [file], title: clip.filename });
+        return;
+      }
+    } catch {
+      // Fallback to direct download
+    }
+    handleSaveVideo(clip);
+  };
+
+  const handleDeleteVideo = (clipId: string) => {
+    setVideos((prev) => {
+      const target = prev.find((v) => v.id === clipId);
+      if (target) {
+        URL.revokeObjectURL(target.blobUrl);
+      }
+      return prev.filter((v) => v.id !== clipId);
+    });
+    showSnackbar('Video-Clip entfernt', 'info');
+  };
+
   const handleOpenSettingsTab = useCallback((tab: SettingsTab) => {
     setSettingsTab(tab);
     setSettingsOpen(true);
@@ -415,24 +695,28 @@ export default function App() {
     showSnackbar(`Diagnose-PDF gespeichert: ${filename}`, 'success');
   }, [logs, settings, showSnackbar, telemetry]);
 
-  const isVideoPrimary = telemetry.shootMode === 'movie' || telemetry.isRecording;
+  const isVideoPrimary = telemetry.shootMode === 'movie' || telemetry.recordingState !== 'idle';
 
   const railElement = (
     <ControlRail
       telemetry={telemetry}
       settings={settings}
       activePanel={activePanel}
-      photoCount={photos.length}
+      photoCount={photos.length + videos.length}
       capturingPhoto={capturingPhoto}
       onToggleRec={handleToggleRec}
       onTakePhoto={handleTakePhoto}
+      onTriggerRefocus={handleTriggerRefocus}
       onSelectPanel={setActivePanel}
       onTogglePeaking={() => updateSettings({ peakingEnabled: !settings.peakingEnabled })}
       onToggleZebra={() => updateSettings({ zebraEnabled: !settings.zebraEnabled })}
       onToggleHistogram={() => updateSettings({ histogramEnabled: !settings.histogramEnabled })}
       onToggleMirror={() => updateSettings({ mirrorEnabled: !settings.mirrorEnabled })}
       onQuickToggleGrid={quickToggleGrid}
-      onOpenGallery={() => setGalleryOpen(true)}
+      onOpenGallery={() => {
+        setGalleryInitialTab('photos');
+        setGalleryOpen(true);
+      }}
       onEnterCleanMode={() => {
         setActivePanel('none');
         setCleanMode(true);
@@ -474,6 +758,7 @@ export default function App() {
             shutterFlashTick={shutterFlashTick}
             onExitCleanMode={() => setCleanMode(false)}
             onPrimaryTrigger={() => (isVideoPrimary ? void handleToggleRec() : void handleTakePhoto())}
+            onTriggerRefocus={() => void handleTriggerRefocus()}
             onTouchAf={handleTouchAf}
             onUpdateOverlayTransform={updateOverlayTransform}
             onRetryConnect={() => connectTransport(settings.transportMode, settings.cameraIp)}
@@ -483,6 +768,8 @@ export default function App() {
             }}
             onOpenQuickConnect={() => setQuickConnectOpen(true)}
             onOpenSettings={() => handleOpenSettingsTab('connection')}
+            onCanvasReady={handleCanvasReady}
+            getLiveFrame={getLiveFrame}
           />
 
           {!cleanMode && activePanel === 'exposure' && (
@@ -491,6 +778,26 @@ export default function App() {
               selectedParam={selectedExpParam}
               onSelectParam={setSelectedExpParam}
               onSetValue={handleSetExposureValue}
+              onClose={() => setActivePanel('none')}
+            />
+          )}
+
+          {!cleanMode && activePanel === 'camera' && (
+            <CameraOptionsPanel
+              telemetry={telemetry}
+              settings={settings}
+              onSelectFocusMode={(m) => void handleSetFocusMode(m)}
+              onSelectMeteringMode={(m) => void handleSetMeteringMode(m)}
+              onSelectWhiteBalance={(wb) => void handleSetWhiteBalance(wb)}
+              onSelectDriveMode={(drv) => void handleSetDriveMode(drv)}
+              onSelectSelfTimer={(sec) => void handleSetSelfTimer(sec)}
+              onSelectDemoShootMode={(m) => void handleSetDemoShootMode(m)}
+              onToggleFocusFrames={() =>
+                updateSettings({ showCameraFocusFrames: !settings.showCameraFocusFrames })
+              }
+              onToggleProxyVideo={() =>
+                updateSettings({ recordProxyVideo: !settings.recordProxyVideo })
+              }
               onClose={() => setActivePanel('none')}
             />
           )}
@@ -538,10 +845,12 @@ export default function App() {
         )}
       </main>
 
-      {/* Photo Gallery with Long-Press Multi-Select */}
+      {/* Photo & 720p Video Gallery */}
       {galleryOpen && (
         <GallerySheet
           photos={photos}
+          videos={videos}
+          initialTab={galleryInitialTab}
           viewMode={settings.galleryViewMode}
           onChangeViewMode={(mode) => updateSettings({ galleryViewMode: mode })}
           onSaveHq={handleSaveHq}
@@ -549,6 +858,9 @@ export default function App() {
           onSharePhoto={handleSharePhoto}
           onDeletePhoto={handleDeletePhoto}
           onDeleteMultiple={handleDeleteMultiple}
+          onSaveVideo={handleSaveVideo}
+          onShareVideo={handleShareVideo}
+          onDeleteVideo={handleDeleteVideo}
           onCaptureNew={handleTakePhoto}
           onClose={() => setGalleryOpen(false)}
         />
@@ -597,7 +909,8 @@ export default function App() {
           aria-live="polite"
           data-testid="snackbar"
           onClick={() => {
-            if (toast.thumbUrl) {
+            if (toast.openGalleryTab || toast.thumbUrl) {
+              setGalleryInitialTab(toast.openGalleryTab ?? 'photos');
               setToast(null);
               setGalleryOpen(true);
             }

@@ -35,7 +35,35 @@ enum class ExposureParam(val label: String) {
     EV("EV"),
 }
 
-enum class FocusMode(val code: String) { AF_S("AF-S"), AF_C("AF-C"), MF("MF") }
+enum class FocusMode(val code: String) {
+    AF_S("AF-S"),
+    AF_C("AF-C"),
+    DMF("DMF"),
+    MF("MF"),
+}
+
+enum class FocusLockStatus { IDLE, FOCUSING, FOCUSED, FAILED }
+
+enum class RecordingState { IDLE, STARTING, RECORDING, STOPPING }
+
+enum class FocusFrameCategory { CONTRAST_AF, PHASE_AF, FACE, TRACKING }
+
+enum class FocusFrameState { NORMAL, MAIN, FOCUSED, SELECTED }
+
+data class CameraFocusFrame(
+    val left: Float,
+    val top: Float,
+    val right: Float,
+    val bottom: Float,
+    val category: FocusFrameCategory = FocusFrameCategory.PHASE_AF,
+    val status: FocusFrameState = FocusFrameState.NORMAL,
+)
+
+enum class MeteringMode(val label: String, val sonyCode: String) {
+    MULTI("Multi", "Multi"),
+    CENTER("Mitte", "Center"),
+    SPOT("Spot", "Spot"),
+}
 
 enum class PeakingColor(val label: String, val argb: Int) {
     RED("Rot", 0xFFFF2419.toInt()),
@@ -141,6 +169,8 @@ data class UserSettings(
     val mirrorEnabled: Boolean = false,
     val loupeEnabled: Boolean = false,
     val loupeZoom: Float = 2.0f,
+    val showCameraFocusFrames: Boolean = true,
+    val recordProxyVideo: Boolean = true,
     val postviewQuality: PostviewTransferQuality = PostviewTransferQuality.FAST_2M,
     val galleryViewMode: GalleryViewMode = GalleryViewMode.GRID,
     val overlays: OverlaySettings = OverlaySettings(),
@@ -158,6 +188,7 @@ data class CameraState(
     val activeTransport: ActiveTransportKind = ActiveTransportKind.DISCONNECTED,
     val connected: Boolean = false,
     val statusText: String = "Verbinde…",
+    val cameraStatusRaw: String = "IDLE",
     val fps: Int = 0,
     val wifiSignalBars: Int = 0, // 0..4 Balken (echter RSSI / NetworkCapabilities)
     val wifiRssiDbm: Int? = null,
@@ -176,10 +207,22 @@ data class CameraState(
     val isoCandidates: List<String> = DEFAULT_ISO_CANDIDATES,
     val evCandidates: List<String> = DEFAULT_EV_CANDIDATES,
     val focusMode: FocusMode = FocusMode.AF_C,
+    val focusModeCandidates: List<FocusMode> = listOf(FocusMode.AF_S, FocusMode.AF_C, FocusMode.DMF, FocusMode.MF),
+    val focusStatus: FocusLockStatus = FocusLockStatus.IDLE,
+    val cameraFocusFrames: List<CameraFocusFrame> = emptyList(),
+    val whiteBalance: String = "Auto WB",
+    val whiteBalanceCandidates: List<String> = DEFAULT_WB_CANDIDATES,
+    val driveMode: String = "Single",
+    val driveModeCandidates: List<String> = DEFAULT_DRIVE_CANDIDATES,
+    val selfTimerSec: Int = 0,
+    val selfTimerCandidates: List<Int> = listOf(0, 2, 10),
+    val meteringMode: MeteringMode = MeteringMode.MULTI,
+    val meteringSupported: Boolean = false,
     val focusPlane: Float = 0.42f,
     val halfPressActive: Boolean = false,
     val zoomRatio: Float = 1.0f,
     val isRecording: Boolean = false,
+    val recordingState: RecordingState = RecordingState.IDLE,
     val recSeconds: Int = 0,
     val touchAf: TouchAfPoint? = null,
     val supportsFocusPull: Boolean = false,
@@ -205,6 +248,19 @@ data class CachedPhoto(
     val fNumber: String,
     val iso: String,
     val ev: String,
+    val savedToMediaStore: Boolean = false,
+)
+
+data class CachedVideoClip(
+    val id: String,
+    val filename: String,
+    val timestampMs: Long,
+    val mp4File: File,
+    val thumbFile: File,
+    val durationSec: Int,
+    val sizeBytes: Long,
+    val width: Int,
+    val height: Int,
     val savedToMediaStore: Boolean = false,
 )
 
@@ -236,4 +292,12 @@ val DEFAULT_ISO_CANDIDATES = listOf(
 val DEFAULT_EV_CANDIDATES = listOf(
     "-3.0", "-2.7", "-2.3", "-2.0", "-1.7", "-1.3", "-1.0", "-0.7", "-0.3",
     "0.0", "+0.3", "+0.7", "+1.0", "+1.3", "+1.7", "+2.0", "+2.3", "+2.7", "+3.0"
+)
+
+val DEFAULT_WB_CANDIDATES = listOf(
+    "Auto WB", "Daylight", "Shade", "Cloudy", "Incandescent", "Fluorescent: Warm White"
+)
+
+val DEFAULT_DRIVE_CANDIDATES = listOf(
+    "Single", "Continuous", "Spd Priority Cont."
 )

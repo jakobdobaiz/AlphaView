@@ -6,12 +6,18 @@ import android.graphics.BitmapFactory
 import de.alphaview.monitor.data.PhotoCacheRepository
 import de.alphaview.monitor.model.ActiveTransportKind
 import de.alphaview.monitor.model.CachedPhoto
+import de.alphaview.monitor.model.CameraFocusFrame
 import de.alphaview.monitor.model.CameraState
 import de.alphaview.monitor.model.ExposureMode
+import de.alphaview.monitor.model.FocusFrameCategory
+import de.alphaview.monitor.model.FocusFrameState
+import de.alphaview.monitor.model.FocusLockStatus
 import de.alphaview.monitor.model.FocusMode
 import de.alphaview.monitor.model.LiveViewFrame
 import de.alphaview.monitor.model.LogTag
+import de.alphaview.monitor.model.MeteringMode
 import de.alphaview.monitor.model.PostviewTransferQuality
+import de.alphaview.monitor.model.RecordingState
 import de.alphaview.monitor.model.ShootMode
 import de.alphaview.monitor.model.TouchAfPoint
 import de.alphaview.monitor.transport.CameraTransport
@@ -111,9 +117,12 @@ class SonyWifiTransport(
     private var postviewQuality: PostviewTransferQuality = PostviewTransferQuality.FAST_2M
     @Volatile
     private var lastCameraStatus: String = "IDLE"
+    @Volatile
+    private var availableApis: Set<String> = emptySet()
     private val lastFrameMs = AtomicLong(0L)
     private val pauseEventPollingUntilMs = AtomicLong(0L)
     private val shutterInFlight = AtomicBoolean(false)
+    private val recTransitionInFlight = AtomicBoolean(false)
     private val recentDownloadedUrls = ConcurrentHashMap<String, Long>()
 
     private var liveViewJob: Job? = null
@@ -190,15 +199,32 @@ class SonyWifiTransport(
         onLog(LogTag.WLAN, "Kamera-Endpunkt erkannt: $endpointUrl", false)
 
         val apiList = callRpc("getAvailableApiList")?.optJSONArray(0)
-        val availableApis = buildSet {
+        val parsedApis = buildSet {
             if (apiList != null) {
                 for (i in 0 until apiList.length()) add(apiList.optString(i))
             }
         }
-        if ("startRecMode" in availableApis) {
+        availableApis = parsedApis
+        if ("startRecMode" in parsedApis) {
             callRpc("startRecMode")
         }
         callRpc("setPostviewImageSize", JSONArray().put(postviewQuality.sonyValue))
+        // Kamera-Fokusrahmen & Gesichtserkennung (Payload Type 0x02) im LiveView-Stream aktivieren!
+        if ("setLiveviewFrameInfo" in parsedApis || parsedApis.isEmpty()) {
+            callRpc("setLiveviewFrameInfo", JSONArray().put(JSONObject().put("frameInfo", true)))
+        }
+        // Verfügbare Weißabgleich-Modi einmalig abfragen
+        val wbResp = callRpc("getAvailableWhiteBalance")
+        val initialWb = wbResp?.optJSONObject(0)?.optString("whiteBalanceMode").orEmpty()
+        val initialWbCandidates = buildList {
+            val arr = wbResp?.optJSONArray(1)
+            if (arr != null) {
+                for (i in 0 until arr.length()) {
+                    val m = arr.optJSONObject(i)?.optString("whiteBalanceMode").orEmpty()
+                    if (m.isNotBlank()) add(m)
+                }
+            }
+        }
 
         val (bars, rssi) = wifiBinder.readWifiSignal()
         val liveUrl = requestLiveViewUrl()
@@ -209,7 +235,10 @@ class SonyWifiTransport(
             wifiRssiDbm = rssi,
             latencyMs = if (smoothedLatencyMs > 0f) smoothedLatencyMs.roundToInt() else null,
             supportsFocusPull = false,
-            shootModeSupported = "setShootMode" in availableApis || availableApis.isEmpty(),
+            shootModeSupported = "setShootMode" in parsedApis || parsedApis.isEmpty(),
+            meteringSupported = "setExposureMeteringMode" in parsedApis || "setMeteringMode" in parsedApis,
+            whiteBalance = initialWb.ifBlank { _state.value.whiteBalance },
+            whiteBalanceCandidates = if (initialWbCandidates.isNotEmpty()) initialWbCandidates else _state.value.whiteBalanceCandidates,
         )
 
         lastFrameMs.set(System.currentTimeMillis())
@@ -449,6 +478,12 @@ class SonyWifiTransport(
                                         fpsWindowStart = now
                                     }
                                 }
+                            } else if (payloadType == 0x02) {
+                                // Sony LiveView Frame Info (Fokuspunkte, Augen-/Gesichtserkennung & Tracking-Rahmen)
+                                val parsedFrames = parseSonyFrameInfoPayload(payloadHeader, reusableJpegBuffer, jpegSize)
+                                if (parsedFrames != _state.value.cameraFocusFrames) {
+                                    _state.value = _state.value.copy(cameraFocusFrames = parsedFrames)
+                                }
                             }
                         }
                     }
@@ -618,8 +653,87 @@ class SonyWifiTransport(
                 }
                 "focusMode" -> {
                     val fm = obj.optString("currentFocusMode")
-                    FocusMode.entries.firstOrNull { it.code.equals(fm, true) }?.let {
-                        cur = cur.copy(focusMode = it)
+                    val candArr = obj.optJSONArray("focusModeCandidates")
+                    val mappedCands = buildList {
+                        if (candArr != null) {
+                            for (j in 0 until candArr.length()) {
+                                val code = candArr.optString(j)
+                                FocusMode.entries.firstOrNull { it.code.equals(code, true) }?.let { add(it) }
+                            }
+                        }
+                    }
+                    val mappedMode = FocusMode.entries.firstOrNull { it.code.equals(fm, true) }
+                    cur = cur.copy(
+                        focusMode = mappedMode ?: cur.focusMode,
+                        focusModeCandidates = if (mappedCands.isNotEmpty()) mappedCands else cur.focusModeCandidates,
+                    )
+                }
+                "focusStatus" -> {
+                    val fs = obj.optString("focusStatus").lowercase()
+                    val mapped = when {
+                        fs == "focused" -> FocusLockStatus.FOCUSED
+                        fs.contains("focusing") && !fs.contains("not") -> FocusLockStatus.FOCUSING
+                        fs.contains("fail") -> FocusLockStatus.FAILED
+                        else -> FocusLockStatus.IDLE
+                    }
+                    cur = cur.copy(focusStatus = mapped)
+                }
+                "touchAFPosition" -> {
+                    val isSet = obj.optBoolean("currentSet", false)
+                    val coords = obj.optJSONArray("currentTouchCoordinates")
+                    if (isSet && coords != null && coords.length() >= 2) {
+                        val xNorm = (coords.optDouble(0, 50.0) / 100.0).toFloat().coerceIn(0f, 1f)
+                        val yNorm = (coords.optDouble(1, 50.0) / 100.0).toFloat().coerceIn(0f, 1f)
+                        val existing = cur.touchAf
+                        if (existing == null || kotlin.math.abs(existing.x - xNorm) > 0.01f || kotlin.math.abs(existing.y - yNorm) > 0.01f) {
+                            cur = cur.copy(
+                                touchAf = TouchAfPoint(
+                                    x = xNorm,
+                                    y = yNorm,
+                                    locked = cur.focusStatus == FocusLockStatus.FOCUSED,
+                                )
+                            )
+                        }
+                    }
+                }
+                "whiteBalance" -> {
+                    val wb = obj.optString("currentWhiteBalanceMode")
+                    if (wb.isNotBlank() && !isParamLocked("wb")) {
+                        cur = cur.copy(whiteBalance = wb)
+                    }
+                }
+                "contShootingMode" -> {
+                    val mode = obj.optString("contShootingMode")
+                    val cands = obj.optJSONArray("candidate").toStringList(cur.driveModeCandidates)
+                    if (mode.isNotBlank() && !isParamLocked("drive")) {
+                        cur = cur.copy(driveMode = mode, driveModeCandidates = cands)
+                    } else if (cands.isNotEmpty()) {
+                        cur = cur.copy(driveModeCandidates = cands)
+                    }
+                }
+                "selfTimer" -> {
+                    val sec = obj.optInt("currentSelfTimer", cur.selfTimerSec)
+                    val candArr = obj.optJSONArray("selfTimerCandidates")
+                    val cands = buildList {
+                        if (candArr != null) {
+                            for (j in 0 until candArr.length()) add(candArr.optInt(j))
+                        }
+                    }
+                    cur = cur.copy(
+                        selfTimerSec = if (isParamLocked("timer")) cur.selfTimerSec else sec,
+                        selfTimerCandidates = if (cands.isNotEmpty()) cands else cur.selfTimerCandidates,
+                    )
+                }
+                "availableApiList" -> {
+                    val names = obj.optJSONArray("names")
+                    if (names != null) {
+                        val updated = buildSet {
+                            for (j in 0 until names.length()) add(names.optString(j))
+                        }
+                        availableApis = updated
+                        cur = cur.copy(
+                            meteringSupported = "setExposureMeteringMode" in updated || "setMeteringMode" in updated,
+                        )
                     }
                 }
                 "batteryInfo" -> {
@@ -633,10 +747,38 @@ class SonyWifiTransport(
                 }
                 "cameraStatus" -> {
                     val st = obj.optString("cameraStatus")
-                    if (st.isNotBlank()) lastCameraStatus = st
-                    val rec = st.equals("MovieRecording", ignoreCase = true)
-                    cur = cur.copy(isRecording = rec, recSeconds = if (rec) cur.recSeconds else 0)
-                    syncRecTimer(rec)
+                    if (st.isNotBlank()) {
+                        lastCameraStatus = st
+                        cur = cur.copy(cameraStatusRaw = st)
+                    }
+                    when {
+                        st.equals("MovieRecording", ignoreCase = true) -> {
+                            // Echte Kamera-Bestätigung! Timer nur beim Übergang starten, niemals neu zurücksetzen!
+                            val wasRecording = cur.recordingState == RecordingState.RECORDING
+                            cur = cur.copy(
+                                isRecording = true,
+                                recordingState = RecordingState.RECORDING,
+                                recSeconds = if (wasRecording) cur.recSeconds else 0,
+                            )
+                            syncRecTimer(true)
+                        }
+                        st.equals("MovieWaitRecStart", ignoreCase = true) -> {
+                            // Kamera bereitet Aufnahme vor -> Zustand halten, NICHT zurücksetzen!
+                            cur = cur.copy(recordingState = RecordingState.STARTING)
+                        }
+                        st.equals("MovieWaitRecStop", ignoreCase = true) -> {
+                            cur = cur.copy(recordingState = RecordingState.STOPPING)
+                        }
+                        st.isNotBlank() && !recTransitionInFlight.get() -> {
+                            // Sicher nicht in Aufnahme (IDLE / StillCapturing / etc.)
+                            cur = cur.copy(
+                                isRecording = false,
+                                recordingState = RecordingState.IDLE,
+                                recSeconds = 0,
+                            )
+                            syncRecTimer(false)
+                        }
+                    }
                 }
                 "takePicture" -> {
                     val urls = obj.optJSONArray("takePictureUrl")
@@ -648,6 +790,61 @@ class SonyWifiTransport(
             }
         }
         _state.value = cur
+    }
+
+    /**
+     * Dekodiert Sony LiveView Payload Type 0x02 (Frame Info) gemäß Camera Remote API Spezifikation:
+     * Payload-Header Bytes 10..11 = Frame Count, Bytes 12..13 = Frame Data Size (i.d.R. 16 Bytes pro Rahmen).
+     * Koordinaten liegen im Bereich 0..10000 (relativ zum LiveView-Bild).
+     */
+    private fun parseSonyFrameInfoPayload(
+        header: ByteArray,
+        payload: ByteArray,
+        payloadSize: Int,
+    ): List<CameraFocusFrame> {
+        if (header.size < 14 || payloadSize <= 0) return emptyList()
+        val frameCount = ((header[10].toInt() and 0xFF) shl 8) or (header[11].toInt() and 0xFF)
+        val frameDataSize = (((header[12].toInt() and 0xFF) shl 8) or (header[13].toInt() and 0xFF)).coerceAtLeast(16)
+        if (frameCount <= 0 || frameCount > 32) return emptyList()
+
+        val result = ArrayList<CameraFocusFrame>(frameCount)
+        for (i in 0 until frameCount) {
+            val off = i * frameDataSize
+            if (off + 10 > payloadSize || off + 10 > payload.size) break
+            val lx = (((payload[off].toInt() and 0xFF) shl 8) or (payload[off + 1].toInt() and 0xFF)) / 10000f
+            val ty = (((payload[off + 2].toInt() and 0xFF) shl 8) or (payload[off + 3].toInt() and 0xFF)) / 10000f
+            val rx = (((payload[off + 4].toInt() and 0xFF) shl 8) or (payload[off + 5].toInt() and 0xFF)) / 10000f
+            val by = (((payload[off + 6].toInt() and 0xFF) shl 8) or (payload[off + 7].toInt() and 0xFF)) / 10000f
+            if (rx <= lx || by <= ty) continue
+
+            val categoryByte = payload[off + 8].toInt() and 0xFF
+            val statusByte = payload[off + 9].toInt() and 0xFF
+
+            val category = when (categoryByte) {
+                0x01 -> FocusFrameCategory.CONTRAST_AF
+                0x02 -> FocusFrameCategory.PHASE_AF
+                0x04 -> FocusFrameCategory.FACE
+                0x05 -> FocusFrameCategory.TRACKING
+                else -> FocusFrameCategory.PHASE_AF
+            }
+            val state = when (statusByte) {
+                0x02 -> FocusFrameState.MAIN
+                0x03 -> FocusFrameState.FOCUSED
+                0x04 -> FocusFrameState.SELECTED
+                else -> FocusFrameState.NORMAL
+            }
+            result.add(
+                CameraFocusFrame(
+                    left = lx.coerceIn(0f, 1f),
+                    top = ty.coerceIn(0f, 1f),
+                    right = rx.coerceIn(0f, 1f),
+                    bottom = by.coerceIn(0f, 1f),
+                    category = category,
+                    status = state,
+                )
+            )
+        }
+        return result
     }
 
     private fun curConnected(signalBars: Int): Boolean = shouldStayConnected && signalBars >= 0
@@ -722,13 +919,82 @@ class SonyWifiTransport(
 
     override suspend fun setFocusMode(mode: FocusMode) {
         _state.value = _state.value.copy(focusMode = mode)
-        withContext(Dispatchers.IO) { callRpc("setFocusMode", JSONArray().put(mode.code)) }
+        withContext(Dispatchers.IO) {
+            val resp = callRpcFull("setFocusMode", JSONArray().put(mode.code))
+            if (resp != null && !resp.has("error")) {
+                logSink(LogTag.WLAN, "Fokusmodus auf ${mode.code} gesetzt.", false)
+            }
+        }
+    }
+
+    override suspend fun setWhiteBalance(mode: String) {
+        lockParam("wb", 1600L)
+        _state.value = _state.value.copy(whiteBalance = mode)
+        withContext(Dispatchers.IO) {
+            // Sony ScalarWebAPI: setWhiteBalance([mode, false, -1])
+            val params = JSONArray().put(mode).put(false).put(-1)
+            val resp = callRpcFull("setWhiteBalance", params)
+            if (resp != null && !resp.has("error")) {
+                logSink(LogTag.WLAN, "Weißabgleich auf $mode gesetzt.", false)
+            }
+        }
+    }
+
+    override suspend fun setDriveMode(mode: String) {
+        lockParam("drive", 1600L)
+        _state.value = _state.value.copy(driveMode = mode)
+        withContext(Dispatchers.IO) {
+            val obj = JSONObject().put("contShootingMode", mode)
+            val resp = callRpcFull("setContShootingMode", JSONArray().put(obj))
+            if (resp != null && !resp.has("error")) {
+                logSink(LogTag.WLAN, "Auslösemodus auf $mode gesetzt.", false)
+            }
+        }
+    }
+
+    override suspend fun setSelfTimer(seconds: Int) {
+        lockParam("timer", 1600L)
+        _state.value = _state.value.copy(selfTimerSec = seconds)
+        withContext(Dispatchers.IO) {
+            val resp = callRpcFull("setSelfTimer", JSONArray().put(seconds))
+            if (resp != null && !resp.has("error")) {
+                logSink(LogTag.WLAN, "Selbstauslöser: ${if (seconds == 0) "Aus" else "${seconds}s"}.", false)
+            }
+        }
+    }
+
+    override suspend fun setMeteringMode(mode: MeteringMode): Boolean = withContext(Dispatchers.IO) {
+        val method = when {
+            "setExposureMeteringMode" in availableApis -> "setExposureMeteringMode"
+            "setMeteringMode" in availableApis -> "setMeteringMode"
+            else -> null
+        }
+        if (method == null) {
+            logSink(LogTag.WLAN, "Messmodus wird von ILCE-6600 über WLAN nicht freigegeben – bitte direkt an der Kamera umstellen.", false)
+            return@withContext false
+        }
+        val resp = callRpcFull(method, JSONArray().put(mode.sonyCode))
+        val ok = resp != null && !resp.has("error")
+        if (ok) {
+            _state.value = _state.value.copy(meteringMode = mode)
+            logSink(LogTag.WLAN, "Messmodus auf ${mode.label} gesetzt.", false)
+        }
+        ok
     }
 
     override suspend fun setTouchAf(normX: Float, normY: Float) {
-        _state.value = _state.value.copy(touchAf = TouchAfPoint(normX, normY))
+        _state.value = _state.value.copy(
+            touchAf = TouchAfPoint(normX, normY, locked = false),
+            focusStatus = FocusLockStatus.FOCUSING,
+        )
         withContext(Dispatchers.IO) {
-            callRpc("setTouchAFPosition", JSONArray().put(normX * 100.0).put(normY * 100.0))
+            val resp = callRpcFull("setTouchAFPosition", JSONArray().put(normX * 100.0).put(normY * 100.0))
+            val resultArr = resp?.optJSONArray("result")
+            val afResult = resultArr?.optJSONObject(1)?.optBoolean("AFResult", true) ?: true
+            _state.value = _state.value.copy(
+                touchAf = TouchAfPoint(normX, normY, locked = afResult),
+                focusStatus = if (afResult) FocusLockStatus.FOCUSED else FocusLockStatus.FAILED,
+            )
         }
     }
 
@@ -736,6 +1002,49 @@ class SonyWifiTransport(
         _state.value = _state.value.copy(halfPressActive = active)
         withContext(Dispatchers.IO) {
             callRpc(if (active) "actHalfPressShutter" else "cancelHalfPressShutter")
+        }
+    }
+
+    /**
+     * Dedizierter AF-Auslöser ("Auslöser antippen"):
+     * Löst actHalfPressShutter aus, prüft focusStatus per getEvent bis scharf gestellt,
+     * und löst danach sauber wieder, damit der Auslöser niemals blockiert bleibt.
+     */
+    override suspend fun triggerRefocus(): Boolean = withContext(Dispatchers.IO) {
+        if (shutterInFlight.get()) return@withContext false
+        pauseEventPollingUntilMs.set(System.currentTimeMillis() + 1400L)
+        _state.value = _state.value.copy(
+            halfPressActive = true,
+            focusStatus = FocusLockStatus.FOCUSING,
+        )
+        var locked = false
+        try {
+            val resp = callRpcFull("actHalfPressShutter", JSONArray(), captureClient)
+            if (resp == null || resp.has("error")) {
+                _state.value = _state.value.copy(focusStatus = FocusLockStatus.FAILED)
+                return@withContext false
+            }
+            // Bis zu ~950ms aktiv auf Fokus-Bestätigung warten (bricht sofort bei Lock ab!)
+            for (attempt in 0 until 9) {
+                delay(105L)
+                pollQuickCameraEvent()
+                when (_state.value.focusStatus) {
+                    FocusLockStatus.FOCUSED -> {
+                        locked = true
+                        break
+                    }
+                    FocusLockStatus.FAILED -> break
+                    else -> Unit
+                }
+            }
+            if (locked) {
+                delay(180L)
+            }
+            locked
+        } finally {
+            callRpcFull("cancelHalfPressShutter", JSONArray(), captureClient)
+            _state.value = _state.value.copy(halfPressActive = false)
+            pauseEventPollingUntilMs.set(System.currentTimeMillis() + 140L)
         }
     }
 
@@ -749,32 +1058,150 @@ class SonyWifiTransport(
         logSink(LogTag.WLAN, "Focus Pull erfordert USB-OTG (PTP 0xD2D1).", false)
     }
 
+    /**
+     * Kamera-bestätigte Videoaufnahme:
+     * Kein falsches Timer-Zurücksetzen mehr – AlphaView prüft über getEvent(cameraStatus == "MovieRecording"),
+     * ob die ILCE-6600 die Aufnahme tatsächlich gestartet bzw. gestoppt hat!
+     */
     override suspend fun toggleMovieRec() {
-        val next = !_state.value.isRecording
-        _state.value = _state.value.copy(isRecording = next, recSeconds = 0)
-        syncRecTimer(next)
         withContext(Dispatchers.IO) {
-            val resp = callRpcFull(if (next) "startMovieRec" else "stopMovieRec")
-            if (resp == null || resp.has("error")) {
-                val errMsg = resp?.optJSONArray("error")?.optString(1).orEmpty()
-                logSink(LogTag.WLAN, "Video-REC Antwort: ${errMsg.ifBlank { "nicht bereit" }}", true)
-                _state.value = _state.value.copy(isRecording = !next, recSeconds = 0)
-                syncRecTimer(!next)
-                _captureEvents.tryEmit(
-                    CaptureEvent.CaptureError("Video-Aufnahme nicht möglich – Modus an Kamera prüfen")
-                )
+            if (!recTransitionInFlight.compareAndSet(false, true)) return@withContext
+            pauseEventPollingUntilMs.set(System.currentTimeMillis() + 4200L)
+            val wantRecord = _state.value.recordingState != RecordingState.RECORDING &&
+                !lastCameraStatus.equals("MovieRecording", ignoreCase = true)
+
+            try {
+                if (wantRecord) {
+                    _state.value = _state.value.copy(
+                        recordingState = RecordingState.STARTING,
+                        recSeconds = 0,
+                    )
+                    val resp = callRpcFull("startMovieRec", JSONArray(), captureClient)
+                    if (resp == null || resp.has("error")) {
+                        val errMsg = resp?.optJSONArray("error")?.optString(1).orEmpty()
+                        logSink(LogTag.WLAN, "Video-REC Start abgelehnt: ${errMsg.ifBlank { "nicht bereit" }}", true)
+                        _state.value = _state.value.copy(
+                            isRecording = false,
+                            recordingState = RecordingState.IDLE,
+                            recSeconds = 0,
+                        )
+                        syncRecTimer(false)
+                        _captureEvents.tryEmit(
+                            CaptureEvent.CaptureError("Aufnahme nicht gestartet – Kamera-Modus / SD-Karte prüfen")
+                        )
+                        return@withContext
+                    }
+
+                    // Aktiv bis zu ~3.4s per getEvent prüfen, ob die ILCE-6600 wirklich "MovieRecording" meldet!
+                    var confirmed = false
+                    for (attempt in 0 until 14) {
+                        delay(240L)
+                        pollQuickCameraEvent()
+                        if (lastCameraStatus.equals("MovieRecording", ignoreCase = true)) {
+                            confirmed = true
+                            break
+                        }
+                    }
+
+                    if (confirmed) {
+                        _state.value = _state.value.copy(
+                            isRecording = true,
+                            recordingState = RecordingState.RECORDING,
+                            recSeconds = 0,
+                        )
+                        syncRecTimer(true)
+                        logSink(LogTag.WLAN, "Videoaufnahme von ILCE-6600 bestätigt (MovieRecording).", false)
+                    } else {
+                        logSink(LogTag.WLAN, "Videoaufnahme nicht bestätigt (Status: $lastCameraStatus).", true)
+                        _state.value = _state.value.copy(
+                            isRecording = false,
+                            recordingState = RecordingState.IDLE,
+                            recSeconds = 0,
+                        )
+                        syncRecTimer(false)
+                        _captureEvents.tryEmit(
+                            CaptureEvent.CaptureError("Kamera hat Aufnahme nicht bestätigt (Status: $lastCameraStatus)")
+                        )
+                    }
+                } else {
+                    _state.value = _state.value.copy(recordingState = RecordingState.STOPPING)
+                    val resp = callRpcFull("stopMovieRec", JSONArray(), captureClient)
+                    if (resp == null || resp.has("error")) {
+                        val errMsg = resp?.optJSONArray("error")?.optString(1).orEmpty()
+                        logSink(LogTag.WLAN, "Video-REC Stop Antwort: ${errMsg.ifBlank { "unbekannt" }}", true)
+                    }
+                    for (attempt in 0 until 12) {
+                        delay(220L)
+                        pollQuickCameraEvent()
+                        if (!lastCameraStatus.equals("MovieRecording", ignoreCase = true) &&
+                            !lastCameraStatus.equals("MovieWaitRecStop", ignoreCase = true)
+                        ) {
+                            break
+                        }
+                    }
+                    _state.value = _state.value.copy(
+                        isRecording = false,
+                        recordingState = RecordingState.IDLE,
+                        recSeconds = 0,
+                    )
+                    syncRecTimer(false)
+                    logSink(LogTag.WLAN, "Videoaufnahme sauber gestoppt (Status: $lastCameraStatus).", false)
+                }
+            } finally {
+                recTransitionInFlight.set(false)
+                pauseEventPollingUntilMs.set(System.currentTimeMillis() + 200L)
             }
         }
     }
 
+    private fun pollQuickCameraEvent() {
+        val evRes = callRpcFull("getEvent", JSONArray().put(false), captureClient)?.optJSONArray("result")
+        if (evRes != null) {
+            val (bars, rssi) = wifiBinder.readWifiSignal()
+            val lat = if (smoothedLatencyMs > 0f) smoothedLatencyMs.roundToInt() else _state.value.latencyMs
+            parseSonyEventArray(evRes, bars, rssi, lat)
+        }
+    }
+
+    private suspend fun waitUntilCameraIdle(maxWaitMs: Long = 1100L): Boolean {
+        val deadline = System.currentTimeMillis() + maxWaitMs
+        while (System.currentTimeMillis() < deadline) {
+            pollQuickCameraEvent()
+            if (lastCameraStatus.equals("IDLE", ignoreCase = true)) return true
+            if (lastCameraStatus.equals("MovieRecording", ignoreCase = true)) return false
+            delay(120L)
+        }
+        return lastCameraStatus.equals("IDLE", ignoreCase = true)
+    }
+
+    private fun handleAwaitTakePicture(): Boolean {
+        repeat(4) {
+            val awaited = callRpcFull("awaitTakePicture", JSONArray(), captureClient)
+            val url = awaited?.optJSONArray("result")?.optJSONArray(0)?.optString(0).orEmpty()
+            if (url.startsWith("http")) {
+                downloadPostviewAsync(url, _state.value)
+                return true
+            }
+            val awaitErr = awaited?.optJSONArray("error")?.optInt(0, 0) ?: 0
+            if (awaitErr != 40403) return false
+        }
+        return false
+    }
+
+    /**
+     * Zuverlässiger Sony ILCE-6600 Foto-Auslöser:
+     * 1. Wartet sauber falls Kamera gerade noch speichert (verhindert Fehler 5 / 40400).
+     * 2. Nutzt bei AF-S/AF-C den offiziellen Sony-Ablauf: actHalfPressShutter -> Focus-Lock abwarten -> actTakePicture -> cancelHalfPressShutter.
+     * 3. Bei 40403 holt awaitTakePicture das Bild zuverlässig ab.
+     * 4. Falls nötig ein sauberer direkter Fallback-Auslöser nach IDLE-Prüfung und ehrliche Fokus-Meldung.
+     */
     override suspend fun actTakePicture() {
         withContext(Dispatchers.IO) {
-            // Verhindert kollidierende Doppel-Auslösungen, die bei Sony ILCE-6600 sofort Fehler 40400 auslösen
             if (!shutterInFlight.compareAndSet(false, true)) {
                 return@withContext
             }
-            // Hintergrund-Polling kurz aussetzen, damit actTakePicture auf dem warmen Socket sofort durchgeht
-            pauseEventPollingUntilMs.set(System.currentTimeMillis() + 1800L)
+            pauseEventPollingUntilMs.set(System.currentTimeMillis() + 3500L)
+            var halfPressHeld = false
 
             try {
                 if (lastCameraStatus.equals("MovieRecording", ignoreCase = true) || _state.value.isRecording) {
@@ -782,99 +1209,107 @@ class SonyWifiTransport(
                     return@withContext
                 }
 
-                // Falls ein vorheriger Half-Press noch hängt, kurz lösen
-                if (_state.value.halfPressActive) {
-                    _state.value = _state.value.copy(halfPressActive = false)
-                    callRpcFull("cancelHalfPressShutter", JSONArray(), captureClient)
+                // 1. Falls vorheriges Bild noch speichert (StillSaving/StillCapturing), kurz auf IDLE warten!
+                if (!lastCameraStatus.equals("IDLE", ignoreCase = true)) {
+                    waitUntilCameraIdle(1100L)
                 }
 
-                val retryDelaysMs = longArrayOf(0L, 95L, 165L, 260L)
-                var lastErrCode = 0
-                var lastErrText = ""
+                if (_state.value.halfPressActive) {
+                    callRpcFull("cancelHalfPressShutter", JSONArray(), captureClient)
+                    _state.value = _state.value.copy(halfPressActive = false)
+                }
 
-                for (attempt in retryDelaysMs.indices) {
-                    if (attempt > 0) {
-                        delay(retryDelaysMs[attempt])
-                    }
-
-                    val resp = callRpcFull("actTakePicture", JSONArray(), captureClient)
-                    if (resp == null) {
-                        if (attempt == retryDelaysMs.lastIndex) {
-                            logSink(LogTag.WLAN, "Auslöser: Keine Antwort von ILCE-6600.", true)
-                            _captureEvents.tryEmit(CaptureEvent.CaptureError("Kamera antwortet nicht"))
-                            return@withContext
+                // 2. Bei aktivem Autofokus (nicht MF) zuerst per Half-Press sauber scharfstellen!
+                val canHalfPress = _state.value.focusMode != FocusMode.MF &&
+                    ("actHalfPressShutter" in availableApis || availableApis.isEmpty())
+                if (canHalfPress) {
+                    val hpResp = callRpcFull("actHalfPressShutter", JSONArray(), captureClient)
+                    if (hpResp != null && !hpResp.has("error")) {
+                        halfPressHeld = true
+                        _state.value = _state.value.copy(
+                            halfPressActive = true,
+                            focusStatus = FocusLockStatus.FOCUSING,
+                        )
+                        // Kurz auf Fokus-Lock warten (max ~900ms, bricht sofort ab sobald Focused)
+                        for (attempt in 0 until 8) {
+                            delay(105L)
+                            pollQuickCameraEvent()
+                            if (_state.value.focusStatus == FocusLockStatus.FOCUSED ||
+                                _state.value.focusStatus == FocusLockStatus.FAILED
+                            ) {
+                                break
+                            }
                         }
-                        continue
                     }
+                }
 
-                    var url = resp.optJSONArray("result")?.optJSONArray(0)?.optString(0).orEmpty()
+                // 3. Auslösen!
+                var resp = callRpcFull("actTakePicture", JSONArray(), captureClient)
+                var url = resp?.optJSONArray("result")?.optJSONArray(0)?.optString(0).orEmpty()
+                if (url.startsWith("http")) {
+                    downloadPostviewAsync(url, _state.value)
+                    return@withContext
+                }
+
+                var errCode = resp?.optJSONArray("error")?.optInt(0, 0) ?: -1
+                var errText = resp?.optJSONArray("error")?.optString(1).orEmpty()
+
+                if (errCode == 40403 && handleAwaitTakePicture()) {
+                    return@withContext
+                }
+
+                // 4. Ein einziger sauberer Fallback ohne Half-Press nach IDLE-Prüfung (behebt 40400/5/1 ohne 8s-Hänger)
+                if (errCode == 40400 || errCode == 5 || errCode == 1 || errCode == 40401) {
+                    if (halfPressHeld) {
+                        callRpcFull("cancelHalfPressShutter", JSONArray(), captureClient)
+                        halfPressHeld = false
+                        _state.value = _state.value.copy(halfPressActive = false)
+                    }
+                    logSink(
+                        LogTag.WLAN,
+                        "Auslöser ($errCode, Status=$lastCameraStatus, Fokus=${_state.value.focusStatus.name}) – direkter Neuversuch…",
+                        false,
+                    )
+                    waitUntilCameraIdle(850L)
+                    resp = callRpcFull("actTakePicture", JSONArray(), captureClient)
+                    url = resp?.optJSONArray("result")?.optJSONArray(0)?.optString(0).orEmpty()
                     if (url.startsWith("http")) {
                         downloadPostviewAsync(url, _state.value)
                         return@withContext
                     }
-
-                    val errArr = resp.optJSONArray("error")
-                    val errCode = errArr?.optInt(0, 0) ?: 0
-                    val errText = errArr?.optString(1).orEmpty()
-                    lastErrCode = errCode
-                    lastErrText = errText
-
-                    // Sony 40403 = Aufnahme / Belichtung läuft noch -> mit awaitTakePicture zuverlässig abholen
-                    if (errCode == 40403) {
-                        repeat(3) {
-                            val awaited = callRpcFull("awaitTakePicture", JSONArray(), captureClient)
-                            url = awaited?.optJSONArray("result")?.optJSONArray(0)?.optString(0).orEmpty()
-                            if (url.startsWith("http")) {
-                                downloadPostviewAsync(url, _state.value)
-                                return@withContext
-                            }
-                            val awaitErr = awaited?.optJSONArray("error")?.optInt(0, 0) ?: 0
-                            if (awaitErr != 40403) return@repeat
-                        }
+                    errCode = resp?.optJSONArray("error")?.optInt(0, 0) ?: -1
+                    errText = resp?.optJSONArray("error")?.optString(1).orEmpty()
+                    if (errCode == 40403 && handleAwaitTakePicture()) {
+                        return@withContext
                     }
-
-                    // Sony 40400 ("Not Available Now"), 1 ("Any / Busy"), 40401 ("Not Ready"):
-                    // Tritt kurzzeitig auf, wenn die ILCE-6600 gerade speichert, fokussiert oder getEvent lief -> automatisch sanft erneut auslösen!
-                    if (errCode == 40400 || errCode == 1 || errCode == 40401) {
-                        logSink(LogTag.WLAN, "Auslöser kurz blockiert ($errCode: $errText) – automatischer Wiederholversuch ${attempt + 1}/${retryDelaysMs.size}…", false)
-                        if (errCode == 40400 && attempt == 1) {
-                            // Prüfe ob eine vorherige Aufnahme noch auf Abholung wartet
-                            val pending = callRpcFull("awaitTakePicture", JSONArray(), captureClient)
-                            val pendingUrl = pending?.optJSONArray("result")?.optJSONArray(0)?.optString(0).orEmpty()
-                            if (pendingUrl.startsWith("http")) {
-                                downloadPostviewAsync(pendingUrl, _state.value)
-                                return@withContext
-                            }
-                        }
-                        if (errCode == 40400 && attempt == 2 && _state.value.shootMode != ShootMode.MOVIE) {
-                            // Sicherstellen, dass RecMode aktiv ist (falls Kamera kurz pausiert hat)
-                            callRpcFull("startRecMode", JSONArray(), captureClient)
-                        }
-                        continue
-                    }
-
-                    // Andere echte Fehler (z. B. 40402 kein Fokus) direkt sauber melden
-                    break
                 }
 
-                if (lastErrCode != 0) {
-                    val friendly = when (lastErrCode) {
-                        1 -> "Kamera ist gerade beschäftigt – bitte kurz warten"
-                        40400 -> if (_state.value.shootMode == ShootMode.MOVIE) {
-                            "Kamera steht auf Video – für Foto am Wahlrad umstellen"
-                        } else {
-                            "Kamera war noch kurz beim Speichern – bitte nochmal tippen"
-                        }
-                        40401 -> "Kamera nicht bereit (Fokus / Speicherkarte prüfen)"
-                        40402 -> "Kein Fokus gefunden – erneut tippen"
-                        else -> "Auslösen fehlgeschlagen ($lastErrCode: $lastErrText)"
-                    }
-                    logSink(LogTag.WLAN, "actTakePicture Fehler $lastErrCode: $lastErrText", true)
-                    _captureEvents.tryEmit(CaptureEvent.CaptureError(friendly))
+                val friendly = when {
+                    errCode == -1 -> "Kamera antwortet nicht"
+                    errCode == 40400 && _state.value.shootMode == ShootMode.MOVIE ->
+                        "Kamera steht auf Video – für Foto am Wahlrad umstellen"
+                    errCode == 40400 && _state.value.focusStatus == FocusLockStatus.FAILED ->
+                        "Kein Fokus gefunden – kurz auf AF tippen oder Abstand prüfen"
+                    errCode == 40400 ->
+                        "Auslösen abgebrochen (Fokus/Kamera nicht bereit) – kurz AF tippen"
+                    errCode == 5 -> "Kamera speichert noch – bitte kurz warten"
+                    errCode == 1 -> "Kamera beschäftigt – bitte nochmal tippen"
+                    errCode == 40401 -> "Kamera nicht bereit (Fokus / SD-Karte prüfen)"
+                    errCode == 40402 -> "Kein Fokus gefunden – erneut tippen"
+                    else -> "Auslösen fehlgeschlagen ($errCode${if (errText.isNotBlank()) ": $errText" else ""})"
                 }
+                logSink(
+                    LogTag.WLAN,
+                    "actTakePicture Fehler $errCode ($errText) [Status=$lastCameraStatus, Fokus=${_state.value.focusStatus.name}]",
+                    true,
+                )
+                _captureEvents.tryEmit(CaptureEvent.CaptureError(friendly))
             } finally {
+                if (halfPressHeld || _state.value.halfPressActive) {
+                    callRpcFull("cancelHalfPressShutter", JSONArray(), captureClient)
+                    _state.value = _state.value.copy(halfPressActive = false)
+                }
                 shutterInFlight.set(false)
-                // Polling sofort nach kurzer Verschnaufpause (180ms) wieder freigeben
                 pauseEventPollingUntilMs.set(System.currentTimeMillis() + 180L)
             }
         }

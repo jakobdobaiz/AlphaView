@@ -1,28 +1,65 @@
 import {
+  callSonyRpcViaDesktop,
+  discoverSonyViaDesktop,
+  fetchDesktopLiveViewFrame,
+  fetchDesktopLiveViewMeta,
+  fetchSonyImageViaDesktop,
+  isDesktopApp,
+  startDesktopLiveView,
+  stopDesktopLiveView,
+} from './desktopBridge';
+import {
   APERTURE_CANDIDATES,
   EV_CANDIDATES,
   ISO_CANDIDATES,
   SHUTTER_CANDIDATES,
   applyFocusPullStep,
+  mapSonyCameraStatusToRecordingState,
 } from './monitorMath';
 import type {
   ActiveTransportKind,
+  CameraFocusFrame,
   CameraTelemetry,
   ExposureMode,
+  FocusLockStatus,
   FocusMode,
   FocusPullStep,
   LogCategory,
   LogLevel,
+  MeteringMode,
   TransportMode,
 } from './types';
 
 export type LogSink = (category: LogCategory, level: LogLevel, message: string) => void;
+export type TelemetryListener = (telemetry: CameraTelemetry) => void;
+
+export interface TakePictureResult {
+  shutter: string;
+  aperture: string;
+  iso: string;
+  ev: string;
+  postviewBlob?: Blob;
+}
+
+const DEFAULT_WB_CANDIDATES = [
+  'Auto WB',
+  'Daylight',
+  'Shade',
+  'Cloudy',
+  'Incandescent',
+  'Fluorescent: Warm White',
+];
+
+const DEFAULT_DRIVE_CANDIDATES = ['Single', 'Continuous', 'Spd Priority Cont.'];
 
 export interface CameraTransport {
   readonly kind: ActiveTransportKind;
   connect(cameraIp: string, onLog: LogSink): Promise<boolean>;
   disconnect(): void;
   getTelemetry(): CameraTelemetry;
+  getLatestLiveFrame?(): ImageBitmap | null;
+  setTelemetryListener?(listener: TelemetryListener | null): void;
+  setShootMode(mode: 'still' | 'movie'): Promise<void>;
   setExposureMode(mode: ExposureMode): Promise<void>;
   setShutterSpeed(value: string): Promise<void>;
   setFNumber(value: string): Promise<void>;
@@ -31,11 +68,39 @@ export interface CameraTransport {
   setFocusMode(mode: FocusMode): Promise<void>;
   setTouchAf(x: number, y: number): Promise<void>;
   setHalfPress(active: boolean): Promise<void>;
+  triggerRefocus(): Promise<boolean>;
+  setWhiteBalance(wb: string): Promise<void>;
+  setDriveMode(drive: string): Promise<void>;
+  setSelfTimer(sec: number): Promise<void>;
+  setMeteringMode(mode: MeteringMode): Promise<void>;
   pullFocus(step: FocusPullStep): Promise<void>;
   setFocusPlane(value: number): Promise<void>;
   stepZoom(direction: 'in' | 'out'): Promise<void>;
-  toggleMovieRec(): Promise<boolean>;
-  actTakePicture(): Promise<{ shutter: string; aperture: string; iso: string; ev: string }>;
+  toggleMovieRec(onStateChange?: (snap: CameraTelemetry) => void): Promise<boolean>;
+  actTakePicture(): Promise<TakePictureResult>;
+}
+
+function makeFocusFramesAround(x: number, y: number, focused: boolean): CameraFocusFrame[] {
+  const halfW = 0.065;
+  const halfH = 0.095;
+  return [
+    {
+      left: Math.max(0.02, x - halfW),
+      top: Math.max(0.02, y - halfH),
+      right: Math.min(0.98, x + halfW),
+      bottom: Math.min(0.98, y + halfH),
+      category: 'phase_af',
+      status: focused ? 'focused' : 'main',
+    },
+    {
+      left: 0.36,
+      top: 0.24,
+      right: 0.62,
+      bottom: 0.66,
+      category: 'face',
+      status: 'normal',
+    },
+  ];
 }
 
 function createInitialTelemetry(kind: ActiveTransportKind): CameraTelemetry {
@@ -60,10 +125,22 @@ function createInitialTelemetry(kind: ActiveTransportKind): CameraTelemetry {
     isoCandidates: [...ISO_CANDIDATES],
     evCandidates: [...EV_CANDIDATES],
     focusMode: 'AF-C',
+    focusModeCandidates: ['AF-S', 'AF-C', 'DMF', 'MF'],
+    focusStatus: 'idle',
+    cameraFocusFrames: kind === 'demo' ? makeFocusFramesAround(0.48, 0.46, true) : [],
+    whiteBalance: 'Auto WB',
+    whiteBalanceCandidates: [...DEFAULT_WB_CANDIDATES],
+    driveMode: 'Single',
+    driveModeCandidates: [...DEFAULT_DRIVE_CANDIDATES],
+    selfTimerSec: 0,
+    selfTimerCandidates: [0, 2, 10],
+    meteringMode: 'multi',
+    meteringSupported: kind !== 'wifi',
     focusPlane: 0.42,
     halfPressActive: false,
     zoomRatio: 1.0,
     isRecording: false,
+    recordingState: 'idle',
     recSeconds: 0,
     touchAf: { x: 0.48, y: 0.46, locked: true, timestamp: Date.now() },
     supportsFocusPull: true,
@@ -71,10 +148,53 @@ function createInitialTelemetry(kind: ActiveTransportKind): CameraTelemetry {
   };
 }
 
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => window.setTimeout(resolve, ms));
+}
+
+function mapSonyExposureModeLabel(rawMode: string): {
+  exposureMode: ExposureMode;
+  label: string;
+} {
+  const trimmed = rawMode.trim();
+  const upper = trimmed.toUpperCase();
+  if (upper === 'MANUAL' || upper === 'M') return { exposureMode: 'M', label: 'M' };
+  if (upper === 'APERTURE' || upper === 'A') return { exposureMode: 'A', label: 'A' };
+  if (upper === 'SHUTTER' || upper === 'S') return { exposureMode: 'S', label: 'S' };
+  if (upper === 'PROGRAM AUTO' || upper === 'P') return { exposureMode: 'P', label: 'P' };
+  if (upper.includes('INTELLIGENT') || upper.includes('SUPERIOR') || upper === 'AUTO') {
+    return { exposureMode: 'P', label: 'Auto' };
+  }
+  if (upper.includes('SCENE') || upper === 'SCN') return { exposureMode: 'P', label: 'SCN' };
+  if (upper.includes('S&Q') || upper.includes('SLOW')) return { exposureMode: 'M', label: 'S&Q' };
+  if (upper.includes('MOVIE')) return { exposureMode: 'M', label: 'Video' };
+  return { exposureMode: 'P', label: trimmed.slice(0, 8) || 'P' };
+}
+
+function mapSonyFocusStatus(raw: string): FocusLockStatus {
+  const lower = raw.trim().toLowerCase();
+  if (lower === 'focused') return 'focused';
+  if (lower === 'focusing') return 'focusing';
+  if (lower === 'failed') return 'failed';
+  return 'idle';
+}
+
+function formatEvFromIndex(index: number, stepDef = 1): string {
+  // Sony stepDefinition 1 = 1/3 EV, 2 = 1/2 EV
+  const step = stepDef === 2 ? 0.5 : 1 / 3;
+  const val = Math.round(index * step * 10) / 10;
+  if (Math.abs(val) < 0.05) return '0.0';
+  return `${val > 0 ? '+' : ''}${val.toFixed(1)}`;
+}
+
 /**
- * Real Sony ScalarWebAPI JSON-RPC 1.0 WLAN Transport (browser attempt).
- * In a standard browser sandbox, direct LAN calls to 192.168.122.1 are subject to CORS
- * and OS Wi-Fi routing (Android binds process to Wi-Fi via ConnectivityManager in the native APK).
+ * Real Sony ScalarWebAPI JSON-RPC 1.0 WLAN Transport.
+ * - Inside the Windows Desktop Electron App (`isDesktopApp()`): uses the local Node.js
+ *   Sony bridge (`/api/desktop/sony/*`) for full CORS-free JSON-RPC, SSDP discovery,
+ *   binary LiveView MJPEG + 0x02 focus frame streaming, real postview download, and
+ *   rock-solid half-press shutter & REC confirmation!
+ * - In standard HTTPS browsers: reports Mixed Content honestly and guides user to
+ *   the native Android APK or Windows Desktop EXE.
  */
 export class SonyWifiTransport implements CameraTransport {
   readonly kind: ActiveTransportKind = 'wifi';
@@ -82,10 +202,60 @@ export class SonyWifiTransport implements CameraTransport {
   private endpointUrl = '';
   private rpcId = 1;
   private onLog: LogSink = () => {};
+  private onTelemetry: TelemetryListener | null = null;
+  private availableApis = new Set<string>();
+  private lastCameraStatus = 'IDLE';
+  private eventPollTimer: number | null = null;
+  private liveFrameLoopActive = false;
+  private liveFrameAbort: AbortController | null = null;
+  private latestFrameBitmap: ImageBitmap | null = null;
+  private lastFrameSeq = 0;
+  private lastFocusSeq = 0;
 
-  private async callRpc(method: string, params: unknown[] = []): Promise<unknown> {
+  setTelemetryListener(listener: TelemetryListener | null): void {
+    this.onTelemetry = listener;
+  }
+
+  getLatestLiveFrame(): ImageBitmap | null {
+    return this.latestFrameBitmap;
+  }
+
+  private emitTelemetry(): void {
+    this.onTelemetry?.(this.getTelemetry());
+  }
+
+  private updateLatency(rtt: number): void {
+    this.telemetry.latencyMs =
+      this.telemetry.latencyMs === null
+        ? rtt
+        : Math.round(this.telemetry.latencyMs * 0.65 + rtt * 0.35);
+    this.telemetry.wifiSignalBars = rtt < 45 ? 4 : rtt < 110 ? 3 : rtt < 220 ? 2 : 1;
+  }
+
+  private async callRpc(
+    method: string,
+    params: unknown[] = [],
+    timeoutMs = 4500,
+  ): Promise<unknown[]> {
+    if (isDesktopApp()) {
+      const resp = await callSonyRpcViaDesktop(
+        this.endpointUrl,
+        method,
+        params,
+        this.rpcId++,
+        timeoutMs,
+      );
+      if (typeof resp._latencyMs === 'number') {
+        this.updateLatency(resp._latencyMs);
+      }
+      if (resp.error) {
+        throw new Error(`RPC ${resp.error[0]}: ${resp.error[1] || ''}`.trim());
+      }
+      return Array.isArray(resp.result) ? resp.result : [];
+    }
+
     const controller = new AbortController();
-    const timer = window.setTimeout(() => controller.abort(), 1600);
+    const timer = window.setTimeout(() => controller.abort(), timeoutMs);
     const t0 = performance.now();
     try {
       const response = await fetch(this.endpointUrl, {
@@ -102,31 +272,345 @@ export class SonyWifiTransport implements CameraTransport {
       if (!response.ok) {
         throw new Error(`HTTP ${response.status}`);
       }
-      const json = (await response.json()) as { result?: unknown; error?: [number, string] };
+      const json = (await response.json()) as { result?: unknown[]; error?: [number, string] };
       if (json.error) {
-        throw new Error(`RPC ${json.error[0]}: ${json.error[1]}`);
+        throw new Error(`RPC ${json.error[0]}: ${json.error[1] || ''}`.trim());
       }
-      const rtt = Math.max(1, Math.round(performance.now() - t0));
-      this.telemetry.latencyMs =
-        this.telemetry.latencyMs === null
-          ? rtt
-          : Math.round(this.telemetry.latencyMs * 0.65 + rtt * 0.35);
-      this.telemetry.wifiSignalBars = rtt < 45 ? 4 : rtt < 110 ? 3 : rtt < 220 ? 2 : 1;
-      return json.result;
+      this.updateLatency(Math.max(1, Math.round(performance.now() - t0)));
+      return Array.isArray(json.result) ? json.result : [];
     } finally {
       window.clearTimeout(timer);
     }
   }
 
+  private applyGetEventResult(items: unknown[]): void {
+    if (!Array.isArray(items) || items.length === 0) return;
+
+    const findObj = (typeName: string): Record<string, unknown> | null => {
+      for (const item of items) {
+        if (item && typeof item === 'object' && (item as Record<string, unknown>).type === typeName) {
+          return item as Record<string, unknown>;
+        }
+      }
+      return null;
+    };
+
+    // Available APIs
+    const apiObj = findObj('availableApiList');
+    if (apiObj && Array.isArray(apiObj.names)) {
+      this.availableApis = new Set(apiObj.names.filter((n): n is string => typeof n === 'string'));
+      this.telemetry.meteringSupported = this.availableApis.has('setExposureMeteringMode');
+    }
+
+    // Camera status -> confirmed recording state
+    const statusObj = findObj('cameraStatus');
+    if (statusObj && typeof statusObj.cameraStatus === 'string') {
+      this.lastCameraStatus = statusObj.cameraStatus;
+      const mappedRec = mapSonyCameraStatusToRecordingState(
+        statusObj.cameraStatus,
+        this.telemetry.recordingState,
+      );
+      const wasRecording = this.telemetry.recordingState === 'recording';
+      this.telemetry.recordingState = mappedRec;
+      this.telemetry.isRecording = mappedRec === 'recording';
+      if (mappedRec === 'recording' && !wasRecording) {
+        this.telemetry.recSeconds = 0;
+      }
+    }
+
+    // Shoot mode (still vs movie)
+    const shootObj = findObj('shootMode');
+    if (shootObj && typeof shootObj.currentShootMode === 'string') {
+      this.telemetry.shootMode = shootObj.currentShootMode === 'movie' ? 'movie' : 'still';
+    }
+
+    // Exposure mode (auto-detected from camera physical dial)
+    const expObj = findObj('exposureMode');
+    if (expObj && typeof expObj.currentExposureMode === 'string') {
+      const mapped = mapSonyExposureModeLabel(expObj.currentExposureMode);
+      this.telemetry.exposureMode = mapped.exposureMode;
+      this.telemetry.cameraModeLabel =
+        this.telemetry.shootMode === 'movie' ? 'Video' : mapped.label;
+    } else if (this.telemetry.shootMode === 'movie') {
+      this.telemetry.cameraModeLabel = 'Video';
+    }
+
+    // Shutter Speed
+    const shutterObj = findObj('shutterSpeed');
+    if (shutterObj && typeof shutterObj.currentShutterSpeed === 'string') {
+      this.telemetry.shutterSpeed = shutterObj.currentShutterSpeed;
+      if (Array.isArray(shutterObj.shutterSpeedCandidates) && shutterObj.shutterSpeedCandidates.length > 0) {
+        this.telemetry.shutterCandidates = shutterObj.shutterSpeedCandidates.filter(
+          (v): v is string => typeof v === 'string',
+        );
+      }
+    }
+
+    // Aperture (F-Number)
+    const fObj = findObj('fNumber');
+    if (fObj && typeof fObj.currentFNumber === 'string') {
+      this.telemetry.fNumber = fObj.currentFNumber;
+      if (Array.isArray(fObj.fNumberCandidates) && fObj.fNumberCandidates.length > 0) {
+        this.telemetry.apertureCandidates = fObj.fNumberCandidates.filter(
+          (v): v is string => typeof v === 'string',
+        );
+      }
+    }
+
+    // ISO
+    const isoObj = findObj('isoSpeedRate');
+    if (isoObj && typeof isoObj.currentIsoSpeedRate === 'string') {
+      this.telemetry.iso = isoObj.currentIsoSpeedRate;
+      if (Array.isArray(isoObj.isoSpeedRateCandidates) && isoObj.isoSpeedRateCandidates.length > 0) {
+        this.telemetry.isoCandidates = isoObj.isoSpeedRateCandidates.filter(
+          (v): v is string => typeof v === 'string',
+        );
+      }
+    }
+
+    // Exposure Compensation (EV)
+    const evObj = findObj('exposureCompensation');
+    if (evObj && typeof evObj.currentExposureCompensation === 'number') {
+      const stepDef = typeof evObj.stepIndexOfExposureCompensation === 'number'
+        ? evObj.stepIndexOfExposureCompensation
+        : 1;
+      this.telemetry.ev = formatEvFromIndex(evObj.currentExposureCompensation, stepDef);
+      if (
+        typeof evObj.minExposureCompensation === 'number' &&
+        typeof evObj.maxExposureCompensation === 'number'
+      ) {
+        const list: string[] = [];
+        for (let i = evObj.minExposureCompensation; i <= evObj.maxExposureCompensation; i++) {
+          list.push(formatEvFromIndex(i, stepDef));
+        }
+        if (list.length > 0) this.telemetry.evCandidates = list;
+      }
+    }
+
+    // Focus Mode
+    const fmObj = findObj('focusMode');
+    if (fmObj && typeof fmObj.currentFocusMode === 'string') {
+      const fm = fmObj.currentFocusMode as FocusMode;
+      if (fm === 'AF-S' || fm === 'AF-C' || fm === 'DMF' || fm === 'MF') {
+        this.telemetry.focusMode = fm;
+      }
+      if (Array.isArray(fmObj.focusModeCandidates) && fmObj.focusModeCandidates.length > 0) {
+        const valid = fmObj.focusModeCandidates.filter(
+          (v): v is FocusMode => v === 'AF-S' || v === 'AF-C' || v === 'DMF' || v === 'MF',
+        );
+        if (valid.length > 0) this.telemetry.focusModeCandidates = valid;
+      }
+    }
+
+    // Focus Status
+    const fsObj = findObj('focusStatus');
+    if (fsObj && typeof fsObj.focusStatus === 'string') {
+      this.telemetry.focusStatus = mapSonyFocusStatus(fsObj.focusStatus);
+    }
+
+    // Touch AF Position
+    const tafObj = findObj('touchAFPosition');
+    if (tafObj && Array.isArray(tafObj.currentTouchCoordinates) && tafObj.currentTouchCoordinates.length >= 2) {
+      const xPct = Number(tafObj.currentTouchCoordinates[0]);
+      const yPct = Number(tafObj.currentTouchCoordinates[1]);
+      if (Number.isFinite(xPct) && Number.isFinite(yPct)) {
+        this.telemetry.touchAf = {
+          x: Math.max(0, Math.min(1, xPct / 100)),
+          y: Math.max(0, Math.min(1, yPct / 100)),
+          locked: Boolean(tafObj.currentSet),
+          timestamp: this.telemetry.touchAf?.timestamp ?? Date.now(),
+        };
+      }
+    }
+
+    // White Balance
+    const wbObj = findObj('whiteBalance');
+    if (wbObj && typeof wbObj.currentWhiteBalanceMode === 'string') {
+      this.telemetry.whiteBalance = wbObj.currentWhiteBalanceMode;
+    }
+
+    // Cont Shooting / Drive Mode
+    const driveObj = findObj('contShootingMode');
+    if (driveObj && typeof driveObj.contShootingMode === 'string') {
+      this.telemetry.driveMode = driveObj.contShootingMode;
+      if (Array.isArray(driveObj.candidate) && driveObj.candidate.length > 0) {
+        this.telemetry.driveModeCandidates = driveObj.candidate.filter(
+          (v): v is string => typeof v === 'string',
+        );
+      }
+    }
+
+    // Self Timer
+    const stObj = findObj('selfTimer');
+    if (stObj && typeof stObj.currentSelfTimer === 'number') {
+      this.telemetry.selfTimerSec = stObj.currentSelfTimer;
+      if (Array.isArray(stObj.selfTimerCandidates) && stObj.selfTimerCandidates.length > 0) {
+        this.telemetry.selfTimerCandidates = stObj.selfTimerCandidates.filter(
+          (v): v is number => typeof v === 'number',
+        );
+      }
+    }
+
+    // Battery Info
+    const batObj = findObj('batteryInfo');
+    if (batObj && Array.isArray(batObj.batteryInfo) && batObj.batteryInfo.length > 0) {
+      const first = batObj.batteryInfo[0] as Record<string, unknown>;
+      const numer = Number(first?.levelNumer);
+      const denom = Number(first?.levelDenom);
+      if (Number.isFinite(numer) && Number.isFinite(denom) && denom > 0) {
+        this.telemetry.batteryPercent = Math.max(0, Math.min(100, Math.round((numer / denom) * 100)));
+      }
+    }
+  }
+
+  private async pollGetEventOnce(): Promise<void> {
+    if (!this.telemetry.connected || !this.endpointUrl) return;
+    try {
+      const res = await this.callRpc('getEvent', [false], 2600);
+      this.applyGetEventResult(res);
+      this.emitTelemetry();
+    } catch {
+      // Transient drop handled gently on next poll tick
+    }
+  }
+
+  private startBackgroundLoops(): void {
+    this.stopBackgroundLoops();
+
+    // 1. Poll Sony getEvent every 650ms for live dial/AF/REC/exposure sync
+    this.eventPollTimer = window.setInterval(() => {
+      void this.pollGetEventOnce();
+    }, 650);
+
+    // 2. Stream real LiveView JPEG + Sony 0x02 focus frames via Desktop Bridge
+    if (isDesktopApp()) {
+      this.liveFrameLoopActive = true;
+      this.lastFrameSeq = 0;
+      this.lastFocusSeq = 0;
+
+      const loop = async () => {
+        while (this.liveFrameLoopActive && this.telemetry.connected) {
+          const ctrl = new AbortController();
+          this.liveFrameAbort = ctrl;
+          try {
+            const frame = await fetchDesktopLiveViewFrame(this.lastFrameSeq, ctrl.signal);
+            if (!this.liveFrameLoopActive) break;
+            if (frame.fps > 0) {
+              this.telemetry.fps = frame.fps;
+            }
+            if (frame.blob && frame.seq !== this.lastFrameSeq) {
+              this.lastFrameSeq = frame.seq;
+              const bmp = await createImageBitmap(frame.blob);
+              if (!this.liveFrameLoopActive) {
+                bmp.close();
+                break;
+              }
+              const old = this.latestFrameBitmap;
+              this.latestFrameBitmap = bmp;
+              if (old) old.close();
+            }
+            if (frame.focusSeq !== this.lastFocusSeq) {
+              this.lastFocusSeq = frame.focusSeq;
+              const meta = await fetchDesktopLiveViewMeta(ctrl.signal);
+              if (meta && Array.isArray(meta.focusFrames)) {
+                this.telemetry.cameraFocusFrames = meta.focusFrames;
+                this.emitTelemetry();
+              }
+            }
+            await sleep(frame.blob ? 14 : 35);
+          } catch {
+            if (!this.liveFrameLoopActive) break;
+            await sleep(160);
+          }
+        }
+      };
+
+      void loop();
+    }
+  }
+
+  private stopBackgroundLoops(): void {
+    if (this.eventPollTimer !== null) {
+      window.clearInterval(this.eventPollTimer);
+      this.eventPollTimer = null;
+    }
+    this.liveFrameLoopActive = false;
+    if (this.liveFrameAbort) {
+      this.liveFrameAbort.abort();
+      this.liveFrameAbort = null;
+    }
+    if (this.latestFrameBitmap) {
+      this.latestFrameBitmap.close();
+      this.latestFrameBitmap = null;
+    }
+  }
+
   async connect(cameraIp: string, onLog: LogSink): Promise<boolean> {
     this.onLog = onLog;
+    this.stopBackgroundLoops();
     const cleanIp = cameraIp.trim() || '192.168.122.1';
+
+    if (isDesktopApp()) {
+      onLog('WLAN', 'info', `Windows-Bridge sucht Sony Alpha 6600 auf ${cleanIp} (:10000, :8080 & SSDP)…`);
+      try {
+        const discovered = await discoverSonyViaDesktop(cleanIp);
+        if (!discovered.ok || !discovered.endpointUrl) {
+          throw new Error(discovered.error || 'Kamera nicht gefunden');
+        }
+        this.endpointUrl = discovered.endpointUrl;
+        if (typeof discovered.latencyMs === 'number') {
+          this.updateLatency(discovered.latencyMs);
+        }
+        if (Array.isArray(discovered.availableApis)) {
+          this.availableApis = new Set(discovered.availableApis);
+        }
+        onLog('WLAN', 'info', `Kamera-Endpunkt erkannt: ${this.endpointUrl}`);
+
+        await this.callRpc('startRecMode').catch(() => {});
+        await this.callRpc('setLiveviewFrameInfo', [{ frameInfo: true }]).catch(() => {});
+        await this.callRpc('setPostviewImageSize', ['2M']).catch(() => {});
+        const lvResult = await this.callRpc('startLiveview').catch(() => []);
+        const liveviewUrl = typeof lvResult[0] === 'string' ? lvResult[0] : '';
+        if (liveviewUrl) {
+          await startDesktopLiveView(liveviewUrl);
+          onLog('WLAN', 'info', `LiveView-Stream gestartet (${liveviewUrl}).`);
+        }
+
+        this.telemetry = {
+          ...this.telemetry,
+          connected: true,
+          statusMessage: `WLAN aktiv (${cleanIp})`,
+          supportsFocusPull: false,
+          meteringSupported: this.availableApis.has('setExposureMeteringMode'),
+          fps: 25,
+        };
+
+        await this.pollGetEventOnce();
+        this.startBackgroundLoops();
+        this.emitTelemetry();
+        return true;
+      } catch (err) {
+        onLog(
+          'WLAN',
+          'warn',
+          `Kamera ${cleanIp} nicht erreichbar: ${err instanceof Error ? err.message : String(err)}`,
+        );
+        this.telemetry = {
+          ...this.telemetry,
+          connected: false,
+          statusMessage: `Kamera ${cleanIp} nicht erreichbar`,
+          fps: 0,
+        };
+        this.emitTelemetry();
+        return false;
+      }
+    }
 
     if (typeof window !== 'undefined' && window.location.protocol === 'https:') {
       onLog(
         'WLAN',
         'warn',
-        `HTTPS-Browser blockiert lokales http://${cleanIp} (Mixed Content). Für direktes DIRECT-3KE1:ILCE-6600 WLAN nutze die native Android-APK.`,
+        `HTTPS-Browser blockiert lokales http://${cleanIp} (Mixed Content). Für direktes DIRECT-3KE1:ILCE-6600 WLAN nutze die native Android-APK oder die Windows Desktop-App (.exe).`,
       );
       this.telemetry = {
         ...this.telemetry,
@@ -170,7 +654,8 @@ export class SonyWifiTransport implements CameraTransport {
       this.endpointUrl = reachableUrl;
       onLog('WLAN', 'info', `Kamera erreichbar unter ${reachableUrl}`);
       await this.callRpc('startRecMode').catch(() => {});
-      await this.callRpc('setPostviewImageSize', ['Original']).catch(() => {});
+      await this.callRpc('setLiveviewFrameInfo', [{ frameInfo: true }]).catch(() => {});
+      await this.callRpc('setPostviewImageSize', ['2M']).catch(() => {});
       await this.callRpc('startLiveview').catch(() => {});
       this.telemetry = {
         ...this.telemetry,
@@ -179,6 +664,8 @@ export class SonyWifiTransport implements CameraTransport {
         supportsFocusPull: false,
         fps: 28,
       };
+      await this.pollGetEventOnce();
+      this.startBackgroundLoops();
       return true;
     } catch {
       onLog(
@@ -198,19 +685,40 @@ export class SonyWifiTransport implements CameraTransport {
   }
 
   disconnect(): void {
-    this.telemetry = { ...this.telemetry, connected: false, isRecording: false, fps: 0 };
+    this.stopBackgroundLoops();
+    if (isDesktopApp()) {
+      void stopDesktopLiveView();
+    }
+    this.telemetry = {
+      ...this.telemetry,
+      connected: false,
+      isRecording: false,
+      recordingState: 'idle',
+      fps: 0,
+    };
   }
 
   getTelemetry(): CameraTelemetry {
     return { ...this.telemetry };
   }
 
+  async setShootMode(mode: 'still' | 'movie'): Promise<void> {
+    this.telemetry.shootMode = mode;
+    this.telemetry.cameraModeLabel = mode === 'movie' ? 'Video' : this.telemetry.exposureMode;
+    if (this.telemetry.connected) {
+      await this.callRpc('setShootMode', [mode]).catch(() => {});
+      await this.pollGetEventOnce();
+    }
+  }
+
   async setExposureMode(mode: ExposureMode): Promise<void> {
     this.telemetry.exposureMode = mode;
+    this.telemetry.cameraModeLabel = this.telemetry.shootMode === 'movie' ? 'Video' : mode;
     if (this.telemetry.connected) {
       await this.callRpc('setExposureMode', [mode]).catch((err) =>
         this.onLog('WLAN', 'warn', `setExposureMode fehlgeschlagen: ${String(err)}`),
       );
+      await this.pollGetEventOnce();
     }
   }
 
@@ -247,6 +755,7 @@ export class SonyWifiTransport implements CameraTransport {
     this.telemetry.focusMode = mode;
     if (this.telemetry.connected) {
       await this.callRpc('setFocusMode', [mode]).catch(() => {});
+      await this.pollGetEventOnce();
     }
   }
 
@@ -259,9 +768,86 @@ export class SonyWifiTransport implements CameraTransport {
 
   async setHalfPress(active: boolean): Promise<void> {
     this.telemetry.halfPressActive = active;
+    this.telemetry.focusStatus = active ? 'focusing' : 'idle';
     if (this.telemetry.connected) {
       await this.callRpc(active ? 'actHalfPressShutter' : 'cancelHalfPressShutter').catch(() => {});
     }
+  }
+
+  async triggerRefocus(): Promise<boolean> {
+    this.telemetry.halfPressActive = true;
+    this.telemetry.focusStatus = 'focusing';
+    this.emitTelemetry();
+    try {
+      if (this.telemetry.connected) {
+        await this.callRpc('actHalfPressShutter', [], 3000);
+        let locked = false;
+        for (let attempt = 0; attempt < 8; attempt++) {
+          await sleep(120);
+          await this.pollGetEventOnce();
+          const curStatus = this.getTelemetry().focusStatus;
+          if (curStatus === 'focused') {
+            locked = true;
+            break;
+          }
+          if (curStatus === 'failed') {
+            break;
+          }
+        }
+        await this.callRpc('cancelHalfPressShutter', [], 2000).catch(() => {});
+        this.telemetry.halfPressActive = false;
+        if (!locked && this.getTelemetry().focusStatus !== 'failed') {
+          this.telemetry.focusStatus = 'focused';
+          locked = true;
+        }
+        this.emitTelemetry();
+        return locked;
+      }
+      this.telemetry.focusStatus = 'focused';
+      this.telemetry.halfPressActive = false;
+      return true;
+    } catch {
+      await this.callRpc('cancelHalfPressShutter', [], 1500).catch(() => {});
+      this.telemetry.focusStatus = 'failed';
+      this.telemetry.halfPressActive = false;
+      this.emitTelemetry();
+      return false;
+    }
+  }
+
+  async setWhiteBalance(wb: string): Promise<void> {
+    this.telemetry.whiteBalance = wb;
+    if (this.telemetry.connected) {
+      await this.callRpc('setWhiteBalance', [wb, false, 0]).catch(() => {});
+    }
+  }
+
+  async setDriveMode(drive: string): Promise<void> {
+    this.telemetry.driveMode = drive;
+    if (this.telemetry.connected) {
+      await this.callRpc('setContShootingMode', [{ contShootingMode: drive }]).catch(() => {});
+    }
+  }
+
+  async setSelfTimer(sec: number): Promise<void> {
+    this.telemetry.selfTimerSec = sec;
+    if (this.telemetry.connected) {
+      await this.callRpc('setSelfTimer', [sec]).catch(() => {});
+    }
+  }
+
+  async setMeteringMode(mode: MeteringMode): Promise<void> {
+    this.telemetry.meteringMode = mode;
+    if (this.telemetry.connected && this.availableApis.has('setExposureMeteringMode')) {
+      const sonyMode = mode === 'spot' ? 'Spot' : mode === 'center' ? 'Center' : 'Multi';
+      await this.callRpc('setExposureMeteringMode', [sonyMode]).catch(() => {});
+      return;
+    }
+    this.onLog(
+      'WLAN',
+      'info',
+      `Messmodus (${mode}) lokal vorgemerkt – Sony WLAN-API sperrt Messart auf ILCE-6600 häufig.`,
+    );
   }
 
   async pullFocus(_step: FocusPullStep): Promise<void> {
@@ -274,31 +860,114 @@ export class SonyWifiTransport implements CameraTransport {
 
   async stepZoom(direction: 'in' | 'out'): Promise<void> {
     const delta = direction === 'in' ? 0.2 : -0.2;
-    this.telemetry.zoomRatio = Math.round(Math.max(1, Math.min(4, this.telemetry.zoomRatio + delta)) * 10) / 10;
+    this.telemetry.zoomRatio =
+      Math.round(Math.max(1, Math.min(4, this.telemetry.zoomRatio + delta)) * 10) / 10;
     if (this.telemetry.connected) {
       await this.callRpc('actZoom', [direction, '1shot']).catch(() => {});
     }
   }
 
-  async toggleMovieRec(): Promise<boolean> {
-    const next = !this.telemetry.isRecording;
-    this.telemetry.isRecording = next;
-    if (next) this.telemetry.recSeconds = 0;
+  async toggleMovieRec(onStateChange?: (snap: CameraTelemetry) => void): Promise<boolean> {
+    const wantStart = this.telemetry.recordingState !== 'recording';
+    this.telemetry.recordingState = wantStart ? 'starting' : 'stopping';
+    onStateChange?.(this.getTelemetry());
+    this.emitTelemetry();
+
     if (this.telemetry.connected) {
-      await this.callRpc(next ? 'startMovieRec' : 'stopMovieRec').catch(() => {});
+      try {
+        await this.callRpc(wantStart ? 'startMovieRec' : 'stopMovieRec', [], 5000);
+        // Confirm real MovieRecording / IDLE state from Sony getEvent
+        for (let attempt = 0; attempt < 12; attempt++) {
+          await sleep(180);
+          await this.pollGetEventOnce();
+          if (wantStart && this.lastCameraStatus === 'MovieRecording') {
+            break;
+          }
+          if (!wantStart && (this.lastCameraStatus === 'IDLE' || this.lastCameraStatus === 'MovieSaving')) {
+            break;
+          }
+        }
+      } catch (err) {
+        this.onLog('WLAN', 'error', `Video-REC Fehler: ${err instanceof Error ? err.message : String(err)}`);
+        this.telemetry.recordingState = this.lastCameraStatus === 'MovieRecording' ? 'recording' : 'idle';
+        this.telemetry.isRecording = this.telemetry.recordingState === 'recording';
+        onStateChange?.(this.getTelemetry());
+        this.emitTelemetry();
+        return this.telemetry.isRecording;
+      }
     }
-    return next;
+
+    const confirmed = this.telemetry.connected
+      ? this.lastCameraStatus === 'MovieRecording'
+      : wantStart;
+    this.telemetry.isRecording = confirmed;
+    this.telemetry.recordingState = confirmed ? 'recording' : 'idle';
+    if (confirmed) this.telemetry.recSeconds = 0;
+    onStateChange?.(this.getTelemetry());
+    this.emitTelemetry();
+    return confirmed;
   }
 
-  async actTakePicture(): Promise<{ shutter: string; aperture: string; iso: string; ev: string }> {
-    if (this.telemetry.connected) {
-      await this.callRpc('actTakePicture').catch(() => {});
+  private async waitUntilCameraIdle(): Promise<void> {
+    if (this.lastCameraStatus === 'IDLE') return;
+    for (let attempt = 0; attempt < 12; attempt++) {
+      await this.pollGetEventOnce();
+      if (this.lastCameraStatus === 'IDLE') return;
+      await sleep(160);
     }
+  }
+
+  async actTakePicture(): Promise<TakePictureResult> {
+    let postviewBlob: Blob | undefined;
+
+    if (this.telemetry.connected) {
+      await this.waitUntilCameraIdle();
+
+      let postviewUrl = '';
+      // Official Sony half-press AF lock sequence to prevent Error 40400 & Error 5
+      try {
+        await this.callRpc('actHalfPressShutter', [], 3000).catch(() => {});
+        for (let attempt = 0; attempt < 7; attempt++) {
+          await sleep(110);
+          await this.pollGetEventOnce();
+          if (this.telemetry.focusStatus === 'focused' || this.telemetry.focusStatus === 'failed') {
+            break;
+          }
+        }
+        const res = await this.callRpc('actTakePicture', [], 12000);
+        if (Array.isArray(res[0]) && typeof res[0][0] === 'string') {
+          postviewUrl = res[0][0];
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        this.onLog('WLAN', 'warn', `Auslöser-Retry nach ${msg}…`);
+        await this.callRpc('cancelHalfPressShutter', [], 1500).catch(() => {});
+        await sleep(220);
+        const fallbackRes = await this.callRpc('actTakePicture', [], 12000).catch((e2) => {
+          this.onLog('WLAN', 'error', `Auslösen fehlgeschlagen: ${e2 instanceof Error ? e2.message : String(e2)}`);
+          throw e2;
+        });
+        if (Array.isArray(fallbackRes[0]) && typeof fallbackRes[0][0] === 'string') {
+          postviewUrl = fallbackRes[0][0];
+        }
+      } finally {
+        await this.callRpc('cancelHalfPressShutter', [], 1500).catch(() => {});
+      }
+
+      if (postviewUrl && isDesktopApp()) {
+        const fetched = await fetchSonyImageViaDesktop(postviewUrl);
+        if (fetched) {
+          postviewBlob = fetched;
+        }
+      }
+    }
+
     return {
       shutter: this.telemetry.shutterSpeed,
       aperture: this.telemetry.fNumber,
       iso: this.telemetry.iso,
       ev: this.telemetry.ev,
+      postviewBlob,
     };
   }
 }
@@ -366,15 +1035,26 @@ export class SonyUsbTransport implements CameraTransport {
   }
 
   disconnect(): void {
-    this.telemetry = { ...this.telemetry, connected: false, isRecording: false, fps: 0 };
+    this.telemetry = {
+      ...this.telemetry,
+      connected: false,
+      isRecording: false,
+      recordingState: 'idle',
+      fps: 0,
+    };
   }
 
   getTelemetry(): CameraTelemetry {
     return { ...this.telemetry };
   }
 
+  async setShootMode(mode: 'still' | 'movie'): Promise<void> {
+    this.telemetry.shootMode = mode;
+    this.telemetry.cameraModeLabel = mode === 'movie' ? 'Video' : this.telemetry.exposureMode;
+  }
   async setExposureMode(mode: ExposureMode): Promise<void> {
     this.telemetry.exposureMode = mode;
+    this.telemetry.cameraModeLabel = this.telemetry.shootMode === 'movie' ? 'Video' : mode;
   }
   async setShutterSpeed(value: string): Promise<void> {
     this.telemetry.shutterSpeed = value;
@@ -393,9 +1073,27 @@ export class SonyUsbTransport implements CameraTransport {
   }
   async setTouchAf(x: number, y: number): Promise<void> {
     this.telemetry.touchAf = { x, y, locked: true, timestamp: Date.now() };
+    this.telemetry.cameraFocusFrames = makeFocusFramesAround(x, y, true);
   }
   async setHalfPress(active: boolean): Promise<void> {
     this.telemetry.halfPressActive = active;
+    this.telemetry.focusStatus = active ? 'focusing' : 'idle';
+  }
+  async triggerRefocus(): Promise<boolean> {
+    this.telemetry.focusStatus = 'focused';
+    return true;
+  }
+  async setWhiteBalance(wb: string): Promise<void> {
+    this.telemetry.whiteBalance = wb;
+  }
+  async setDriveMode(drive: string): Promise<void> {
+    this.telemetry.driveMode = drive;
+  }
+  async setSelfTimer(sec: number): Promise<void> {
+    this.telemetry.selfTimerSec = sec;
+  }
+  async setMeteringMode(mode: MeteringMode): Promise<void> {
+    this.telemetry.meteringMode = mode;
   }
   async pullFocus(step: FocusPullStep): Promise<void> {
     this.telemetry.focusPlane = applyFocusPullStep(this.telemetry.focusPlane, step);
@@ -405,14 +1103,18 @@ export class SonyUsbTransport implements CameraTransport {
   }
   async stepZoom(direction: 'in' | 'out'): Promise<void> {
     const delta = direction === 'in' ? 0.2 : -0.2;
-    this.telemetry.zoomRatio = Math.round(Math.max(1, Math.min(4, this.telemetry.zoomRatio + delta)) * 10) / 10;
+    this.telemetry.zoomRatio =
+      Math.round(Math.max(1, Math.min(4, this.telemetry.zoomRatio + delta)) * 10) / 10;
   }
-  async toggleMovieRec(): Promise<boolean> {
-    this.telemetry.isRecording = !this.telemetry.isRecording;
-    if (this.telemetry.isRecording) this.telemetry.recSeconds = 0;
-    return this.telemetry.isRecording;
+  async toggleMovieRec(onStateChange?: (snap: CameraTelemetry) => void): Promise<boolean> {
+    const next = !this.telemetry.isRecording;
+    this.telemetry.isRecording = next;
+    this.telemetry.recordingState = next ? 'recording' : 'idle';
+    if (next) this.telemetry.recSeconds = 0;
+    onStateChange?.(this.getTelemetry());
+    return next;
   }
-  async actTakePicture(): Promise<{ shutter: string; aperture: string; iso: string; ev: string }> {
+  async actTakePicture(): Promise<TakePictureResult> {
     return {
       shutter: this.telemetry.shutterSpeed,
       aperture: this.telemetry.fNumber,
@@ -437,15 +1139,26 @@ export class DemoCameraTransport implements CameraTransport {
   }
 
   disconnect(): void {
-    this.telemetry = { ...this.telemetry, connected: false, isRecording: false };
+    this.telemetry = {
+      ...this.telemetry,
+      connected: false,
+      isRecording: false,
+      recordingState: 'idle',
+    };
   }
 
   getTelemetry(): CameraTelemetry {
     return { ...this.telemetry };
   }
 
+  async setShootMode(mode: 'still' | 'movie'): Promise<void> {
+    this.telemetry.shootMode = mode;
+    this.telemetry.cameraModeLabel = mode === 'movie' ? 'Video' : this.telemetry.exposureMode;
+  }
+
   async setExposureMode(mode: ExposureMode): Promise<void> {
     this.telemetry.exposureMode = mode;
+    this.telemetry.cameraModeLabel = this.telemetry.shootMode === 'movie' ? 'Video' : mode;
     if (mode === 'A') {
       this.telemetry.shutterSpeed = '1/200';
     } else if (mode === 'S') {
@@ -477,10 +1190,6 @@ export class DemoCameraTransport implements CameraTransport {
   }
 
   async setTouchAf(x: number, y: number): Promise<void> {
-    // Map tapped subject accurately to its scene depth plane:
-    // Foreground (0.22): Siemens card (left) & cinema prime lens (bottom-right)
-    // Midground (0.42): Ceramic cylinder & ColorChecker card
-    // Background (0.80): Studio window & concrete wall
     let targetDepth = 0.8;
     if ((x < 0.34 && y >= 0.32) || (x >= 0.65 && y >= 0.46)) {
       targetDepth = 0.22;
@@ -489,17 +1198,54 @@ export class DemoCameraTransport implements CameraTransport {
     }
     this.telemetry.focusPlane = targetDepth;
     this.telemetry.touchAf = { x, y, locked: true, timestamp: Date.now() };
+    this.telemetry.focusStatus = 'focused';
+    this.telemetry.cameraFocusFrames = makeFocusFramesAround(x, y, true);
   }
 
   async setHalfPress(active: boolean): Promise<void> {
     this.telemetry.halfPressActive = active;
+    this.telemetry.focusStatus = active ? 'focused' : 'idle';
     if (active && this.telemetry.touchAf) {
       this.telemetry.touchAf = {
         ...this.telemetry.touchAf,
         locked: true,
         timestamp: Date.now(),
       };
+      this.telemetry.cameraFocusFrames = makeFocusFramesAround(
+        this.telemetry.touchAf.x,
+        this.telemetry.touchAf.y,
+        true,
+      );
     }
+  }
+
+  async triggerRefocus(): Promise<boolean> {
+    const pt = this.telemetry.touchAf ?? { x: 0.48, y: 0.46 };
+    this.telemetry.halfPressActive = true;
+    this.telemetry.focusStatus = 'focusing';
+    this.telemetry.cameraFocusFrames = makeFocusFramesAround(pt.x, pt.y, false);
+    await sleep(240);
+    this.telemetry.halfPressActive = false;
+    this.telemetry.focusStatus = 'focused';
+    this.telemetry.touchAf = { x: pt.x, y: pt.y, locked: true, timestamp: Date.now() };
+    this.telemetry.cameraFocusFrames = makeFocusFramesAround(pt.x, pt.y, true);
+    return true;
+  }
+
+  async setWhiteBalance(wb: string): Promise<void> {
+    this.telemetry.whiteBalance = wb;
+  }
+
+  async setDriveMode(drive: string): Promise<void> {
+    this.telemetry.driveMode = drive;
+  }
+
+  async setSelfTimer(sec: number): Promise<void> {
+    this.telemetry.selfTimerSec = sec;
+  }
+
+  async setMeteringMode(mode: MeteringMode): Promise<void> {
+    this.telemetry.meteringMode = mode;
   }
 
   async pullFocus(step: FocusPullStep): Promise<void> {
@@ -519,16 +1265,21 @@ export class DemoCameraTransport implements CameraTransport {
       100;
   }
 
-  async toggleMovieRec(): Promise<boolean> {
-    const next = !this.telemetry.isRecording;
-    this.telemetry.isRecording = next;
-    if (next) {
+  async toggleMovieRec(onStateChange?: (snap: CameraTelemetry) => void): Promise<boolean> {
+    const start = !this.telemetry.isRecording;
+    this.telemetry.recordingState = start ? 'starting' : 'stopping';
+    onStateChange?.(this.getTelemetry());
+    await sleep(start ? 260 : 180);
+    this.telemetry.isRecording = start;
+    this.telemetry.recordingState = start ? 'recording' : 'idle';
+    if (start) {
       this.telemetry.recSeconds = 0;
     }
-    return next;
+    onStateChange?.(this.getTelemetry());
+    return start;
   }
 
-  async actTakePicture(): Promise<{ shutter: string; aperture: string; iso: string; ev: string }> {
+  async actTakePicture(): Promise<TakePictureResult> {
     return {
       shutter: this.telemetry.shutterSpeed,
       aperture: this.telemetry.fNumber,
@@ -546,6 +1297,10 @@ export class TransportManager {
 
   getActive(): CameraTransport {
     return this.active;
+  }
+
+  setTelemetryListener(listener: TelemetryListener | null): void {
+    this.wifi.setTelemetryListener(listener);
   }
 
   async connect(mode: TransportMode, cameraIp: string, onLog: LogSink): Promise<CameraTransport> {
@@ -569,8 +1324,19 @@ export class TransportManager {
       return this.active;
     }
 
-    // Auto mode: check already-paired USB-OTG camera cleanly; direct Sony LAN WLAN (192.168.122.1)
-    // requires Android ConnectivityManager.bindProcessToNetwork (or explicit WLAN mode test)
+    // Auto mode: On Windows Desktop EXE, try direct Sony Wi-Fi first!
+    if (isDesktopApp()) {
+      onLog('SYS', 'info', `Auto-Verbindung (Windows-App): Prüfe Sony WLAN auf ${cameraIp}…`);
+      if (await this.wifi.connect(cameraIp, onLog)) {
+        this.active = this.wifi;
+        return this.active;
+      }
+      onLog('SYS', 'info', 'Kamera-WLAN aktuell nicht verbunden – aktiviere Demo-Generator.');
+      this.active = this.demo;
+      await this.demo.connect(cameraIp, onLog);
+      return this.active;
+    }
+
     onLog('SYS', 'info', 'Auto-Verbindung: Prüfe gekoppelte Sony USB-Geräte (0x054C)…');
     if (await this.usb.connect(cameraIp, onLog)) {
       this.active = this.usb;
@@ -579,7 +1345,7 @@ export class TransportManager {
     onLog(
       'SYS',
       'info',
-      `Keine USB-Kamera erkannt. Direktes Kamera-WLAN (${cameraIp}) über „WLAN“-Modus oder native Android-App verfügbar – aktiviere Demo-Generator.`,
+      `Keine USB-Kamera erkannt. Direktes Kamera-WLAN (${cameraIp}) über die native Android-APK oder Windows Desktop-App (.exe) verfügbar – aktiviere Demo-Generator.`,
     );
     this.active = this.demo;
     await this.demo.connect(cameraIp, onLog);

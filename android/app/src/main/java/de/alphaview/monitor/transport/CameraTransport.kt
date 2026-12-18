@@ -6,6 +6,7 @@ import de.alphaview.monitor.model.ExposureMode
 import de.alphaview.monitor.model.FocusMode
 import de.alphaview.monitor.model.LiveViewFrame
 import de.alphaview.monitor.model.LogTag
+import de.alphaview.monitor.model.MeteringMode
 import de.alphaview.monitor.model.ShootMode
 import de.alphaview.monitor.model.TransportMode
 import kotlinx.coroutines.flow.Flow
@@ -29,6 +30,11 @@ interface CameraTransport {
     suspend fun setFocusMode(mode: FocusMode)
     suspend fun setTouchAf(normX: Float, normY: Float)
     suspend fun setHalfPress(active: Boolean)
+    suspend fun triggerRefocus(): Boolean = false
+    suspend fun setWhiteBalance(mode: String) {}
+    suspend fun setDriveMode(mode: String) {}
+    suspend fun setSelfTimer(seconds: Int) {}
+    suspend fun setMeteringMode(mode: MeteringMode): Boolean = false
     suspend fun zoomStep(directionIn: Boolean)
     suspend fun pullFocus(step: Int)
     suspend fun toggleMovieRec()

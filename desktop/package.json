@@ -1,0 +1,55 @@
+{
+  "name": "alphaview-desktop",
+  "version": "1.2.0",
+  "description": "AlphaView – Sony Alpha 6600 (ILCE-6600) Kamera-Monitor für Windows & Microsoft Surface Pro 12",
+  "main": "main.cjs",
+  "private": true,
+  "author": "AlphaView",
+  "scripts": {
+    "start": "electron .",
+    "dist:win:arm64": "electron-builder --win portable --arm64",
+    "dist:win:x64": "electron-builder --win portable --x64",
+    "dist:win:all": "electron-builder --win portable --arm64 --x64"
+  },
+  "devDependencies": {
+    "electron": "^35.2.0",
+    "electron-builder": "^26.0.12"
+  },
+  "build": {
+    "appId": "de.alphaview.monitor.desktop",
+    "productName": "AlphaView",
+    "directories": {
+      "output": "release"
+    },
+    "files": [
+      "main.cjs",
+      "preload.cjs",
+      "sonyBridge.cjs",
+      "sonyStreamParser.cjs",
+      "bridgeSecurity.cjs",
+      "assets/**/*"
+    ],
+    "extraResources": [
+      {
+        "from": "renderer-dist",
+        "to": "renderer-dist"
+      }
+    ],
+    "asar": true,
+    "win": {
+      "icon": "assets/icon.png",
+      "target": [
+        {
+          "target": "portable",
+          "arch": [
+            "arm64",
+            "x64"
+          ]
+        }
+      ]
+    },
+    "portable": {
+      "artifactName": "AlphaView-Windows-${arch}.exe"
+    }
+  }
+}

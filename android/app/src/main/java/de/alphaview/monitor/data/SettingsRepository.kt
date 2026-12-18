@@ -41,6 +41,8 @@ class SettingsRepository(private val context: Context) {
         val MIRROR = booleanPreferencesKey("mirror")
         val LOUPE = booleanPreferencesKey("loupe")
         val LOUPE_ZOOM = floatPreferencesKey("loupe_zoom")
+        val SHOW_AF_FRAMES = booleanPreferencesKey("show_af_frames")
+        val RECORD_PROXY_VIDEO = booleanPreferencesKey("record_proxy_video")
         val POSTVIEW_QUALITY = stringPreferencesKey("postview_quality")
         val OV_REELS = booleanPreferencesKey("ov_reels")
         val OV_PHI = booleanPreferencesKey("ov_phi")
@@ -80,6 +82,8 @@ class SettingsRepository(private val context: Context) {
             mirrorEnabled = p[Keys.MIRROR] ?: false,
             loupeEnabled = p[Keys.LOUPE] ?: false,
             loupeZoom = (p[Keys.LOUPE_ZOOM] ?: 2.0f).coerceIn(1.0f, 4.0f),
+            showCameraFocusFrames = p[Keys.SHOW_AF_FRAMES] ?: true,
+            recordProxyVideo = p[Keys.RECORD_PROXY_VIDEO] ?: true,
             postviewQuality = p[Keys.POSTVIEW_QUALITY]?.let { runCatching { PostviewTransferQuality.valueOf(it) }.getOrNull() }
                 ?: PostviewTransferQuality.FAST_2M,
             overlays = OverlaySettings(
@@ -119,6 +123,8 @@ class SettingsRepository(private val context: Context) {
             p[Keys.MIRROR] = next.mirrorEnabled
             p[Keys.LOUPE] = next.loupeEnabled
             p[Keys.LOUPE_ZOOM] = next.loupeZoom.coerceIn(1.0f, 4.0f)
+            p[Keys.SHOW_AF_FRAMES] = next.showCameraFocusFrames
+            p[Keys.RECORD_PROXY_VIDEO] = next.recordProxyVideo
             p[Keys.POSTVIEW_QUALITY] = next.postviewQuality.name
             p[Keys.OV_REELS] = next.overlays.reels916
             p[Keys.OV_PHI] = next.overlays.goldenRatio

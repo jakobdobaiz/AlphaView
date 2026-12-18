@@ -11,7 +11,7 @@ interface FocusPanelProps {
   onClose: () => void;
 }
 
-const FOCUS_MODES: FocusMode[] = ['AF-S', 'AF-C', 'MF'];
+const FOCUS_MODES: FocusMode[] = ['AF-S', 'AF-C', 'DMF', 'MF'];
 const PULL_STEPS: FocusPullStep[] = [-7, -3, -1, 1, 3, 7];
 
 export function FocusPanel({

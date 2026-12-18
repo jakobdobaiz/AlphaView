@@ -211,14 +211,82 @@ class DemoCameraTransport(
             normX in 0.34f..0.76f && normY in 0.24f..0.78f -> 0.42f
             else -> 0.80f
         }
+        val boxHalf = 0.055f
+        val frame = de.alphaview.monitor.model.CameraFocusFrame(
+            left = (normX - boxHalf).coerceIn(0f, 1f),
+            top = (normY - boxHalf * 1.4f).coerceIn(0f, 1f),
+            right = (normX + boxHalf).coerceIn(0f, 1f),
+            bottom = (normY + boxHalf * 1.4f).coerceIn(0f, 1f),
+            category = de.alphaview.monitor.model.FocusFrameCategory.PHASE_AF,
+            status = de.alphaview.monitor.model.FocusFrameState.FOCUSED,
+        )
         _state.value = _state.value.copy(
             focusPlane = targetDepth,
+            focusStatus = de.alphaview.monitor.model.FocusLockStatus.FOCUSED,
+            cameraFocusFrames = listOf(frame),
             touchAf = TouchAfPoint(normX, normY, locked = true),
         )
     }
 
     override suspend fun setHalfPress(active: Boolean) {
-        _state.value = _state.value.copy(halfPressActive = active)
+        _state.value = _state.value.copy(
+            halfPressActive = active,
+            focusStatus = if (active) de.alphaview.monitor.model.FocusLockStatus.FOCUSED else de.alphaview.monitor.model.FocusLockStatus.IDLE,
+        )
+    }
+
+    override suspend fun triggerRefocus(): Boolean {
+        val cx = _state.value.touchAf?.x ?: 0.45f
+        val cy = _state.value.touchAf?.y ?: 0.46f
+        val boxHalf = 0.058f
+        _state.value = _state.value.copy(
+            halfPressActive = true,
+            focusStatus = de.alphaview.monitor.model.FocusLockStatus.FOCUSING,
+            cameraFocusFrames = listOf(
+                de.alphaview.monitor.model.CameraFocusFrame(
+                    left = (cx - boxHalf).coerceIn(0f, 1f),
+                    top = (cy - boxHalf * 1.4f).coerceIn(0f, 1f),
+                    right = (cx + boxHalf).coerceIn(0f, 1f),
+                    bottom = (cy + boxHalf * 1.4f).coerceIn(0f, 1f),
+                    category = de.alphaview.monitor.model.FocusFrameCategory.PHASE_AF,
+                    status = de.alphaview.monitor.model.FocusFrameState.MAIN,
+                )
+            ),
+        )
+        delay(260L)
+        _state.value = _state.value.copy(
+            halfPressActive = false,
+            focusStatus = de.alphaview.monitor.model.FocusLockStatus.FOCUSED,
+            cameraFocusFrames = listOf(
+                de.alphaview.monitor.model.CameraFocusFrame(
+                    left = (cx - boxHalf).coerceIn(0f, 1f),
+                    top = (cy - boxHalf * 1.4f).coerceIn(0f, 1f),
+                    right = (cx + boxHalf).coerceIn(0f, 1f),
+                    bottom = (cy + boxHalf * 1.4f).coerceIn(0f, 1f),
+                    category = de.alphaview.monitor.model.FocusFrameCategory.PHASE_AF,
+                    status = de.alphaview.monitor.model.FocusFrameState.FOCUSED,
+                )
+            ),
+            touchAf = TouchAfPoint(cx, cy, locked = true),
+        )
+        return true
+    }
+
+    override suspend fun setWhiteBalance(mode: String) {
+        _state.value = _state.value.copy(whiteBalance = mode)
+    }
+
+    override suspend fun setDriveMode(mode: String) {
+        _state.value = _state.value.copy(driveMode = mode)
+    }
+
+    override suspend fun setSelfTimer(seconds: Int) {
+        _state.value = _state.value.copy(selfTimerSec = seconds)
+    }
+
+    override suspend fun setMeteringMode(mode: de.alphaview.monitor.model.MeteringMode): Boolean {
+        _state.value = _state.value.copy(meteringMode = mode, meteringSupported = true)
+        return true
     }
 
     override suspend fun zoomStep(directionIn: Boolean) {
@@ -232,16 +300,37 @@ class DemoCameraTransport(
     }
 
     override suspend fun toggleMovieRec() {
-        val next = !_state.value.isRecording
-        _state.value = _state.value.copy(isRecording = next, recSeconds = 0)
+        val next = _state.value.recordingState == de.alphaview.monitor.model.RecordingState.IDLE
         recTimerJob?.cancel()
         if (next) {
+            _state.value = _state.value.copy(
+                recordingState = de.alphaview.monitor.model.RecordingState.STARTING,
+                recSeconds = 0,
+            )
+            delay(280L)
+            _state.value = _state.value.copy(
+                isRecording = true,
+                recordingState = de.alphaview.monitor.model.RecordingState.RECORDING,
+                cameraStatusRaw = "MovieRecording",
+                recSeconds = 0,
+            )
             recTimerJob = scope.launch {
                 while (isActive && _state.value.isRecording) {
                     delay(1000L)
                     _state.value = _state.value.copy(recSeconds = _state.value.recSeconds + 1)
                 }
             }
+        } else {
+            _state.value = _state.value.copy(
+                recordingState = de.alphaview.monitor.model.RecordingState.STOPPING,
+            )
+            delay(200L)
+            _state.value = _state.value.copy(
+                isRecording = false,
+                recordingState = de.alphaview.monitor.model.RecordingState.IDLE,
+                cameraStatusRaw = "IDLE",
+                recSeconds = 0,
+            )
         }
     }
 

@@ -1,6 +1,8 @@
 package de.alphaview.monitor.ui
 
 import android.graphics.BitmapFactory
+import android.widget.MediaController
+import android.widget.VideoView
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
@@ -19,6 +21,7 @@ import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
@@ -54,8 +57,10 @@ import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.SelectAll
 import androidx.compose.material.icons.rounded.Share
+import androidx.compose.material.icons.rounded.Videocam
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
@@ -96,7 +101,9 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
 import de.alphaview.monitor.model.CachedPhoto
+import de.alphaview.monitor.model.CachedVideoClip
 import de.alphaview.monitor.model.GalleryViewMode
 import de.alphaview.monitor.ui.theme.SignalRecRed
 import de.alphaview.monitor.ui.theme.TelemetryTextStyle
@@ -390,6 +397,7 @@ private fun CachedPhotoImage(
 @Composable
 fun GalleryBrowserSheet(
     photos: List<CachedPhoto>,
+    videos: List<CachedVideoClip>,
     viewMode: GalleryViewMode,
     onChangeViewMode: (GalleryViewMode) -> Unit,
     onSaveHq: (CachedPhoto) -> Unit,
@@ -397,12 +405,17 @@ fun GalleryBrowserSheet(
     onShareMultiple: (List<CachedPhoto>) -> Unit,
     onDeletePhoto: (String) -> Unit,
     onDeleteMultiple: (Set<String>) -> Unit,
+    onSaveVideo: (CachedVideoClip) -> Unit,
+    onShareVideo: (CachedVideoClip) -> Unit,
+    onDeleteVideo: (String) -> Unit,
     onClose: () -> Unit,
 ) {
     val haptic = LocalHapticFeedback.current
+    var mediaTab by remember { mutableStateOf(0) } // 0 = Fotos, 1 = Videos (720p Social-Media-Proxy)
+    var playingVideo by remember { mutableStateOf<CachedVideoClip?>(null) }
     var selectedId by remember(photos) { mutableStateOf(photos.firstOrNull()?.id) }
     var multiSelectedIds by remember { mutableStateOf<Set<String>>(emptySet()) }
-    val selectionMode = multiSelectedIds.isNotEmpty()
+    val selectionMode = mediaTab == 0 && multiSelectedIds.isNotEmpty()
     val activePhoto = photos.firstOrNull { it.id == selectedId } ?: photos.firstOrNull()
 
     // Bereinige gelöschte IDs aus Auswahl
@@ -411,12 +424,12 @@ fun GalleryBrowserSheet(
         multiSelectedIds = multiSelectedIds.intersect(validIds)
     }
 
-    // Zurück-Button beendet zuerst die Mehrfachauswahl, danach die Galerie
+    // Zurück-Button beendet zuerst Videoplayer / Mehrfachauswahl, danach die Galerie
     BackHandler(enabled = true) {
-        if (selectionMode) {
-            multiSelectedIds = emptySet()
-        } else {
-            onClose()
+        when {
+            playingVideo != null -> playingVideo = null
+            selectionMode -> multiSelectedIds = emptySet()
+            else -> onClose()
         }
     }
 
@@ -506,10 +519,18 @@ fun GalleryBrowserSheet(
                         ) {
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
-                                    text = when (photos.size) {
-                                        0 -> "Galerie"
-                                        1 -> "Galerie (1 Foto)"
-                                        else -> "Galerie (${photos.size} Fotos)"
+                                    text = if (mediaTab == 0) {
+                                        when (photos.size) {
+                                            0 -> "Galerie"
+                                            1 -> "Galerie (1 Foto)"
+                                            else -> "Galerie (${photos.size} Fotos)"
+                                        }
+                                    } else {
+                                        when (videos.size) {
+                                            0 -> "Videos (720p)"
+                                            1 -> "Videos (1 Clip)"
+                                            else -> "Videos (${videos.size} Clips)"
+                                        }
                                     },
                                     fontWeight = FontWeight.Bold,
                                     fontSize = 17.sp,
@@ -517,14 +538,18 @@ fun GalleryBrowserSheet(
                                     overflow = TextOverflow.Ellipsis,
                                 )
                                 Text(
-                                    text = "Lange drücken für Mehrfachauswahl",
+                                    text = if (mediaTab == 0) {
+                                        "Lange drücken für Mehrfachauswahl"
+                                    } else {
+                                        "Schlanke 720p MP4-Clips direkt für Social Media"
+                                    },
                                     fontSize = 11.sp,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
                                 )
                             }
-                            if (photos.isNotEmpty()) {
+                            if (mediaTab == 0 && photos.isNotEmpty()) {
                                 OutlinedButton(
                                     onClick = { multiSelectedIds = setOf(photos.first().id) },
                                     modifier = Modifier.heightIn(min = 42.dp),
@@ -548,7 +573,183 @@ fun GalleryBrowserSheet(
                     }
                 }
 
-                // Segmented View Switcher
+                // Fotos / Videos Umschalter
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(MaterialTheme.colorScheme.surface)
+                        .border(1.dp, MaterialTheme.colorScheme.outline, RoundedCornerShape(12.dp))
+                        .padding(4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    listOf("Fotos (${photos.size})", "Videos (${videos.size})").forEachIndexed { idx, label ->
+                        val active = mediaTab == idx
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(36.dp)
+                                .clip(RoundedCornerShape(9.dp))
+                                .background(if (active) MaterialTheme.colorScheme.primary else Color.Transparent)
+                                .clickable {
+                                    mediaTab = idx
+                                    if (idx != 0) multiSelectedIds = emptySet()
+                                },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = label,
+                                fontSize = 12.sp,
+                                fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
+                                color = if (active) Color.White else MaterialTheme.colorScheme.onSurface,
+                                maxLines = 1,
+                                softWrap = false,
+                            )
+                        }
+                    }
+                }
+
+                if (mediaTab == 1) {
+                    if (videos.isEmpty()) {
+                        Box(modifier = Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
+                            Column(
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                                modifier = Modifier.padding(20.dp),
+                            ) {
+                                Icon(
+                                    Icons.Rounded.Videocam,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(32.dp),
+                                )
+                                Text(
+                                    text = "Noch keine Video-Clips vorhanden.",
+                                    fontWeight = FontWeight.SemiBold,
+                                    fontSize = 14.sp,
+                                )
+                                Text(
+                                    text = "Sobald du eine Videoaufnahme startest, speichert AlphaView automatisch eine schnelle 720p-MP4-Vorschau für Social Media (Original liegt in voller Qualität auf der SD-Karte).",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                        }
+                    } else {
+                        LazyColumn(
+                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            items(videos, key = { it.id }) { clip ->
+                                val mins = clip.durationSec / 60
+                                val secs = clip.durationSec % 60
+                                val durText = "%02d:%02d".format(mins, secs)
+                                val sizeMb = clip.sizeBytes / (1024f * 1024f)
+                                Surface(
+                                    shape = RoundedCornerShape(14.dp),
+                                    color = MaterialTheme.colorScheme.surface,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .border(1.dp, MaterialTheme.colorScheme.outline, RoundedCornerShape(14.dp)),
+                                ) {
+                                    Column(
+                                        modifier = Modifier.padding(10.dp),
+                                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                                    ) {
+                                        Box(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .aspectRatio(16f / 9f)
+                                                .clip(RoundedCornerShape(10.dp))
+                                                .background(Color(0xFF101412))
+                                                .clickable { playingVideo = clip },
+                                            contentAlignment = Alignment.Center,
+                                        ) {
+                                            if (clip.thumbFile.exists()) {
+                                                CachedPhotoImage(
+                                                    file = clip.thumbFile,
+                                                    contentDescription = clip.filename,
+                                                    contentScale = ContentScale.Crop,
+                                                    modifier = Modifier.fillMaxSize(),
+                                                )
+                                            }
+                                            Box(
+                                                modifier = Modifier
+                                                    .size(52.dp)
+                                                    .clip(CircleShape)
+                                                    .background(Color.Black.copy(alpha = 0.62f))
+                                                    .border(1.5.dp, Color.White.copy(alpha = 0.85f), CircleShape),
+                                                contentAlignment = Alignment.Center,
+                                            ) {
+                                                Icon(
+                                                    Icons.Rounded.PlayArrow,
+                                                    contentDescription = "Video abspielen",
+                                                    tint = Color.White,
+                                                    modifier = Modifier.size(30.dp),
+                                                )
+                                            }
+                                            Row(
+                                                modifier = Modifier
+                                                    .align(Alignment.BottomEnd)
+                                                    .padding(8.dp)
+                                                    .clip(RoundedCornerShape(8.dp))
+                                                    .background(Color.Black.copy(alpha = 0.72f))
+                                                    .padding(horizontal = 7.dp, vertical = 3.dp),
+                                                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                            ) {
+                                                Text("720p MP4", color = Color(0xFF8BE2A8), fontSize = 10.sp, fontWeight = FontWeight.Bold)
+                                                Text("$durText · ${"%.1f".format(sizeMb)} MB", style = TelemetryTextStyle, color = Color.White, fontSize = 10.sp)
+                                            }
+                                        }
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                        ) {
+                                            Button(
+                                                onClick = { onSaveVideo(clip) },
+                                                shape = RoundedCornerShape(11.dp),
+                                                modifier = Modifier.weight(1f).heightIn(min = 42.dp),
+                                                contentPadding = PaddingValues(horizontal = 10.dp),
+                                            ) {
+                                                Icon(Icons.Rounded.Download, contentDescription = null, modifier = Modifier.size(16.dp))
+                                                Spacer(Modifier.width(5.dp))
+                                                Text(
+                                                    if (clip.savedToMediaStore) "Gespeichert" else "Speichern",
+                                                    fontSize = 12.sp,
+                                                    maxLines = 1,
+                                                    softWrap = false,
+                                                )
+                                            }
+                                            OutlinedButton(
+                                                onClick = { onShareVideo(clip) },
+                                                shape = RoundedCornerShape(11.dp),
+                                                modifier = Modifier.weight(1f).heightIn(min = 42.dp),
+                                                contentPadding = PaddingValues(horizontal = 10.dp),
+                                            ) {
+                                                Icon(Icons.Rounded.Share, contentDescription = null, modifier = Modifier.size(16.dp))
+                                                Spacer(Modifier.width(5.dp))
+                                                Text("Teilen", fontSize = 12.sp, maxLines = 1, softWrap = false)
+                                            }
+                                            OutlinedButton(
+                                                onClick = { onDeleteVideo(clip.id) },
+                                                shape = RoundedCornerShape(11.dp),
+                                                modifier = Modifier.heightIn(min = 42.dp),
+                                                contentPadding = PaddingValues(horizontal = 10.dp),
+                                            ) {
+                                                Icon(Icons.Rounded.Delete, contentDescription = "Video löschen", modifier = Modifier.size(16.dp))
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    return@Column
+                }
+
+                // Segmented View Switcher (Fotos)
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -1016,6 +1217,100 @@ fun GalleryBrowserSheet(
                             contentPadding = PaddingValues(horizontal = 12.dp),
                         ) {
                             Icon(Icons.Rounded.Delete, contentDescription = "Löschen", modifier = Modifier.size(18.dp))
+                        }
+                    }
+                }
+            }
+
+            // Inline 720p MP4-Videoplayer (Social-Media-Vorschau abspielen, speichern, teilen)
+            playingVideo?.let { clip ->
+                val mins = clip.durationSec / 60
+                val secs = clip.durationSec % 60
+                val durText = "%02d:%02d".format(mins, secs)
+                val sizeMb = clip.sizeBytes / (1024f * 1024f)
+                Surface(
+                    modifier = Modifier.fillMaxSize(),
+                    color = Color(0xFF0A0D0C),
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = clip.filename,
+                                    color = Color.White,
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 14.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                Text(
+                                    text = "720p Social-Media-Clip · $durText · ${"%.1f".format(sizeMb)} MB",
+                                    style = TelemetryTextStyle,
+                                    color = Color(0xFF8BE2A8),
+                                    fontSize = 11.sp,
+                                    maxLines = 1,
+                                )
+                            }
+                            IconButton(onClick = { playingVideo = null }) {
+                                Icon(Icons.Rounded.Close, contentDescription = "Player schließen", tint = Color.White)
+                            }
+                        }
+
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(Color.Black),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            AndroidView(
+                                factory = { ctx ->
+                                    VideoView(ctx).apply {
+                                        val controller = MediaController(ctx)
+                                        controller.setAnchorView(this)
+                                        setMediaController(controller)
+                                        setVideoPath(clip.mp4File.absolutePath)
+                                        setOnPreparedListener { mp ->
+                                            mp.isLooping = true
+                                            start()
+                                        }
+                                    }
+                                },
+                                modifier = Modifier.fillMaxSize(),
+                            )
+                        }
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Button(
+                                onClick = { onSaveVideo(clip) },
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier.weight(1f).heightIn(min = 48.dp),
+                            ) {
+                                Icon(Icons.Rounded.Download, contentDescription = null, modifier = Modifier.size(17.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text(if (clip.savedToMediaStore) "Gespeichert" else "In Filme speichern", maxLines = 1)
+                            }
+                            OutlinedButton(
+                                onClick = { onShareVideo(clip) },
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier.heightIn(min = 48.dp),
+                                contentPadding = PaddingValues(horizontal = 14.dp),
+                            ) {
+                                Icon(Icons.Rounded.Share, contentDescription = "Teilen", tint = Color.White, modifier = Modifier.size(18.dp))
+                            }
                         }
                     }
                 }

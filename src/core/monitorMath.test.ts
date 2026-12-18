@@ -12,6 +12,9 @@ import {
   formatFileSize,
   formatRecTimer,
   isExposureParamAutoControlled,
+  mapSonyCameraStatusToRecordingState,
+  mirrorFocusFrame,
+  parseSonyFrameInfoPayload,
   parseSonyLiveViewPacket,
   screenToNormalizedCameraPoint,
   stepCandidateByOffset,
@@ -222,4 +225,63 @@ test('computeGoldenSpiralGeometry generates continuous spiral and applies flip, 
     many = computeLruPhotoBuffer(many, { id: `shot_${i}` }).items;
   }
   assert.equal(many.length, 40);
+});
+
+test('parseSonyFrameInfoPayload decodes 0x02 AF/Face rectangles and mirrors X coordinates accurately', () => {
+  // 2 frames x 16 bytes:
+  // Frame 0: Phase AF Focused at [2500..4500, 3000..5000] -> [0.25..0.45, 0.30..0.50]
+  // Frame 1: Face Main at [6000..8000, 1000..4000] -> [0.60..0.80, 0.10..0.40]
+  const buf = new Uint8Array(32);
+  const putU16 = (off: number, val: number) => {
+    buf[off] = (val >> 8) & 0xff;
+    buf[off + 1] = val & 0xff;
+  };
+  putU16(0, 2500);
+  putU16(2, 3000);
+  putU16(4, 4500);
+  putU16(6, 5000);
+  buf[8] = 0x02; // phase_af
+  buf[9] = 0x03; // focused
+
+  putU16(16, 6000);
+  putU16(18, 1000);
+  putU16(20, 8000);
+  putU16(22, 4000);
+  buf[24] = 0x04; // face
+  buf[25] = 0x02; // main
+
+  const parsed = parseSonyFrameInfoPayload(buf, 2, 16);
+  assert.equal(parsed.length, 2);
+  assert.deepEqual(parsed[0], {
+    left: 0.25,
+    top: 0.3,
+    right: 0.45,
+    bottom: 0.5,
+    category: 'phase_af',
+    status: 'focused',
+  });
+  assert.deepEqual(parsed[1], {
+    left: 0.6,
+    top: 0.1,
+    right: 0.8,
+    bottom: 0.4,
+    category: 'face',
+    status: 'main',
+  });
+
+  const mirrored = mirrorFocusFrame(parsed[0], true);
+  assert.equal(mirrored.left, 0.55);
+  assert.equal(mirrored.right, 0.75);
+  assert.equal(mirrored.top, 0.3);
+  assert.equal(mirrored.bottom, 0.5);
+});
+
+test('mapSonyCameraStatusToRecordingState prevents transient MovieWaitRecStart timer resets', () => {
+  assert.equal(mapSonyCameraStatusToRecordingState('MovieWaitRecStart', 'idle'), 'starting');
+  assert.equal(mapSonyCameraStatusToRecordingState('MovieRecording', 'starting'), 'recording');
+  // Transient wait state while already recording must NOT drop back to idle
+  assert.equal(mapSonyCameraStatusToRecordingState('MovieWaitRecStart', 'recording'), 'recording');
+  assert.equal(mapSonyCameraStatusToRecordingState('MovieWaitRecStop', 'recording'), 'stopping');
+  assert.equal(mapSonyCameraStatusToRecordingState('MovieSaving', 'stopping'), 'stopping');
+  assert.equal(mapSonyCameraStatusToRecordingState('IDLE', 'stopping'), 'idle');
 });

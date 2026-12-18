@@ -5,6 +5,7 @@ import {
   Eye,
   EyeOff,
   FolderArchive,
+  Laptop,
   Pencil,
   Radio,
   RefreshCw,
@@ -12,6 +13,12 @@ import {
   Wifi,
   X,
 } from 'lucide-react';
+import {
+  connectDesktopWifi,
+  fetchDesktopWifiStatus,
+  getDesktopRuntime,
+  type DesktopWifiStatus,
+} from '../core/desktopBridge';
 import { evaluateBrowserTransportConstraints } from '../core/wifiQr';
 import type { AlphaViewSettings, CameraTelemetry, TransportMode } from '../core/types';
 
@@ -49,11 +56,28 @@ export function QuickConnectSheet({
   const [ssidDraft, setSsidDraft] = useState(settings.wifiSsid);
   const [passwordDraft, setPasswordDraft] = useState(settings.wifiPassword);
   const [ipDraft, setIpDraft] = useState(settings.cameraIp);
+  const [winWifiStatus, setWinWifiStatus] = useState<DesktopWifiStatus | null>(null);
+  const [winWifiNotice, setWinWifiNotice] = useState<string | null>(null);
+
+  const desktopRuntime = getDesktopRuntime();
+  const isDesktop = desktopRuntime !== null;
 
   const constraints = evaluateBrowserTransportConstraints(
     typeof window !== 'undefined' ? window.location.protocol : 'http:',
     typeof navigator !== 'undefined' && 'usb' in navigator,
+    isDesktop,
   );
+
+  useEffect(() => {
+    if (!isDesktop) return;
+    let active = true;
+    void fetchDesktopWifiStatus().then((st) => {
+      if (active) setWinWifiStatus(st);
+    });
+    return () => {
+      active = false;
+    };
+  }, [isDesktop]);
 
   // Optional gentle auto-retry every 3s while user switches Pixel 7a to camera Wi-Fi
   useEffect(() => {
@@ -92,6 +116,24 @@ export function QuickConnectSheet({
 
   const handleOneTapWifi = async () => {
     onUpdateSettings({ transportMode: 'wifi' });
+    setWinWifiNotice(null);
+
+    // On Windows Desktop (Surface Pro 12 / PC), automatically associate with camera Wi-Fi first if needed
+    if (isDesktop && desktopRuntime?.platform === 'win32') {
+      const current = await fetchDesktopWifiStatus();
+      setWinWifiStatus(current);
+      if (current?.connectedSsid !== settings.wifiSsid) {
+        setWinWifiNotice(`Verbinde Windows-WLAN mit ${settings.wifiSsid}…`);
+        const res = await connectDesktopWifi(settings.wifiSsid, settings.wifiPassword);
+        setWinWifiNotice(res.message);
+        if (res.ok) {
+          // Give Windows WLAN adapter ~2.5s to obtain 192.168.122.x lease before probing camera
+          await new Promise((r) => window.setTimeout(r, 2500));
+          setWinWifiStatus(await fetchDesktopWifiStatus());
+        }
+      }
+    }
+
     const ok = await onConnectWifi(settings.cameraIp);
     if (ok) {
       onClose();
@@ -390,7 +432,7 @@ export function QuickConnectSheet({
             </div>
           </section>
 
-          {/* Honest Browser vs Native Android APK Connection Info */}
+          {/* Platform-aware Native Connection Info (Windows Desktop Surface Pro 12 vs Android Pixel 7a) */}
           <section
             className="rounded-xl border p-3.5 space-y-2.5"
             style={{
@@ -398,28 +440,51 @@ export function QuickConnectSheet({
               borderColor: 'var(--av-accent)',
             }}
           >
-            <div className="text-xs font-bold" style={{ color: 'var(--av-text)' }}>
-              Schnellverbindung auf dem Google Pixel 7a
+            <div className="flex items-center gap-2 text-xs font-bold" style={{ color: 'var(--av-text)' }}>
+              <Laptop className="w-4 h-4 shrink-0" style={{ color: 'var(--av-accent)' }} aria-hidden="true" />
+              <span>
+                {isDesktop
+                  ? `Windows Desktop-App aktiv (${desktopRuntime?.arch?.toUpperCase() || 'WIN'})`
+                  : 'Native Apps für Pixel 7a (APK) & Surface Pro 12 (Windows EXE)'}
+              </span>
             </div>
             <p className="text-xs leading-relaxed" style={{ color: 'var(--av-text-muted)' }}>
               {constraints.summary}
             </p>
-            <p className="text-xs leading-relaxed" style={{ color: 'var(--av-text-muted)' }}>
-              In der nativen Android-APK verbindet sich AlphaView per{' '}
-              <code className="font-telemetry">WifiNetworkSpecifier</code> automatisch mit{' '}
-              <strong style={{ color: 'var(--av-text)' }}>{settings.wifiSsid}</strong> und bindet
-              das Kamera-WLAN ohne Mobilfunk-Abbruch direkt an die App.
-            </p>
+            {isDesktop && winWifiStatus?.supported && (
+              <p className="text-xs leading-relaxed font-medium" style={{ color: 'var(--av-text)' }}>
+                Aktuelles Windows-WLAN:{' '}
+                <span className="font-telemetry">
+                  {winWifiStatus.connectedSsid || 'Nicht verbunden'}
+                  {winWifiStatus.signalPercent !== null ? ` (${winWifiStatus.signalPercent}%)` : ''}
+                </span>
+              </p>
+            )}
+            {winWifiNotice && (
+              <p className="text-xs leading-relaxed font-medium" style={{ color: 'var(--av-accent)' }}>
+                {winWifiNotice}
+              </p>
+            )}
+            {!isDesktop && (
+              <p className="text-xs leading-relaxed" style={{ color: 'var(--av-text-muted)' }}>
+                Für direktes Kamera-WLAN mit{' '}
+                <strong style={{ color: 'var(--av-text)' }}>{settings.wifiSsid}</strong> stehen
+                auf GitHub Actions automatisch sowohl die Android-APK (Pixel 7a) als auch die
+                Windows-App (.exe für Surface Pro 12 ARM64 & x64) bereit.
+              </p>
+            )}
             <div className="flex flex-wrap gap-2 pt-0.5">
-              <button
-                type="button"
-                onClick={onDownloadAndroidZip}
-                className="min-h-[44px] px-3.5 rounded-xl text-xs font-semibold flex items-center gap-1.5"
-                style={{ backgroundColor: 'var(--av-accent)', color: 'var(--av-accent-fg)' }}
-              >
-                <FolderArchive className="w-4 h-4" aria-hidden="true" />
-                <span>Native Android-App (.zip)</span>
-              </button>
+              {!isDesktop && (
+                <button
+                  type="button"
+                  onClick={onDownloadAndroidZip}
+                  className="min-h-[44px] px-3.5 rounded-xl text-xs font-semibold flex items-center gap-1.5"
+                  style={{ backgroundColor: 'var(--av-accent)', color: 'var(--av-accent-fg)' }}
+                >
+                  <FolderArchive className="w-4 h-4" aria-hidden="true" />
+                  <span>Native Android-App (.zip)</span>
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => {

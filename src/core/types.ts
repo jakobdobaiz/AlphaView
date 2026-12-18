@@ -14,7 +14,22 @@ export type ExposureMode = 'M' | 'A' | 'S' | 'P';
 
 export type ExposureParam = 'shutter' | 'aperture' | 'iso' | 'ev';
 
-export type FocusMode = 'AF-S' | 'AF-C' | 'MF';
+export type FocusMode = 'AF-S' | 'AF-C' | 'DMF' | 'MF';
+
+export type FocusLockStatus = 'idle' | 'focusing' | 'focused' | 'failed';
+
+export type RecordingState = 'idle' | 'starting' | 'recording' | 'stopping';
+
+export type MeteringMode = 'multi' | 'center' | 'spot';
+
+export interface CameraFocusFrame {
+  left: number;
+  top: number;
+  right: number;
+  bottom: number;
+  category: 'contrast_af' | 'phase_af' | 'face' | 'tracking';
+  status: 'normal' | 'main' | 'focused' | 'selected';
+}
 
 export type PeakingColor = 'red' | 'yellow' | 'blue' | 'white';
 
@@ -97,10 +112,22 @@ export interface CameraTelemetry {
   isoCandidates: string[];
   evCandidates: string[];
   focusMode: FocusMode;
+  focusModeCandidates: FocusMode[];
+  focusStatus: FocusLockStatus;
+  cameraFocusFrames: CameraFocusFrame[];
+  whiteBalance: string;
+  whiteBalanceCandidates: string[];
+  driveMode: string;
+  driveModeCandidates: string[];
+  selfTimerSec: number;
+  selfTimerCandidates: number[];
+  meteringMode: MeteringMode;
+  meteringSupported: boolean;
   focusPlane: number; // 0.0 (near) .. 1.0 (infinity)
   halfPressActive: boolean;
   zoomRatio: number; // 1.0 .. 4.0
   isRecording: boolean;
+  recordingState: RecordingState;
   recSeconds: number;
   touchAf: TouchAfPoint | null;
   supportsFocusPull: boolean;
@@ -122,6 +149,20 @@ export interface CapturedPhoto {
   iso: string;
   ev: string;
   exposureMode: ExposureMode;
+  savedToGallery: boolean;
+}
+
+export interface CapturedVideoClip {
+  id: string;
+  timestamp: number;
+  filename: string;
+  blobUrl: string;
+  thumbUrl: string;
+  durationSec: number;
+  sizeBytes: number;
+  width: number;
+  height: number;
+  mimeType: string;
   savedToGallery: boolean;
 }
 
@@ -156,6 +197,8 @@ export interface AlphaViewSettings {
   mirrorEnabled: boolean;
   loupeEnabled: boolean;
   loupeZoom: number;
+  showCameraFocusFrames: boolean;
+  recordProxyVideo: boolean;
   galleryViewMode: GalleryViewMode;
   overlays: OverlayFlags;
   overlayTransform: OverlayTransform;
@@ -179,6 +222,8 @@ export const DEFAULT_SETTINGS: AlphaViewSettings = {
   mirrorEnabled: false,
   loupeEnabled: false,
   loupeZoom: 2.0,
+  showCameraFocusFrames: true,
+  recordProxyVideo: true,
   galleryViewMode: 'grid',
   overlays: {
     reels916: false,

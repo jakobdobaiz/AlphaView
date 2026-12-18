@@ -1,10 +1,12 @@
 import type {
+  CameraFocusFrame,
   ExposureMode,
   ExposureParam,
   FocusPullStep,
   ImageRect,
   LiveHistogramMetrics,
   OverlayTransform,
+  RecordingState,
 } from './types';
 
 export const SHUTTER_CANDIDATES: readonly string[] = [
@@ -679,4 +681,94 @@ export function computeHistogramFromRgba(
     highlightClipPct: Math.round(((highClip * 100) / total) * 10) / 10,
     shadowClipPct: Math.round(((lowClip * 100) / total) * 10) / 10,
   };
+}
+
+/**
+ * Parses Sony ScalarWebAPI LiveView Payload Type 0x02 (Frame Information) records.
+ * Each 16-byte record encodes normalized sensor coordinates in [0..10000] plus AF category & status.
+ */
+export function parseSonyFrameInfoPayload(
+  payload: Uint8Array,
+  frameCount: number,
+  frameDataSize = 16,
+): CameraFocusFrame[] {
+  if (frameCount <= 0 || frameDataSize < 10) return [];
+  const frames: CameraFocusFrame[] = [];
+  const limit = Math.min(frameCount, 24);
+  for (let i = 0; i < limit; i++) {
+    const off = i * frameDataSize;
+    if (off + 10 > payload.length) break;
+    const lx = ((payload[off] << 8) | payload[off + 1]) / 10000;
+    const ty = ((payload[off + 2] << 8) | payload[off + 3]) / 10000;
+    const rx = ((payload[off + 4] << 8) | payload[off + 5]) / 10000;
+    const by = ((payload[off + 6] << 8) | payload[off + 7]) / 10000;
+    const catByte = payload[off + 8];
+    const statByte = payload[off + 9];
+
+    if (rx <= lx || by <= ty) continue;
+    const category: CameraFocusFrame['category'] =
+      catByte === 0x01
+        ? 'contrast_af'
+        : catByte === 0x04
+          ? 'face'
+          : catByte === 0x05
+            ? 'tracking'
+            : 'phase_af';
+    const status: CameraFocusFrame['status'] =
+      statByte === 0x03
+        ? 'focused'
+        : statByte === 0x02
+          ? 'main'
+          : statByte === 0x04
+            ? 'selected'
+            : 'normal';
+
+    frames.push({
+      left: Math.max(0, Math.min(1, lx)),
+      top: Math.max(0, Math.min(1, ty)),
+      right: Math.max(0, Math.min(1, rx)),
+      bottom: Math.max(0, Math.min(1, by)),
+      category,
+      status,
+    });
+  }
+  return frames;
+}
+
+/** Mirrors a camera focus frame horizontally when selfie/mirror preview mode is active. */
+export function mirrorFocusFrame(
+  frame: CameraFocusFrame,
+  mirrored: boolean,
+): CameraFocusFrame {
+  if (!mirrored) return frame;
+  return {
+    ...frame,
+    left: Math.round((1 - frame.right) * 10000) / 10000,
+    right: Math.round((1 - frame.left) * 10000) / 10000,
+  };
+}
+
+/**
+ * Maps Sony ScalarWebAPI `cameraStatus` strings into an unambiguous recording state machine
+ * so transient `MovieWaitRecStart` / `MovieWaitRecStop` states never reset the live REC timer.
+ */
+export function mapSonyCameraStatusToRecordingState(
+  cameraStatusRaw: string,
+  prevState: RecordingState,
+): RecordingState {
+  switch (cameraStatusRaw) {
+    case 'MovieRecording':
+      return 'recording';
+    case 'MovieWaitRecStart':
+      return prevState === 'recording' ? 'recording' : 'starting';
+    case 'MovieWaitRecStop':
+    case 'MovieSaving':
+      return 'stopping';
+    case 'IDLE':
+    case 'StillCapturing':
+    case 'StillSaving':
+      return 'idle';
+    default:
+      return prevState;
+  }
 }

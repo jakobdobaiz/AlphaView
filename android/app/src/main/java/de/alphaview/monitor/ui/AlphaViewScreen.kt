@@ -5,7 +5,11 @@ import android.os.Build
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
@@ -42,8 +46,10 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Camera
 import androidx.compose.material.icons.rounded.CameraAlt
 import androidx.compose.material.icons.rounded.CenterFocusStrong
+import androidx.compose.material.icons.rounded.CenterFocusWeak
 import androidx.compose.material.icons.rounded.ChevronLeft
 import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.Close
@@ -60,6 +66,7 @@ import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material.icons.rounded.WbSunny
 import androidx.compose.material.icons.rounded.ZoomIn
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Slider
@@ -108,10 +115,16 @@ import de.alphaview.monitor.model.ActiveTransportKind
 import de.alphaview.monitor.model.CameraState
 import de.alphaview.monitor.model.ExposureMode
 import de.alphaview.monitor.model.ExposureParam
+import de.alphaview.monitor.model.FocusFrameCategory
+import de.alphaview.monitor.model.FocusFrameState
+import de.alphaview.monitor.model.FocusLockStatus
+import de.alphaview.monitor.model.FocusMode
 import de.alphaview.monitor.model.LiveHistogramMetrics
 import de.alphaview.monitor.model.LiveViewFrame
+import de.alphaview.monitor.model.MeteringMode
 import de.alphaview.monitor.model.OverlaySettings
 import de.alphaview.monitor.model.RailSide
+import de.alphaview.monitor.model.RecordingState
 import de.alphaview.monitor.model.ShootMode
 import de.alphaview.monitor.model.UserSettings
 import de.alphaview.monitor.ui.theme.SignalRecRed
@@ -123,7 +136,7 @@ import kotlin.math.cos
 import kotlin.math.roundToInt
 import kotlin.math.sin
 
-private enum class ActiveDockSheet { NONE, EXPOSURE, LOUPE, OVERLAYS }
+private enum class ActiveDockSheet { NONE, EXPOSURE, CAMERA_OPTIONS, LOUPE, OVERLAYS }
 
 @Composable
 fun AlphaViewScreen(
@@ -138,6 +151,14 @@ fun AlphaViewScreen(
     onSetShowExposurePanel: (Boolean) -> Unit,
     onToggleRec: () -> Unit,
     onTakePhoto: () -> Unit,
+    onTriggerRefocus: () -> Unit,
+    onSelectFocusMode: (FocusMode) -> Unit,
+    onSelectWhiteBalance: (String) -> Unit,
+    onSelectDriveMode: (String) -> Unit,
+    onSelectSelfTimer: (Int) -> Unit,
+    onSelectMeteringMode: (MeteringMode) -> Unit,
+    onToggleFocusFrames: () -> Unit,
+    onToggleProxyVideo: () -> Unit,
     onSelectExposureValue: (ExposureParam, String) -> Unit,
     onTouchAf: (Float, Float) -> Unit,
     onTogglePeaking: () -> Unit,
@@ -172,7 +193,9 @@ fun AlphaViewScreen(
         setSheet(if (activeSheet == target) ActiveDockSheet.NONE else target)
     }
 
-    val isVideoPrimary = cameraState.shootMode == ShootMode.MOVIE || cameraState.isRecording
+    val isVideoPrimary = cameraState.shootMode == ShootMode.MOVIE ||
+        cameraState.isRecording ||
+        cameraState.recordingState != RecordingState.IDLE
     val overlayDragActive = !cleanMode && activeSheet == ActiveDockSheet.OVERLAYS && settings.overlays.anyEnabled()
 
     Column(
@@ -204,11 +227,14 @@ fun AlphaViewScreen(
                         settings = settings,
                         photoCount = photoCount,
                         exposureOpen = activeSheet == ActiveDockSheet.EXPOSURE,
+                        cameraOptionsOpen = activeSheet == ActiveDockSheet.CAMERA_OPTIONS,
                         loupeOpen = activeSheet == ActiveDockSheet.LOUPE,
                         overlaysOpen = activeSheet == ActiveDockSheet.OVERLAYS,
                         onToggleRec = onToggleRec,
                         onTakePhoto = onTakePhoto,
+                        onTriggerRefocus = onTriggerRefocus,
                         onToggleExposure = { toggleSheet(ActiveDockSheet.EXPOSURE) },
+                        onToggleCameraOptions = { toggleSheet(ActiveDockSheet.CAMERA_OPTIONS) },
                         onTogglePeaking = onTogglePeaking,
                         onToggleZebra = onToggleZebra,
                         onToggleHistogram = onToggleHistogram,
@@ -235,6 +261,7 @@ fun AlphaViewScreen(
                         overlayDragActive = overlayDragActive,
                         shutterFlashTick = shutterFlashTick,
                         onTouchAf = onTouchAf,
+                        onTriggerRefocus = onTriggerRefocus,
                         onUpdateOverlays = onUpdateOverlays,
                         onPrimaryTrigger = { if (isVideoPrimary) onToggleRec() else onTakePhoto() },
                         onExitCleanMode = { onSetCleanMode(false) },
@@ -248,6 +275,13 @@ fun AlphaViewScreen(
                         selectedParam = selectedParam,
                         onSelectParam = { selectedParam = it },
                         onSelectExposureValue = onSelectExposureValue,
+                        onSelectFocusMode = onSelectFocusMode,
+                        onSelectWhiteBalance = onSelectWhiteBalance,
+                        onSelectDriveMode = onSelectDriveMode,
+                        onSelectSelfTimer = onSelectSelfTimer,
+                        onSelectMeteringMode = onSelectMeteringMode,
+                        onToggleFocusFrames = onToggleFocusFrames,
+                        onToggleProxyVideo = onToggleProxyVideo,
                         onSetLoupeZoom = onSetLoupeZoom,
                         onUpdateOverlays = onUpdateOverlays,
                         onCloseSheet = { setSheet(ActiveDockSheet.NONE) },
@@ -260,11 +294,14 @@ fun AlphaViewScreen(
                         settings = settings,
                         photoCount = photoCount,
                         exposureOpen = activeSheet == ActiveDockSheet.EXPOSURE,
+                        cameraOptionsOpen = activeSheet == ActiveDockSheet.CAMERA_OPTIONS,
                         loupeOpen = activeSheet == ActiveDockSheet.LOUPE,
                         overlaysOpen = activeSheet == ActiveDockSheet.OVERLAYS,
                         onToggleRec = onToggleRec,
                         onTakePhoto = onTakePhoto,
+                        onTriggerRefocus = onTriggerRefocus,
                         onToggleExposure = { toggleSheet(ActiveDockSheet.EXPOSURE) },
+                        onToggleCameraOptions = { toggleSheet(ActiveDockSheet.CAMERA_OPTIONS) },
                         onTogglePeaking = onTogglePeaking,
                         onToggleZebra = onToggleZebra,
                         onToggleHistogram = onToggleHistogram,
@@ -291,6 +328,7 @@ fun AlphaViewScreen(
                 overlayDragActive = overlayDragActive,
                 shutterFlashTick = shutterFlashTick,
                 onTouchAf = onTouchAf,
+                onTriggerRefocus = onTriggerRefocus,
                 onUpdateOverlays = onUpdateOverlays,
                 onPrimaryTrigger = { if (isVideoPrimary) onToggleRec() else onTakePhoto() },
                 onExitCleanMode = { onSetCleanMode(false) },
@@ -305,6 +343,13 @@ fun AlphaViewScreen(
                 selectedParam = selectedParam,
                 onSelectParam = { selectedParam = it },
                 onSelectExposureValue = onSelectExposureValue,
+                onSelectFocusMode = onSelectFocusMode,
+                onSelectWhiteBalance = onSelectWhiteBalance,
+                onSelectDriveMode = onSelectDriveMode,
+                onSelectSelfTimer = onSelectSelfTimer,
+                onSelectMeteringMode = onSelectMeteringMode,
+                onToggleFocusFrames = onToggleFocusFrames,
+                onToggleProxyVideo = onToggleProxyVideo,
                 onSetLoupeZoom = onSetLoupeZoom,
                 onUpdateOverlays = onUpdateOverlays,
                 onCloseSheet = { setSheet(ActiveDockSheet.NONE) },
@@ -320,11 +365,14 @@ fun AlphaViewScreen(
                     settings = settings,
                     photoCount = photoCount,
                     exposureOpen = activeSheet == ActiveDockSheet.EXPOSURE,
+                    cameraOptionsOpen = activeSheet == ActiveDockSheet.CAMERA_OPTIONS,
                     loupeOpen = activeSheet == ActiveDockSheet.LOUPE,
                     overlaysOpen = activeSheet == ActiveDockSheet.OVERLAYS,
                     onToggleRec = onToggleRec,
                     onTakePhoto = onTakePhoto,
+                    onTriggerRefocus = onTriggerRefocus,
                     onToggleExposure = { toggleSheet(ActiveDockSheet.EXPOSURE) },
+                    onToggleCameraOptions = { toggleSheet(ActiveDockSheet.CAMERA_OPTIONS) },
                     onTogglePeaking = onTogglePeaking,
                     onToggleZebra = onToggleZebra,
                     onToggleHistogram = onToggleHistogram,
@@ -353,6 +401,13 @@ private fun DockSubPanels(
     selectedParam: ExposureParam,
     onSelectParam: (ExposureParam) -> Unit,
     onSelectExposureValue: (ExposureParam, String) -> Unit,
+    onSelectFocusMode: (FocusMode) -> Unit,
+    onSelectWhiteBalance: (String) -> Unit,
+    onSelectDriveMode: (String) -> Unit,
+    onSelectSelfTimer: (Int) -> Unit,
+    onSelectMeteringMode: (MeteringMode) -> Unit,
+    onToggleFocusFrames: () -> Unit,
+    onToggleProxyVideo: () -> Unit,
     onSetLoupeZoom: (Float) -> Unit,
     onUpdateOverlays: (OverlaySettings) -> Unit,
     onCloseSheet: () -> Unit,
@@ -367,6 +422,25 @@ private fun DockSubPanels(
             selectedParam = selectedParam,
             onSelectParam = onSelectParam,
             onSelectValue = onSelectExposureValue,
+            onClose = onCloseSheet,
+        )
+    }
+
+    AnimatedVisibility(
+        visible = visible && activeSheet == ActiveDockSheet.CAMERA_OPTIONS,
+        enter = slideInVertically { it / 2 } + fadeIn(tween(165)),
+        exit = slideOutVertically { it / 2 } + fadeOut(tween(130)),
+    ) {
+        CameraOptionsPanel(
+            state = cameraState,
+            settings = settings,
+            onSelectFocusMode = onSelectFocusMode,
+            onSelectMeteringMode = onSelectMeteringMode,
+            onSelectWhiteBalance = onSelectWhiteBalance,
+            onSelectDriveMode = onSelectDriveMode,
+            onSelectSelfTimer = onSelectSelfTimer,
+            onToggleFocusFrames = onToggleFocusFrames,
+            onToggleProxyVideo = onToggleProxyVideo,
             onClose = onCloseSheet,
         )
     }
@@ -567,18 +641,38 @@ private fun TopTelemetryBar(
                     }
                 }
 
-                if (state.isRecording) {
+                if (state.recordingState != RecordingState.IDLE) {
                     val hrs = state.recSeconds / 3600
                     val mins = (state.recSeconds % 3600) / 60
                     val secs = state.recSeconds % 60
                     val timer = "%02d:%02d:%02d".format(hrs, mins, secs)
+                    val recBg = when (state.recordingState) {
+                        RecordingState.RECORDING -> SignalRecRed
+                        RecordingState.STARTING -> Color(0xFFD97706)
+                        RecordingState.STOPPING -> Color(0xFF475569)
+                        RecordingState.IDLE -> SignalRecRed
+                    }
+                    val recText = when (state.recordingState) {
+                        RecordingState.RECORDING -> "● $timer"
+                        RecordingState.STARTING -> "Starte…"
+                        RecordingState.STOPPING -> "Stoppe…"
+                        RecordingState.IDLE -> timer
+                    }
                     Box(
                         modifier = Modifier
                             .clip(RoundedCornerShape(8.dp))
-                            .background(SignalRecRed)
+                            .background(recBg)
                             .padding(horizontal = 7.dp, vertical = 4.dp)
                     ) {
-                        Text(timer, style = TelemetryTextStyle, fontSize = 10.sp, color = Color.White, maxLines = 1, softWrap = false)
+                        Text(
+                            text = recText,
+                            style = TelemetryTextStyle,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = Color.White,
+                            maxLines = 1,
+                            softWrap = false,
+                        )
                     }
                 }
             }
@@ -602,6 +696,7 @@ private fun LiveViewStage(
     overlayDragActive: Boolean,
     shutterFlashTick: Int,
     onTouchAf: (Float, Float) -> Unit,
+    onTriggerRefocus: () -> Unit,
     onUpdateOverlays: (OverlaySettings) -> Unit,
     onPrimaryTrigger: () -> Unit,
     onExitCleanMode: () -> Unit,
@@ -862,6 +957,62 @@ private fun LiveViewStage(
                         }
                     }
 
+                    // Live-Fokusrahmen direkt von der Sony ILCE-6600 (Payload 0x02 / Gesicht / Tracking / AF-Feld)
+                    if (settings.showCameraFocusFrames && cameraState.cameraFocusFrames.isNotEmpty()) {
+                        clipRect(
+                            left = rect.left,
+                            top = rect.top,
+                            right = rect.right,
+                            bottom = rect.bottom,
+                        ) {
+                            cameraState.cameraFocusFrames.forEach { ff ->
+                                val rawL = ff.left.coerceIn(0f, 1f)
+                                val rawR = ff.right.coerceIn(0f, 1f)
+                                val nl = if (settings.mirrorEnabled) 1f - rawR else rawL
+                                val nr = if (settings.mirrorEnabled) 1f - rawL else rawR
+                                val nt = ff.top.coerceIn(0f, 1f)
+                                val nb = ff.bottom.coerceIn(0f, 1f)
+
+                                val fl = rect.left + rect.width * nl
+                                val ft = rect.top + rect.height * nt
+                                val fw = (rect.width * (nr - nl)).coerceAtLeast(14.dp.toPx())
+                                val fh = (rect.height * (nb - nt)).coerceAtLeast(14.dp.toPx())
+
+                                val frameColor = when {
+                                    cameraState.focusStatus == FocusLockStatus.FAILED -> Color(0xFFF87171)
+                                    ff.status == FocusFrameState.FOCUSED || cameraState.focusStatus == FocusLockStatus.FOCUSED -> Color(0xFF4ADE80)
+                                    cameraState.focusStatus == FocusLockStatus.FOCUSING || ff.status == FocusFrameState.SELECTED -> Color(0xFFFBBF24)
+                                    ff.category == FocusFrameCategory.FACE -> Color(0xFFE2E8F0)
+                                    ff.status == FocusFrameState.MAIN -> Color.White.copy(alpha = 0.92f)
+                                    else -> Color.White.copy(alpha = 0.62f)
+                                }
+                                val strokePx = if (ff.status == FocusFrameState.FOCUSED || ff.status == FocusFrameState.MAIN) 2.2.dp.toPx() else 1.5.dp.toPx()
+
+                                if (ff.category == FocusFrameCategory.FACE) {
+                                    drawRoundRect(
+                                        color = frameColor,
+                                        topLeft = Offset(fl, ft),
+                                        size = Size(fw, fh),
+                                        cornerRadius = CornerRadius(6.dp.toPx(), 6.dp.toPx()),
+                                        style = Stroke(width = strokePx),
+                                    )
+                                } else {
+                                    val arm = (minOf(fw, fh) * 0.28f).coerceIn(6.dp.toPx(), 16.dp.toPx())
+                                    val fr = fl + fw
+                                    val fb = ft + fh
+                                    drawLine(frameColor, Offset(fl, ft), Offset(fl + arm, ft), strokePx, StrokeCap.Round)
+                                    drawLine(frameColor, Offset(fl, ft), Offset(fl, ft + arm), strokePx, StrokeCap.Round)
+                                    drawLine(frameColor, Offset(fr, ft), Offset(fr - arm, ft), strokePx, StrokeCap.Round)
+                                    drawLine(frameColor, Offset(fr, ft), Offset(fr, ft + arm), strokePx, StrokeCap.Round)
+                                    drawLine(frameColor, Offset(fl, fb), Offset(fl + arm, fb), strokePx, StrokeCap.Round)
+                                    drawLine(frameColor, Offset(fl, fb), Offset(fl, fb - arm), strokePx, StrokeCap.Round)
+                                    drawLine(frameColor, Offset(fr, fb), Offset(fr - arm, fb), strokePx, StrokeCap.Round)
+                                    drawLine(frameColor, Offset(fr, fb), Offset(fr, fb - arm), strokePx, StrokeCap.Round)
+                                }
+                            }
+                        }
+                    }
+
                     // Touch-AF Fokusrahmen (immer unverzerrt auf Sensor-Koordinaten)
                     if (afPoint != null && afPoint.timestampMs == visibleAfTimestamp) {
                         val nx = if (settings.mirrorEnabled) 1f - afPoint.x else afPoint.x
@@ -869,7 +1020,11 @@ private fun LiveViewStage(
                         val cy = rect.top + rect.height * afPoint.y
                         val half = 26.dp.toPx()
                         val arm = 10.dp.toPx()
-                        val afCol = Color(0xFF8BE2A8)
+                        val afCol = when (cameraState.focusStatus) {
+                            FocusLockStatus.FOCUSING -> Color(0xFFFBBF24)
+                            FocusLockStatus.FAILED -> Color(0xFFF87171)
+                            else -> Color(0xFF4ADE80)
+                        }
                         val sw = 2.4.dp.toPx()
 
                         drawLine(afCol, Offset(cx - half, cy - half), Offset(cx - half + arm, cy - half), sw, StrokeCap.Round)
@@ -899,6 +1054,66 @@ private fun LiveViewStage(
                     text = "Tippe oben auf Signal oder unten auf Setup",
                     color = Color.White.copy(alpha = 0.65f),
                     fontSize = 12.sp,
+                )
+            }
+        }
+
+        // Unverwechselbarer Tally-Rahmen + bestätigtes REC-Badge (erst bei echter Kamera-Bestätigung!)
+        if (cameraState.recordingState != RecordingState.IDLE) {
+            val recPulseTransition = rememberInfiniteTransition(label = "recTallyPulse")
+            val pulseAlpha by recPulseTransition.animateFloat(
+                initialValue = 0.45f,
+                targetValue = 1.0f,
+                animationSpec = infiniteRepeatable(tween(620), RepeatMode.Reverse),
+                label = "recPulseAlpha",
+            )
+            if (cameraState.recordingState == RecordingState.RECORDING) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .border(3.dp, SignalRecRed.copy(alpha = 0.55f + 0.4f * pulseAlpha))
+                )
+            }
+            val hrs = cameraState.recSeconds / 3600
+            val mins = (cameraState.recSeconds % 3600) / 60
+            val secs = cameraState.recSeconds % 60
+            val timerStr = "%02d:%02d:%02d".format(hrs, mins, secs)
+            Row(
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .padding(top = 10.dp)
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(
+                        when (cameraState.recordingState) {
+                            RecordingState.RECORDING -> SignalRecRed.copy(alpha = 0.92f)
+                            RecordingState.STARTING -> Color(0xE6D97706)
+                            RecordingState.STOPPING -> Color(0xCC334155)
+                            RecordingState.IDLE -> Color.Transparent
+                        }
+                    )
+                    .padding(horizontal = 10.dp, vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(7.dp)
+                        .clip(CircleShape)
+                        .background(Color.White.copy(alpha = pulseAlpha))
+                )
+                Text(
+                    text = when (cameraState.recordingState) {
+                        RecordingState.RECORDING -> "REC $timerStr"
+                        RecordingState.STARTING -> "Starte REC…"
+                        RecordingState.STOPPING -> "Stoppe Aufnahme…"
+                        RecordingState.IDLE -> ""
+                    },
+                    style = TelemetryTextStyle,
+                    color = Color.White,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    softWrap = false,
                 )
             }
         }
@@ -973,46 +1188,90 @@ private fun LiveViewStage(
                 }
             }
 
-            // Auslöser bleibt im Clean Mode voll nutzbar!
-            Box(
+            // Auslöser + Refokus bleiben im Clean Mode voll nutzbar!
+            Row(
                 modifier = Modifier
                     .align(if (isLandscape) Alignment.CenterEnd else Alignment.BottomCenter)
-                    .padding(if (isLandscape) 18.dp else 22.dp)
-                    .size(62.dp)
-                    .scale(btnScale)
-                    .clip(CircleShape)
-                    .background(Color.Black.copy(alpha = 0.34f))
-                    .border(
-                        width = 2.8.dp,
-                        color = if (isVideoPrimary) SignalRecRed else Color.White.copy(alpha = 0.92f),
-                        shape = CircleShape,
-                    )
-                    .padding(6.dp)
-                    .clip(CircleShape)
-                    .background(
-                        when {
-                            cameraState.isRecording -> SignalRecRed
-                            isVideoPrimary -> SignalRecRed.copy(alpha = 0.92f)
-                            else -> Color.White.copy(alpha = 0.92f)
-                        }
-                    )
-                    .clickable {
-                        pressed = true
-                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                        onPrimaryTrigger()
-                    },
-                contentAlignment = Alignment.Center,
+                    .padding(if (isLandscape) 18.dp else 22.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
             ) {
-                Icon(
-                    imageVector = when {
-                        cameraState.isRecording -> Icons.Rounded.Stop
-                        isVideoPrimary -> Icons.Rounded.Videocam
-                        else -> Icons.Rounded.CameraAlt
-                    },
-                    contentDescription = if (isVideoPrimary) "Videoaufnahme starten oder stoppen" else "Foto auslösen",
-                    tint = if (isVideoPrimary) Color.White else Color(0xFF141816),
-                    modifier = Modifier.size(23.dp),
-                )
+                // Kompakter Refokus-Button (AF antippen)
+                Box(
+                    modifier = Modifier
+                        .size(44.dp)
+                        .clip(CircleShape)
+                        .background(Color.Black.copy(alpha = 0.50f))
+                        .border(
+                            width = 1.5.dp,
+                            color = when (cameraState.focusStatus) {
+                                FocusLockStatus.FOCUSED -> Color(0xFF4ADE80)
+                                FocusLockStatus.FOCUSING -> Color(0xFFFBBF24)
+                                FocusLockStatus.FAILED -> Color(0xFFF87171)
+                                FocusLockStatus.IDLE -> Color.White.copy(alpha = 0.55f)
+                            },
+                            shape = CircleShape,
+                        )
+                        .clickable {
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            onTriggerRefocus()
+                        },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = "AF",
+                        color = Color.White,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold,
+                    )
+                }
+
+                Box(
+                    modifier = Modifier
+                        .size(62.dp)
+                        .scale(btnScale)
+                        .clip(CircleShape)
+                        .background(Color.Black.copy(alpha = 0.34f))
+                        .border(
+                            width = 2.8.dp,
+                            color = if (isVideoPrimary) SignalRecRed else Color.White.copy(alpha = 0.92f),
+                            shape = CircleShape,
+                        )
+                        .padding(6.dp)
+                        .clip(CircleShape)
+                        .background(
+                            when {
+                                cameraState.recordingState == RecordingState.RECORDING -> SignalRecRed
+                                isVideoPrimary -> SignalRecRed.copy(alpha = 0.92f)
+                                else -> Color.White.copy(alpha = 0.92f)
+                            }
+                        )
+                        .clickable {
+                            pressed = true
+                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                            onPrimaryTrigger()
+                        },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    if (cameraState.recordingState == RecordingState.STARTING || cameraState.recordingState == RecordingState.STOPPING) {
+                        CircularProgressIndicator(
+                            color = Color.White,
+                            strokeWidth = 2.4.dp,
+                            modifier = Modifier.size(22.dp),
+                        )
+                    } else {
+                        Icon(
+                            imageVector = when {
+                                cameraState.recordingState == RecordingState.RECORDING -> Icons.Rounded.Stop
+                                isVideoPrimary -> Icons.Rounded.Videocam
+                                else -> Icons.Rounded.CameraAlt
+                            },
+                            contentDescription = if (isVideoPrimary) "Videoaufnahme starten oder stoppen" else "Foto auslösen",
+                            tint = if (isVideoPrimary) Color.White else Color(0xFF141816),
+                            modifier = Modifier.size(23.dp),
+                        )
+                    }
+                }
             }
 
             // Kompakter, dezenter UI-Einblenden-Button (nur Symbol, kein langer Text)
@@ -1264,6 +1523,73 @@ private fun IconOnlyTile(
 }
 
 /**
+ * Dedizierter Refokus-Button (simuliert halbes Antippen des Auslösers mit Live-Fokusstatus).
+ */
+@Composable
+private fun AfRefocusTile(
+    focusStatus: FocusLockStatus,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val haptic = LocalHapticFeedback.current
+    val accent by animateColorAsState(
+        when (focusStatus) {
+            FocusLockStatus.FOCUSED -> Color(0xFF16A34A)
+            FocusLockStatus.FOCUSING -> Color(0xFFD97706)
+            FocusLockStatus.FAILED -> SignalRecRed
+            FocusLockStatus.IDLE -> MaterialTheme.colorScheme.onSurface
+        },
+        tween(150),
+        label = "afAccent",
+    )
+    val active = focusStatus != FocusLockStatus.IDLE
+    val bg by animateColorAsState(
+        if (active) accent.copy(alpha = 0.14f) else MaterialTheme.colorScheme.surface,
+        tween(150),
+        label = "afBg",
+    )
+    val border by animateColorAsState(
+        if (active) accent else MaterialTheme.colorScheme.outline,
+        tween(150),
+        label = "afBorder",
+    )
+
+    Box(
+        modifier = modifier
+            .clip(RoundedCornerShape(13.dp))
+            .background(bg)
+            .border(if (active) 1.5.dp else 1.dp, border, RoundedCornerShape(13.dp))
+            .clickable {
+                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                onClick()
+            },
+        contentAlignment = Alignment.Center,
+    ) {
+        Icon(
+            imageVector = Icons.Rounded.CenterFocusWeak,
+            contentDescription = "Neu fokussieren (Auslöser antippen)",
+            tint = accent,
+            modifier = Modifier.size(21.dp),
+        )
+        Box(
+            modifier = Modifier
+                .align(Alignment.TopEnd)
+                .padding(5.dp)
+                .size(6.dp)
+                .clip(CircleShape)
+                .background(
+                    when (focusStatus) {
+                        FocusLockStatus.FOCUSED -> Color(0xFF22C55E)
+                        FocusLockStatus.FOCUSING -> Color(0xFFF59E0B)
+                        FocusLockStatus.FAILED -> SignalRecRed
+                        FocusLockStatus.IDLE -> MaterialTheme.colorScheme.primary.copy(alpha = 0.45f)
+                    }
+                )
+        )
+    }
+}
+
+/**
  * Schlanke Icon-Only Seitenleiste für Querformat (mehr Platz für das Livebild!).
  */
 @Composable
@@ -1272,11 +1598,14 @@ private fun LandscapeControlRail(
     settings: UserSettings,
     photoCount: Int,
     exposureOpen: Boolean,
+    cameraOptionsOpen: Boolean,
     loupeOpen: Boolean,
     overlaysOpen: Boolean,
     onToggleRec: () -> Unit,
     onTakePhoto: () -> Unit,
+    onTriggerRefocus: () -> Unit,
     onToggleExposure: () -> Unit,
+    onToggleCameraOptions: () -> Unit,
     onTogglePeaking: () -> Unit,
     onToggleZebra: () -> Unit,
     onToggleHistogram: () -> Unit,
@@ -1289,21 +1618,21 @@ private fun LandscapeControlRail(
     onOpenSettings: () -> Unit,
 ) {
     val haptic = LocalHapticFeedback.current
-    val isVideoPrimary = state.shootMode == ShootMode.MOVIE || state.isRecording
+    val isVideoPrimary = state.shootMode == ShootMode.MOVIE || state.recordingState != RecordingState.IDLE
 
     Column(
         modifier = Modifier
             .width(104.dp)
             .fillMaxHeight()
             .background(MaterialTheme.colorScheme.background)
-            .padding(horizontal = 8.dp, vertical = 8.dp),
+            .padding(horizontal = 8.dp, vertical = 6.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(7.dp),
+        verticalArrangement = Arrangement.spacedBy(5.dp),
     ) {
         // Zentraler Auslöser / REC
         Box(
             modifier = Modifier
-                .size(56.dp)
+                .size(54.dp)
                 .clip(CircleShape)
                 .border(2.8.dp, if (isVideoPrimary) SignalRecRed else MaterialTheme.colorScheme.primary, CircleShape)
                 .padding(4.dp)
@@ -1315,29 +1644,51 @@ private fun LandscapeControlRail(
                 },
             contentAlignment = Alignment.Center,
         ) {
-            Icon(
-                imageVector = when {
-                    state.isRecording -> Icons.Rounded.Stop
-                    isVideoPrimary -> Icons.Rounded.Videocam
-                    else -> Icons.Rounded.CameraAlt
-                },
-                contentDescription = if (isVideoPrimary) "Videoaufnahme" else "Foto auslösen",
-                tint = Color.White,
-                modifier = Modifier.size(22.dp),
-            )
+            if (state.recordingState == RecordingState.STARTING || state.recordingState == RecordingState.STOPPING) {
+                CircularProgressIndicator(
+                    color = Color.White,
+                    strokeWidth = 2.3.dp,
+                    modifier = Modifier.size(20.dp),
+                )
+            } else {
+                Icon(
+                    imageVector = when {
+                        state.recordingState == RecordingState.RECORDING -> Icons.Rounded.Stop
+                        isVideoPrimary -> Icons.Rounded.Videocam
+                        else -> Icons.Rounded.CameraAlt
+                    },
+                    contentDescription = if (isVideoPrimary) "Videoaufnahme" else "Foto auslösen",
+                    tint = Color.White,
+                    modifier = Modifier.size(22.dp),
+                )
+            }
         }
 
         Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
-            IconOnlyTile(Icons.Rounded.Tune, "Belichtung", exposureOpen, onToggleExposure, Modifier.weight(1f).height(42.dp))
-            IconOnlyTile(Icons.Rounded.CenterFocusStrong, "Schärfe-Peaking", settings.peakingEnabled, onTogglePeaking, Modifier.weight(1f).height(42.dp), highlightColor = Color(0xFFD93025))
+            AfRefocusTile(
+                focusStatus = state.focusStatus,
+                onClick = onTriggerRefocus,
+                modifier = Modifier.weight(1f).height(38.dp),
+            )
+            IconOnlyTile(
+                icon = Icons.Rounded.Camera,
+                contentDescription = "Kamera-Optionen (Fokus, Messung, WB, Antrieb)",
+                active = cameraOptionsOpen,
+                onClick = onToggleCameraOptions,
+                modifier = Modifier.weight(1f).height(38.dp),
+            )
         }
         Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
-            IconOnlyTile(Icons.Rounded.WbSunny, "Zebra", settings.zebraEnabled, onToggleZebra, Modifier.weight(1f).height(42.dp))
-            IconOnlyTile(Icons.Rounded.Equalizer, "Histogramm", settings.histogramEnabled, onToggleHistogram, Modifier.weight(1f).height(42.dp))
+            IconOnlyTile(Icons.Rounded.Tune, "Belichtung", exposureOpen, onToggleExposure, Modifier.weight(1f).height(38.dp))
+            IconOnlyTile(Icons.Rounded.CenterFocusStrong, "Schärfe-Peaking", settings.peakingEnabled, onTogglePeaking, Modifier.weight(1f).height(38.dp), highlightColor = Color(0xFFD93025))
         }
         Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
-            IconOnlyTile(Icons.Rounded.ZoomIn, "Lupe Zoom", settings.loupeEnabled || loupeOpen, onToggleLoupePanel, Modifier.weight(1f).height(42.dp))
-            IconOnlyTile(Icons.Rounded.Flip, "Spiegeln", settings.mirrorEnabled, onToggleMirror, Modifier.weight(1f).height(42.dp))
+            IconOnlyTile(Icons.Rounded.WbSunny, "Zebra", settings.zebraEnabled, onToggleZebra, Modifier.weight(1f).height(38.dp))
+            IconOnlyTile(Icons.Rounded.Equalizer, "Histogramm", settings.histogramEnabled, onToggleHistogram, Modifier.weight(1f).height(38.dp))
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+            IconOnlyTile(Icons.Rounded.ZoomIn, "Lupe Zoom", settings.loupeEnabled || loupeOpen, onToggleLoupePanel, Modifier.weight(1f).height(38.dp))
+            IconOnlyTile(Icons.Rounded.Flip, "Spiegeln", settings.mirrorEnabled, onToggleMirror, Modifier.weight(1f).height(38.dp))
         }
         Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
             IconOnlyTile(
@@ -1347,14 +1698,14 @@ private fun LandscapeControlRail(
                 onClick = onTapGrid,
                 onLongClick = onLongPressGrid,
                 hasSubmenuDot = true,
-                modifier = Modifier.weight(1f).height(42.dp),
+                modifier = Modifier.weight(1f).height(38.dp),
             )
-            IconOnlyTile(Icons.Rounded.PhotoLibrary, "Galerie", false, onOpenGallery, Modifier.weight(1f).height(42.dp), badgeCount = photoCount)
+            IconOnlyTile(Icons.Rounded.PhotoLibrary, "Galerie", false, onOpenGallery, Modifier.weight(1f).height(38.dp), badgeCount = photoCount)
         }
         Spacer(Modifier.weight(1f))
         Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
-            IconOnlyTile(Icons.Rounded.VisibilityOff, "UI ausblenden", false, onEnterCleanMode, Modifier.weight(1f).height(42.dp))
-            IconOnlyTile(Icons.Rounded.Settings, "Einstellungen", false, onOpenSettings, Modifier.weight(1f).height(42.dp))
+            IconOnlyTile(Icons.Rounded.VisibilityOff, "UI ausblenden", false, onEnterCleanMode, Modifier.weight(1f).height(38.dp))
+            IconOnlyTile(Icons.Rounded.Settings, "Einstellungen", false, onOpenSettings, Modifier.weight(1f).height(38.dp))
         }
     }
 }
@@ -1368,11 +1719,14 @@ private fun PortraitBottomDock(
     settings: UserSettings,
     photoCount: Int,
     exposureOpen: Boolean,
+    cameraOptionsOpen: Boolean,
     loupeOpen: Boolean,
     overlaysOpen: Boolean,
     onToggleRec: () -> Unit,
     onTakePhoto: () -> Unit,
+    onTriggerRefocus: () -> Unit,
     onToggleExposure: () -> Unit,
+    onToggleCameraOptions: () -> Unit,
     onTogglePeaking: () -> Unit,
     onToggleZebra: () -> Unit,
     onToggleHistogram: () -> Unit,
@@ -1398,7 +1752,7 @@ private fun PortraitBottomDock(
         }
     }
 
-    val isVideoPrimary = state.shootMode == ShootMode.MOVIE || state.isRecording
+    val isVideoPrimary = state.shootMode == ShootMode.MOVIE || state.recordingState != RecordingState.IDLE
 
     Column(
         modifier = Modifier
@@ -1469,10 +1823,10 @@ private fun PortraitBottomDock(
                 )
             }
 
-            // Zeile 2: Symmetrische Hauptleiste mit zentralem Auslöser (Icon-Only)
+            // Zeile 2: Symmetrische Hauptleiste (Belichtung, Kamera-Optionen, AF | Auslöser | Galerie, UI aus, Setup)
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(7.dp),
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 IconOnlyTile(
@@ -1480,21 +1834,25 @@ private fun PortraitBottomDock(
                     contentDescription = "Belichtung",
                     active = exposureOpen,
                     onClick = onToggleExposure,
-                    modifier = Modifier.weight(1f).height(50.dp),
+                    modifier = Modifier.weight(1f).height(48.dp),
                 )
                 IconOnlyTile(
-                    icon = Icons.Rounded.PhotoLibrary,
-                    contentDescription = "Galerie",
-                    active = false,
-                    badgeCount = photoCount,
-                    onClick = onOpenGallery,
-                    modifier = Modifier.weight(1f).height(50.dp),
+                    icon = Icons.Rounded.Camera,
+                    contentDescription = "Kamera-Optionen (Fokusmodus, Messung, WB, Antrieb)",
+                    active = cameraOptionsOpen,
+                    onClick = onToggleCameraOptions,
+                    modifier = Modifier.weight(1f).height(48.dp),
+                )
+                AfRefocusTile(
+                    focusStatus = state.focusStatus,
+                    onClick = onTriggerRefocus,
+                    modifier = Modifier.weight(1f).height(48.dp),
                 )
 
                 // Zentraler Auslöser (passt sich automatisch dem erkannten Foto/Video-Modus an)
                 Box(
                     modifier = Modifier
-                        .size(62.dp)
+                        .size(60.dp)
                         .scale(shutterScale)
                         .clip(CircleShape)
                         .border(
@@ -1506,7 +1864,7 @@ private fun PortraitBottomDock(
                         .clip(CircleShape)
                         .background(
                             when {
-                                state.isRecording -> SignalRecRed
+                                state.recordingState == RecordingState.RECORDING -> SignalRecRed
                                 isVideoPrimary -> SignalRecRed.copy(alpha = 0.92f)
                                 else -> MaterialTheme.colorScheme.primary
                             }
@@ -1518,31 +1876,47 @@ private fun PortraitBottomDock(
                         },
                     contentAlignment = Alignment.Center,
                 ) {
-                    Icon(
-                        imageVector = when {
-                            state.isRecording -> Icons.Rounded.Stop
-                            isVideoPrimary -> Icons.Rounded.Videocam
-                            else -> Icons.Rounded.CameraAlt
-                        },
-                        contentDescription = if (isVideoPrimary) "Videoaufnahme starten oder stoppen" else "Foto auslösen",
-                        tint = Color.White,
-                        modifier = Modifier.size(24.dp),
-                    )
+                    if (state.recordingState == RecordingState.STARTING || state.recordingState == RecordingState.STOPPING) {
+                        CircularProgressIndicator(
+                            color = Color.White,
+                            strokeWidth = 2.4.dp,
+                            modifier = Modifier.size(22.dp),
+                        )
+                    } else {
+                        Icon(
+                            imageVector = when {
+                                state.recordingState == RecordingState.RECORDING -> Icons.Rounded.Stop
+                                isVideoPrimary -> Icons.Rounded.Videocam
+                                else -> Icons.Rounded.CameraAlt
+                            },
+                            contentDescription = if (isVideoPrimary) "Videoaufnahme starten oder stoppen" else "Foto auslösen",
+                            tint = Color.White,
+                            modifier = Modifier.size(24.dp),
+                        )
+                    }
                 }
 
+                IconOnlyTile(
+                    icon = Icons.Rounded.PhotoLibrary,
+                    contentDescription = "Galerie",
+                    active = false,
+                    badgeCount = photoCount,
+                    onClick = onOpenGallery,
+                    modifier = Modifier.weight(1f).height(48.dp),
+                )
                 IconOnlyTile(
                     icon = Icons.Rounded.VisibilityOff,
                     contentDescription = "UI ausblenden",
                     active = false,
                     onClick = onEnterCleanMode,
-                    modifier = Modifier.weight(1f).height(50.dp),
+                    modifier = Modifier.weight(1f).height(48.dp),
                 )
                 IconOnlyTile(
                     icon = Icons.Rounded.Settings,
                     contentDescription = "Einstellungen",
                     active = false,
                     onClick = onOpenSettings,
-                    modifier = Modifier.weight(1f).height(50.dp),
+                    modifier = Modifier.weight(1f).height(48.dp),
                 )
             }
         }
@@ -2219,6 +2593,169 @@ private fun ImagingEdgeExposurePanel(
                     ) {
                         Icon(Icons.Rounded.ChevronRight, contentDescription = "Nächster Wert")
                     }
+                }
+            }
+        }
+    }
+}
+
+/**
+ * Kamera-Schnelleinstellungen: Fokusmodus, Messmodus, Weißabgleich, Antrieb, Selbstauslöser & Live-Toggles.
+ */
+@Composable
+private fun CameraOptionsPanel(
+    state: CameraState,
+    settings: UserSettings,
+    onSelectFocusMode: (FocusMode) -> Unit,
+    onSelectMeteringMode: (MeteringMode) -> Unit,
+    onSelectWhiteBalance: (String) -> Unit,
+    onSelectDriveMode: (String) -> Unit,
+    onSelectSelfTimer: (Int) -> Unit,
+    onToggleFocusFrames: () -> Unit,
+    onToggleProxyVideo: () -> Unit,
+    onClose: () -> Unit,
+) {
+    val haptic = LocalHapticFeedback.current
+    fun wbLabel(code: String): String = when (code) {
+        "Auto WB" -> "Auto"
+        "Daylight" -> "Tageslicht"
+        "Shade" -> "Schatten"
+        "Cloudy" -> "Bewölkt"
+        "Incandescent" -> "Kunstlicht"
+        "Fluorescent: Warm White" -> "Leuchtstoff"
+        else -> code
+    }
+    fun driveLabel(code: String): String = when (code) {
+        "Single" -> "Einzel"
+        "Continuous" -> "Serie"
+        "Spd Priority Cont." -> "Serie Hi"
+        else -> code
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(MaterialTheme.colorScheme.background),
+    ) {
+        Box(Modifier.fillMaxWidth().height(1.dp).background(MaterialTheme.colorScheme.outline))
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Text(
+                    text = "Kamera-Steuerung",
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = MaterialTheme.colorScheme.onSurface,
+                )
+                Box(
+                    modifier = Modifier
+                        .size(32.dp)
+                        .clip(RoundedCornerShape(9.dp))
+                        .background(MaterialTheme.colorScheme.surface)
+                        .border(1.dp, MaterialTheme.colorScheme.outline, RoundedCornerShape(9.dp))
+                        .clickable(onClick = onClose),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(Icons.Rounded.Close, contentDescription = "Schließen", modifier = Modifier.size(16.dp))
+                }
+            }
+
+            // Fokusmodus
+            Row(
+                modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text("Fokus", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.width(58.dp))
+                state.focusModeCandidates.forEach { mode ->
+                    OverlayToggleChip(mode.code, state.focusMode == mode) {
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        onSelectFocusMode(mode)
+                    }
+                }
+            }
+
+            // Messmodus (mit ehrlichem Hinweis wenn Sony WLAN-API sperrt)
+            Row(
+                modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text("Messung", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.width(58.dp))
+                MeteringMode.entries.forEach { mode ->
+                    OverlayToggleChip(mode.label, state.meteringMode == mode) {
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        onSelectMeteringMode(mode)
+                    }
+                }
+                if (!state.meteringSupported && state.activeTransport == ActiveTransportKind.WIFI) {
+                    Text(
+                        text = "· per Kamera-Menü",
+                        fontSize = 10.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+
+            // Weißabgleich
+            Row(
+                modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text("WB", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.width(58.dp))
+                state.whiteBalanceCandidates.forEach { wb ->
+                    OverlayToggleChip(wbLabel(wb), state.whiteBalance == wb) {
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        onSelectWhiteBalance(wb)
+                    }
+                }
+            }
+
+            // Antrieb & Selbstauslöser
+            Row(
+                modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text("Antrieb", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.width(58.dp))
+                state.driveModeCandidates.forEach { drv ->
+                    OverlayToggleChip(driveLabel(drv), state.driveMode == drv) {
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        onSelectDriveMode(drv)
+                    }
+                }
+                state.selfTimerCandidates.forEach { sec ->
+                    val label = if (sec == 0) "Timer Aus" else "${sec}s"
+                    OverlayToggleChip(label, state.selfTimerSec == sec) {
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        onSelectSelfTimer(sec)
+                    }
+                }
+            }
+
+            // Live-Monitor Extras: Fokusrahmen spiegeln + 720p Video-Clips
+            Row(
+                modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text("Extras", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.width(58.dp))
+                OverlayToggleChip("AF-Rahmen live", settings.showCameraFocusFrames) {
+                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    onToggleFocusFrames()
+                }
+                OverlayToggleChip("720p Clips", settings.recordProxyVideo) {
+                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    onToggleProxyVideo()
                 }
             }
         }

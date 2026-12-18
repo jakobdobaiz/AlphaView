@@ -74,6 +74,8 @@ fun ConnectAndSettingsDialog(
     onSelectZebraLevel: (ZebraLevel) -> Unit,
     onToggleZebraShadows: (Boolean) -> Unit,
     onToggleHistogram: (Boolean) -> Unit,
+    onToggleFocusFrames: (Boolean) -> Unit,
+    onToggleProxyVideo: (Boolean) -> Unit,
     onUpdateOverlays: (OverlaySettings) -> Unit,
     onSelectPostviewQuality: (PostviewTransferQuality) -> Unit,
     onExportPdf: () -> Unit,
@@ -234,6 +236,44 @@ fun ConnectAndSettingsDialog(
                     Switch(
                         checked = settings.histogramEnabled,
                         onCheckedChange = onToggleHistogram,
+                    )
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Kamera-Fokusrahmen spiegeln", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                        Text(
+                            "Zeigt aktive AF-Felder und Gesichtserkennung der ILCE-6600 live im Bild.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    Switch(
+                        checked = settings.showCameraFocusFrames,
+                        onCheckedChange = onToggleFocusFrames,
+                    )
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("720p Video-Clips für Galerie", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                        Text(
+                            "Speichert bei Videoaufnahmen automatisch eine leichte 720p-MP4-Vorschau für Social Media.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    Switch(
+                        checked = settings.recordProxyVideo,
+                        onCheckedChange = onToggleProxyVideo,
                     )
                 }
 

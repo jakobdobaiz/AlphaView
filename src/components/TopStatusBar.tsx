@@ -22,7 +22,9 @@ export function TopStatusBar({
   onOpenAndroidExport,
   onDownloadAndroidZip,
 }: TopStatusBarProps) {
-  const isVideo = telemetry.shootMode === 'movie' || telemetry.isRecording;
+  const recState = telemetry.recordingState;
+  const isConfirmedRec = recState === 'recording';
+  const isVideo = telemetry.shootMode === 'movie' || recState !== 'idle';
   const bars = telemetry.connected ? telemetry.wifiSignalBars : 0;
   const barColor = !telemetry.connected
     ? 'rgba(217, 48, 37, 0.65)'
@@ -40,6 +42,21 @@ export function TopStatusBar({
         ? 'USB'
         : 'Live';
 
+  const modeBg =
+    recState === 'recording'
+      ? 'var(--av-rec)'
+      : recState === 'starting'
+        ? '#D9822B'
+        : 'var(--av-surface)';
+  const modeBorder =
+    recState === 'recording'
+      ? 'var(--av-rec)'
+      : recState === 'starting'
+        ? '#D9822B'
+        : 'var(--av-border)';
+  const modeFg =
+    recState === 'recording' || recState === 'starting' ? '#ffffff' : 'var(--av-text)';
+
   return (
     <header
       className="flex items-center justify-between gap-1.5 sm:gap-3 px-2.5 sm:px-4 h-11 shrink-0 border-b"
@@ -54,23 +71,23 @@ export function TopStatusBar({
         <div
           data-testid="detected-camera-mode"
           aria-label={`Erkannter Kameramodus: ${telemetry.cameraModeLabel}`}
-          className="flex items-center gap-1.5 h-7 px-2 rounded-lg border shrink-0 whitespace-nowrap"
+          className="flex items-center gap-1.5 h-7 px-2 rounded-lg border shrink-0 whitespace-nowrap transition-colors"
           style={{
-            backgroundColor: telemetry.isRecording ? 'var(--av-rec)' : 'var(--av-surface)',
-            borderColor: telemetry.isRecording ? 'var(--av-rec)' : 'var(--av-border)',
-            color: telemetry.isRecording ? '#ffffff' : 'var(--av-text)',
+            backgroundColor: modeBg,
+            borderColor: modeBorder,
+            color: modeFg,
           }}
         >
           {isVideo ? (
             <Video
               className="w-3.5 h-3.5 shrink-0"
-              style={{ color: telemetry.isRecording ? '#ffffff' : 'var(--av-accent)' }}
+              style={{ color: isConfirmedRec || recState === 'starting' ? '#ffffff' : 'var(--av-accent)' }}
               aria-hidden="true"
             />
           ) : (
             <Camera
               className="w-3.5 h-3.5 shrink-0"
-              style={{ color: telemetry.isRecording ? '#ffffff' : 'var(--av-accent)' }}
+              style={{ color: isConfirmedRec ? '#ffffff' : 'var(--av-accent)' }}
               aria-hidden="true"
             />
           )}
@@ -160,15 +177,31 @@ export function TopStatusBar({
           />
         </button>
 
-        {telemetry.isRecording && (
+        {recState !== 'idle' && (
           <div
             data-testid="rec-timer-badge"
-            className="flex items-center gap-1.5 px-2 py-1 rounded-lg font-telemetry text-[11px] sm:text-xs font-bold text-white"
-            style={{ backgroundColor: 'var(--av-rec)' }}
+            className="flex items-center gap-1.5 px-2 py-1 rounded-lg font-telemetry text-[11px] sm:text-xs font-bold text-white whitespace-nowrap"
+            style={{
+              backgroundColor:
+                recState === 'recording'
+                  ? 'var(--av-rec)'
+                  : recState === 'starting'
+                    ? '#D9822B'
+                    : '#4B5563',
+            }}
             aria-live="polite"
           >
-            <span className="w-1.5 h-1.5 rounded-full bg-white" aria-hidden="true" />
-            <span>{formatRecTimer(telemetry.recSeconds)}</span>
+            <span
+              className={`w-1.5 h-1.5 rounded-full bg-white ${isConfirmedRec ? 'animate-pulse' : ''}`}
+              aria-hidden="true"
+            />
+            <span>
+              {recState === 'recording'
+                ? `REC ${formatRecTimer(telemetry.recSeconds)}`
+                : recState === 'starting'
+                  ? 'Starte…'
+                  : 'Stoppe…'}
+            </span>
           </div>
         )}
 

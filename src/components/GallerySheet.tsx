@@ -6,6 +6,7 @@ import {
   ChevronLeft,
   ChevronRight,
   Download,
+  Film,
   GalleryHorizontalEnd,
   LayoutGrid,
   List,
@@ -16,11 +17,13 @@ import {
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
-import { formatFileSize } from '../core/monitorMath';
-import type { CapturedPhoto, GalleryViewMode } from '../core/types';
+import { formatFileSize, formatRecTimer } from '../core/monitorMath';
+import type { CapturedPhoto, CapturedVideoClip, GalleryViewMode } from '../core/types';
 
 interface GallerySheetProps {
   photos: CapturedPhoto[];
+  videos: CapturedVideoClip[];
+  initialTab?: 'photos' | 'videos';
   viewMode: GalleryViewMode;
   onChangeViewMode: (mode: GalleryViewMode) => void;
   onSaveHq: (photo: CapturedPhoto) => void;
@@ -28,6 +31,9 @@ interface GallerySheetProps {
   onSharePhoto: (photo: CapturedPhoto) => void;
   onDeletePhoto: (photoId: string) => void;
   onDeleteMultiple: (photoIds: string[]) => void;
+  onSaveVideo: (clip: CapturedVideoClip) => void;
+  onShareVideo: (clip: CapturedVideoClip) => void;
+  onDeleteVideo: (clipId: string) => void;
   onCaptureNew: () => void;
   onClose: () => void;
 }
@@ -45,6 +51,8 @@ const VIEW_MODES: ReadonlyArray<{
 
 export function GallerySheet({
   photos,
+  videos,
+  initialTab = 'photos',
   viewMode,
   onChangeViewMode,
   onSaveHq,
@@ -52,16 +60,20 @@ export function GallerySheet({
   onSharePhoto,
   onDeletePhoto,
   onDeleteMultiple,
+  onSaveVideo,
+  onShareVideo,
+  onDeleteVideo,
   onCaptureNew,
   onClose,
 }: GallerySheetProps) {
+  const [mediaTab, setMediaTab] = useState<'photos' | 'videos'>(initialTab);
   const [selectedId, setSelectedId] = useState<string | null>(photos[0]?.id ?? null);
   const [multiSelected, setMultiSelected] = useState<Set<string>>(new Set());
   const [zoom2x, setZoom2x] = useState(false);
 
   const longPressTimerRef = useRef<number | null>(null);
   const longPressTriggeredRef = useRef(false);
-  const selectionMode = multiSelected.size > 0;
+  const selectionMode = mediaTab === 'photos' && multiSelected.size > 0;
 
   useEffect(() => {
     if (photos.length === 0) {
@@ -217,14 +229,18 @@ export function GallerySheet({
               <div className="flex items-center justify-between gap-2 min-w-0">
                 <div className="min-w-0">
                   <h2 className="text-base font-bold truncate">
-                    {viewMode === 'single' && activePhoto
-                      ? activePhoto.filename
-                      : 'Kamera-Galerie (Original-HQ)'}
+                    {mediaTab === 'videos'
+                      ? '720p Video-Clips (Social Media)'
+                      : viewMode === 'single' && activePhoto
+                        ? activePhoto.filename
+                        : 'Kamera-Galerie (Original-HQ)'}
                   </h2>
                   <p className="text-xs font-telemetry truncate" style={{ color: 'var(--av-text-muted)' }}>
-                    {activePhoto && (viewMode === 'single' || viewMode === 'preview')
-                      ? `${activeIndex + 1} / ${photos.length} · ${activePhoto.width}×${activePhoto.height} · ${formatFileSize(activePhoto.hqSizeBytes)} · ${activePhoto.shutterSpeed} · F${activePhoto.fNumber} · ISO ${activePhoto.iso}`
-                      : `${photos.length} ${photos.length === 1 ? 'Foto' : 'Fotos'} · Lange drücken für Auswahl`}
+                    {mediaTab === 'videos'
+                      ? `${videos.length} ${videos.length === 1 ? 'Clip' : 'Clips'} · Kompakt 720p für sofortiges Teilen`
+                      : activePhoto && (viewMode === 'single' || viewMode === 'preview')
+                        ? `${activeIndex + 1} / ${photos.length} · ${activePhoto.width}×${activePhoto.height} · ${formatFileSize(activePhoto.hqSizeBytes)} · ${activePhoto.shutterSpeed} · F${activePhoto.fNumber} · ISO ${activePhoto.iso}`
+                        : `${photos.length} ${photos.length === 1 ? 'Foto' : 'Fotos'} · Lange drücken für Auswahl`}
                   </p>
                 </div>
 
@@ -243,7 +259,52 @@ export function GallerySheet({
               </div>
 
               <div className="flex items-center gap-2 shrink-0 overflow-x-auto av-scroll-x">
-                {photos.length > 0 && (
+                {/* Fotos / Videos Switcher */}
+                <div
+                  role="tablist"
+                  aria-label="Medientyp wählen"
+                  className="flex items-center gap-1 p-1 rounded-xl border shrink-0"
+                  style={{
+                    backgroundColor: 'var(--av-surface)',
+                    borderColor: 'var(--av-border)',
+                  }}
+                >
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={mediaTab === 'photos'}
+                    data-testid="gallery-tab-photos"
+                    onClick={() => setMediaTab('photos')}
+                    className="min-h-[36px] px-2.5 rounded-lg text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap transition-colors"
+                    style={{
+                      backgroundColor: mediaTab === 'photos' ? 'var(--av-accent)' : 'transparent',
+                      color: mediaTab === 'photos' ? 'var(--av-accent-fg)' : 'var(--av-text)',
+                    }}
+                  >
+                    <Camera className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                    <span>Fotos ({photos.length})</span>
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={mediaTab === 'videos'}
+                    data-testid="gallery-tab-videos"
+                    onClick={() => {
+                      setMultiSelected(new Set());
+                      setMediaTab('videos');
+                    }}
+                    className="min-h-[36px] px-2.5 rounded-lg text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap transition-colors"
+                    style={{
+                      backgroundColor: mediaTab === 'videos' ? 'var(--av-accent)' : 'transparent',
+                      color: mediaTab === 'videos' ? 'var(--av-accent-fg)' : 'var(--av-text)',
+                    }}
+                  >
+                    <Film className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                    <span>Videos ({videos.length})</span>
+                  </button>
+                </div>
+
+                {mediaTab === 'photos' && photos.length > 0 && (
                   <button
                     type="button"
                     data-testid="gallery-multiselect-btn"
@@ -259,40 +320,42 @@ export function GallerySheet({
                   </button>
                 )}
 
-                <div
-                  role="tablist"
-                  aria-label="Galerie-Ansicht wählen"
-                  className="flex items-center gap-1 p-1 rounded-xl border shrink-0"
-                  style={{
-                    backgroundColor: 'var(--av-surface)',
-                    borderColor: 'var(--av-border)',
-                  }}
-                >
-                  {VIEW_MODES.map(({ id, label, Icon }) => {
-                    const active = viewMode === id;
-                    return (
-                      <button
-                        key={id}
-                        type="button"
-                        role="tab"
-                        aria-selected={active}
-                        data-testid={`gallery-view-${id}`}
-                        onClick={() => {
-                          setZoom2x(false);
-                          onChangeViewMode(id);
-                        }}
-                        className="min-h-[36px] px-2.5 rounded-lg text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap transition-colors"
-                        style={{
-                          backgroundColor: active ? 'var(--av-accent)' : 'transparent',
-                          color: active ? 'var(--av-accent-fg)' : 'var(--av-text)',
-                        }}
-                      >
-                        <Icon className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-                        <span>{label}</span>
-                      </button>
-                    );
-                  })}
-                </div>
+                {mediaTab === 'photos' && (
+                  <div
+                    role="tablist"
+                    aria-label="Galerie-Ansicht wählen"
+                    className="flex items-center gap-1 p-1 rounded-xl border shrink-0"
+                    style={{
+                      backgroundColor: 'var(--av-surface)',
+                      borderColor: 'var(--av-border)',
+                    }}
+                  >
+                    {VIEW_MODES.map(({ id, label, Icon }) => {
+                      const active = viewMode === id;
+                      return (
+                        <button
+                          key={id}
+                          type="button"
+                          role="tab"
+                          aria-selected={active}
+                          data-testid={`gallery-view-${id}`}
+                          onClick={() => {
+                            setZoom2x(false);
+                            onChangeViewMode(id);
+                          }}
+                          className="min-h-[36px] px-2.5 rounded-lg text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap transition-colors"
+                          style={{
+                            backgroundColor: active ? 'var(--av-accent)' : 'transparent',
+                            color: active ? 'var(--av-accent-fg)' : 'var(--av-text)',
+                          }}
+                        >
+                          <Icon className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                          <span>{label}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
 
                 <button
                   type="button"
@@ -311,8 +374,106 @@ export function GallerySheet({
           )}
         </div>
 
-        {/* Empty State */}
-        {photos.length === 0 ? (
+        {/* Videos Tab OR Photo Views */}
+        {mediaTab === 'videos' ? (
+          videos.length === 0 ? (
+            <div
+              data-testid="gallery-videos-empty"
+              className="flex-1 flex flex-col items-center justify-center p-8 text-center gap-3"
+            >
+              <Film className="w-10 h-10 opacity-45" aria-hidden="true" />
+              <p className="text-sm font-semibold">Noch keine 720p Video-Clips</p>
+              <p className="text-xs max-w-md leading-relaxed" style={{ color: 'var(--av-text-muted)' }}>
+                Sobald eine Videoaufnahme aktiv läuft, schneidet AlphaView automatisch einen kompakten
+                720p-Clip (~25 MB/Min.) für schnelles Social-Media-Teilen mit – ganz ohne das Kamera-WLAN zu bremsen.
+              </p>
+            </div>
+          ) : (
+            <div
+              data-testid="gallery-videos-grid"
+              className="flex-1 overflow-y-auto p-4 grid grid-cols-1 sm:grid-cols-2 gap-4 content-start"
+            >
+              {videos.map((clip) => (
+                <article
+                  key={clip.id}
+                  data-testid="gallery-video-card"
+                  className="rounded-xl border overflow-hidden flex flex-col"
+                  style={{
+                    backgroundColor: 'var(--av-surface)',
+                    borderColor: 'var(--av-border)',
+                  }}
+                >
+                  <div className="relative aspect-video bg-black overflow-hidden">
+                    <video
+                      src={clip.blobUrl}
+                      poster={clip.thumbUrl || undefined}
+                      controls
+                      playsInline
+                      className="w-full h-full object-contain"
+                    />
+                  </div>
+                  <div className="p-3 space-y-2.5 flex-1 flex flex-col justify-between">
+                    <div className="space-y-0.5">
+                      <div className="text-xs font-semibold truncate">{clip.filename}</div>
+                      <div
+                        className="text-[11px] font-telemetry"
+                        style={{ color: 'var(--av-text-muted)' }}
+                      >
+                        720p Proxy · {formatRecTimer(clip.durationSec)} · {formatFileSize(clip.sizeBytes)}
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        data-testid="video-save-btn"
+                        onClick={() => onSaveVideo(clip)}
+                        className="flex-1 min-h-[42px] px-3 rounded-xl text-xs font-semibold flex items-center justify-center gap-1.5 whitespace-nowrap"
+                        style={{
+                          backgroundColor: 'var(--av-accent)',
+                          color: 'var(--av-accent-fg)',
+                        }}
+                      >
+                        {clip.savedToGallery ? (
+                          <Check className="w-3.5 h-3.5" aria-hidden="true" />
+                        ) : (
+                          <Download className="w-3.5 h-3.5" aria-hidden="true" />
+                        )}
+                        <span>{clip.savedToGallery ? 'Gespeichert' : 'Speichern'}</span>
+                      </button>
+                      <button
+                        type="button"
+                        data-testid="video-share-btn"
+                        onClick={() => onShareVideo(clip)}
+                        aria-label={`Video ${clip.filename} teilen`}
+                        className="min-h-[42px] px-3 rounded-xl border text-xs font-semibold flex items-center justify-center gap-1.5 whitespace-nowrap"
+                        style={{
+                          backgroundColor: 'var(--av-bg)',
+                          borderColor: 'var(--av-border)',
+                        }}
+                      >
+                        <Share2 className="w-3.5 h-3.5" aria-hidden="true" />
+                        <span>Teilen</span>
+                      </button>
+                      <button
+                        type="button"
+                        data-testid="video-delete-btn"
+                        onClick={() => onDeleteVideo(clip.id)}
+                        aria-label={`Video ${clip.filename} löschen`}
+                        className="min-h-[42px] min-w-[42px] rounded-xl border flex items-center justify-center shrink-0"
+                        style={{
+                          backgroundColor: 'var(--av-bg)',
+                          borderColor: 'var(--av-border)',
+                        }}
+                      >
+                        <Trash2 className="w-4 h-4" aria-hidden="true" />
+                      </button>
+                    </div>
+                  </div>
+                </article>
+              ))}
+            </div>
+          )
+        ) : photos.length === 0 ? (
           <div className="flex-1 flex flex-col items-center justify-center p-8 text-center gap-4">
             <p className="text-sm max-w-md" style={{ color: 'var(--av-text-muted)' }}>
               Noch keine Aufnahmen im Zwischenspeicher. Ausgelöste Fotos werden asynchron im

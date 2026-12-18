@@ -1,0 +1,56 @@
+name: AlphaView Windows App bauen (Surface Pro 12 & PC)
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build-windows-exe:
+    runs-on: windows-latest
+    steps:
+      - name: Code auschecken
+        uses: actions/checkout@v4
+
+      - name: Node.js 22 einrichten
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Web-Abhängigkeiten installieren & AlphaView Frontend bauen
+        run: |
+          npm install --no-audit --no-fund
+          npm run build
+
+      - name: Frontend-Dateien & App-Icon für Windows-App kopieren
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path desktop\renderer-dist, desktop\assets | Out-Null
+          Copy-Item -Path dist\* -Destination desktop\renderer-dist -Recurse -Force
+          Copy-Item -Path public\pwa-512x512.png -Destination desktop\assets\icon.png -Force
+
+      - name: Sony WLAN-Bridge & Stream-Parser testen
+        run: node --test desktop/sonyBridge.test.cjs
+
+      - name: Electron & Windows-Builder installieren
+        working-directory: desktop
+        run: npm install --no-audit --no-fund
+
+      - name: AlphaView Windows-EXE bauen (Surface Pro 12 ARM64 & Standard x64)
+        working-directory: desktop
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: false
+        run: npm run dist:win:all
+
+      - name: Fertige Surface Pro 12 ARM64 EXE bereitstellen
+        uses: actions/upload-artifact@v4
+        with:
+          name: AlphaView-SurfacePro12-ARM64-EXE
+          path: desktop/release/AlphaView-Windows-arm64.exe
+          if-no-files-found: error
+
+      - name: Fertige Windows x64 EXE bereitstellen
+        uses: actions/upload-artifact@v4
+        with:
+          name: AlphaView-Windows-x64-EXE
+          path: desktop/release/AlphaView-Windows-x64.exe
+          if-no-files-found: error

@@ -53,6 +53,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -73,9 +74,12 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import de.alphaview.monitor.model.ActiveTransportKind
 import de.alphaview.monitor.model.ExposureParam
+import de.alphaview.monitor.model.FocusMode
 import de.alphaview.monitor.model.GalleryViewMode
 import de.alphaview.monitor.model.LiveViewFrame
+import de.alphaview.monitor.model.MeteringMode
 import de.alphaview.monitor.model.OverlaySettings
+import de.alphaview.monitor.model.RecordingState
 import de.alphaview.monitor.model.ToastBannerState
 import de.alphaview.monitor.model.ToastKind
 import de.alphaview.monitor.model.TransportMode
@@ -87,8 +91,10 @@ import de.alphaview.monitor.ui.ConnectAndSettingsDialog
 import de.alphaview.monitor.ui.GalleryBrowserSheet
 import de.alphaview.monitor.ui.theme.AlphaViewTheme
 import de.alphaview.monitor.ui.theme.SignalRecRed
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
 import kotlin.math.abs
 import kotlin.math.roundToInt
@@ -110,6 +116,7 @@ class MainActivity : ComponentActivity() {
         val app = application as AlphaViewApplication
         val settingsRepo = app.settingsRepo
         val photoRepo = app.photoRepo
+        val videoRepo = app.videoRepo
         val pdfExporter = app.pdfExporter
         val wifiTransport = app.wifiTransport
         val transportManager = app.transportManager
@@ -117,6 +124,7 @@ class MainActivity : ComponentActivity() {
         setContent {
             val settings by settingsRepo.settingsFlow.collectAsState(initial = UserSettings())
             val photos by photoRepo.photos.collectAsState()
+            val videos by videoRepo.clips.collectAsState()
             val logs by app.logs.collectAsState()
             val scope = rememberCoroutineScope()
             val lifecycleOwner = LocalLifecycleOwner.current
@@ -124,6 +132,8 @@ class MainActivity : ComponentActivity() {
             var activeTransport by remember { mutableStateOf(transportManager.current()) }
             val cameraState by activeTransport.state.collectAsState()
             var latestFrame by remember { mutableStateOf<LiveViewFrame?>(null) }
+            val latestRecordProxy by rememberUpdatedState(settings.recordProxyVideo)
+            val latestRecState by rememberUpdatedState(cameraState.recordingState)
 
             var showGallery by remember { mutableStateOf(false) }
             var showSettings by remember { mutableStateOf(false) }
@@ -237,9 +247,35 @@ class MainActivity : ComponentActivity() {
                 )
             }
 
+            // Automatische 720p Social-Media-Proxy-Aufnahme während bestätigter Kamera-Videoaufnahme
+            var proxyRecordingActive by remember { mutableStateOf(false) }
+            LaunchedEffect(cameraState.recordingState, settings.recordProxyVideo) {
+                val shouldRecord = cameraState.recordingState == RecordingState.RECORDING && settings.recordProxyVideo
+                if (shouldRecord && !proxyRecordingActive) {
+                    val started = withContext(Dispatchers.Default) { videoRepo.startProxyRecording() }
+                    proxyRecordingActive = started
+                } else if (!shouldRecord && proxyRecordingActive) {
+                    proxyRecordingActive = false
+                    val savedClip = videoRepo.stopAndSaveProxyRecording()
+                    if (savedClip != null) {
+                        val mb = savedClip.sizeBytes / (1024f * 1024f)
+                        showToast(
+                            text = "720p Video-Clip bereit (${"%.1f".format(mb)} MB) · Tippen für Galerie",
+                            kind = ToastKind.SUCCESS,
+                            previewFile = savedClip.thumbFile,
+                        )
+                    }
+                }
+            }
+
             LaunchedEffect(activeTransport) {
                 activeTransport.liveViewFrames.collect { frame ->
                     latestFrame = frame
+                    if (latestRecState == RecordingState.RECORDING && latestRecordProxy) {
+                        withContext(Dispatchers.Default) {
+                            videoRepo.submitLiveViewFrame(frame.bitmap)
+                        }
+                    }
                 }
             }
 
@@ -258,6 +294,7 @@ class MainActivity : ComponentActivity() {
                         showGallery -> {
                             GalleryBrowserSheet(
                                 photos = photos,
+                                videos = videos,
                                 viewMode = galleryViewMode,
                                 onChangeViewMode = { galleryViewMode = it },
                                 onSaveHq = { photo ->
@@ -299,6 +336,31 @@ class MainActivity : ComponentActivity() {
                                 onDeleteMultiple = { ids ->
                                     photoRepo.deletePhotos(ids)
                                     showToast("${ids.size} Bilder entfernt", ToastKind.INFO)
+                                },
+                                onSaveVideo = { clip ->
+                                    scope.launch {
+                                        showToast("Speichere 720p Video…", ToastKind.LOADING)
+                                        val ok = videoRepo.saveClipToMediaStore(clip)
+                                        showToast(
+                                            if (ok) "Video in Filme/AlphaView gespeichert" else "Video-Speichern fehlgeschlagen",
+                                            if (ok) ToastKind.SUCCESS else ToastKind.ERROR,
+                                            previewFile = if (ok) clip.thumbFile else null,
+                                        )
+                                    }
+                                },
+                                onShareVideo = { clip ->
+                                    val intent = videoRepo.buildShareClipIntent(clip)
+                                    if (intent != null) {
+                                        runCatching {
+                                            startActivity(Intent.createChooser(intent, "AlphaView 720p Clip teilen"))
+                                        }
+                                    } else {
+                                        showToast("Video zum Teilen nicht gefunden", ToastKind.ERROR)
+                                    }
+                                },
+                                onDeleteVideo = { clipId ->
+                                    videoRepo.deleteClip(clipId)
+                                    showToast("Video-Clip entfernt", ToastKind.INFO)
                                 },
                                 onClose = { showGallery = false },
                             )
@@ -352,6 +414,12 @@ class MainActivity : ComponentActivity() {
                                 onToggleHistogram = { enabled ->
                                     scope.launch { settingsRepo.update { it.copy(histogramEnabled = enabled) } }
                                 },
+                                onToggleFocusFrames = { enabled ->
+                                    scope.launch { settingsRepo.update { it.copy(showCameraFocusFrames = enabled) } }
+                                },
+                                onToggleProxyVideo = { enabled ->
+                                    scope.launch { settingsRepo.update { it.copy(recordProxyVideo = enabled) } }
+                                },
                                 onUpdateOverlays = { nextOverlays ->
                                     scope.launch { settingsRepo.update { it.copy(overlays = nextOverlays) } }
                                 },
@@ -395,7 +463,7 @@ class MainActivity : ComponentActivity() {
                                 cameraState = cameraState,
                                 settings = settings,
                                 currentFrame = latestFrame,
-                                photoCount = photos.size,
+                                photoCount = photos.size + videos.size,
                                 cleanMode = cleanMode,
                                 showExposurePanel = showExposurePanel,
                                 shutterFlashTick = shutterFlashTick,
@@ -416,6 +484,30 @@ class MainActivity : ComponentActivity() {
                                             )
                                         }
                                     }
+                                },
+                                onTriggerRefocus = {
+                                    scope.launch { activeTransport.triggerRefocus() }
+                                },
+                                onSelectFocusMode = { mode: FocusMode ->
+                                    scope.launch { activeTransport.setFocusMode(mode) }
+                                },
+                                onSelectWhiteBalance = { wb ->
+                                    scope.launch { activeTransport.setWhiteBalance(wb) }
+                                },
+                                onSelectDriveMode = { drive ->
+                                    scope.launch { activeTransport.setDriveMode(drive) }
+                                },
+                                onSelectSelfTimer = { sec ->
+                                    scope.launch { activeTransport.setSelfTimer(sec) }
+                                },
+                                onSelectMeteringMode = { mode: MeteringMode ->
+                                    scope.launch { activeTransport.setMeteringMode(mode) }
+                                },
+                                onToggleFocusFrames = {
+                                    scope.launch { settingsRepo.update { it.copy(showCameraFocusFrames = !it.showCameraFocusFrames) } }
+                                },
+                                onToggleProxyVideo = {
+                                    scope.launch { settingsRepo.update { it.copy(recordProxyVideo = !it.recordProxyVideo) } }
                                 },
                                 onSelectExposureValue = { param, value ->
                                     scope.launch {

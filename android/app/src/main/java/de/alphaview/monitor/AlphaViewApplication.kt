@@ -4,6 +4,7 @@ import android.app.Application
 import de.alphaview.monitor.data.PhotoCacheRepository
 import de.alphaview.monitor.data.ProtocolPdfExporter
 import de.alphaview.monitor.data.SettingsRepository
+import de.alphaview.monitor.data.VideoClipRepository
 import de.alphaview.monitor.model.DiagnosticLog
 import de.alphaview.monitor.model.LogTag
 import de.alphaview.monitor.transport.TransportManager
@@ -18,7 +19,7 @@ import java.util.Date
 import java.util.Locale
 
 /**
- * Prozessweiter Halter für Kamera-Transport, Foto-Cache und Diagnoseprotokoll.
+ * Prozessweiter Halter für Kamera-Transport, Foto- & Video-Cache und Diagnoseprotokoll.
  * Dadurch bleibt die Verbindung zur Sony ILCE-6600 auch bei kurzen Fensterwechseln
  * oder Activity-Neustarts (z. B. beim Drehen oder Teilen) stabil erhalten.
  */
@@ -27,6 +28,8 @@ class AlphaViewApplication : Application() {
     lateinit var settingsRepo: SettingsRepository
         private set
     lateinit var photoRepo: PhotoCacheRepository
+        private set
+    lateinit var videoRepo: VideoClipRepository
         private set
     lateinit var pdfExporter: ProtocolPdfExporter
         private set
@@ -42,6 +45,7 @@ class AlphaViewApplication : Application() {
         super.onCreate()
         settingsRepo = SettingsRepository(applicationContext)
         photoRepo = PhotoCacheRepository(applicationContext)
+        videoRepo = VideoClipRepository(applicationContext)
         pdfExporter = ProtocolPdfExporter(applicationContext)
         wifiTransport = SonyWifiTransport(applicationContext, photoRepo)
         transportManager = TransportManager(

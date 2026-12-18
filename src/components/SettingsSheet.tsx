@@ -393,6 +393,66 @@ export function SettingsSheet({
                   </span>
                 </button>
 
+                <button
+                  type="button"
+                  aria-pressed={settings.showCameraFocusFrames}
+                  data-testid="settings-focus-frames-toggle"
+                  onClick={() =>
+                    onUpdateSettings({ showCameraFocusFrames: !settings.showCameraFocusFrames })
+                  }
+                  className="w-full min-h-[52px] px-3.5 py-2.5 rounded-xl border flex items-center justify-between gap-3 text-left transition-colors"
+                  style={{
+                    backgroundColor: settings.showCameraFocusFrames ? 'var(--av-accent-soft)' : 'var(--av-surface)',
+                    borderColor: settings.showCameraFocusFrames ? 'var(--av-accent)' : 'var(--av-border)',
+                  }}
+                >
+                  <div>
+                    <div className="text-sm font-semibold">Kamera-Fokusrahmen live spiegeln</div>
+                    <div className="text-xs" style={{ color: 'var(--av-text-muted)' }}>
+                      Zeigt aktive AF-Felder und Gesichtserkennung der Sony direkt im Livebild.
+                    </div>
+                  </div>
+                  <span
+                    className="px-2.5 py-1 rounded-lg text-xs font-bold shrink-0"
+                    style={{
+                      backgroundColor: settings.showCameraFocusFrames ? 'var(--av-accent)' : 'var(--av-bg)',
+                      color: settings.showCameraFocusFrames ? 'var(--av-accent-fg)' : 'var(--av-text-muted)',
+                    }}
+                  >
+                    {settings.showCameraFocusFrames ? 'AN' : 'AUS'}
+                  </span>
+                </button>
+
+                <button
+                  type="button"
+                  aria-pressed={settings.recordProxyVideo}
+                  data-testid="settings-proxy-video-toggle"
+                  onClick={() =>
+                    onUpdateSettings({ recordProxyVideo: !settings.recordProxyVideo })
+                  }
+                  className="w-full min-h-[52px] px-3.5 py-2.5 rounded-xl border flex items-center justify-between gap-3 text-left transition-colors"
+                  style={{
+                    backgroundColor: settings.recordProxyVideo ? 'var(--av-accent-soft)' : 'var(--av-surface)',
+                    borderColor: settings.recordProxyVideo ? 'var(--av-accent)' : 'var(--av-border)',
+                  }}
+                >
+                  <div>
+                    <div className="text-sm font-semibold">720p Video-Clips für Galerie &amp; Social Media</div>
+                    <div className="text-xs" style={{ color: 'var(--av-text-muted)' }}>
+                      Speichert bei laufender Aufnahme automatisch einen leichten 720p-Clip ohne WLAN-Verzögerung.
+                    </div>
+                  </div>
+                  <span
+                    className="px-2.5 py-1 rounded-lg text-xs font-bold shrink-0"
+                    style={{
+                      backgroundColor: settings.recordProxyVideo ? 'var(--av-accent)' : 'var(--av-bg)',
+                      color: settings.recordProxyVideo ? 'var(--av-accent-fg)' : 'var(--av-text-muted)',
+                    }}
+                  >
+                    {settings.recordProxyVideo ? 'AN' : 'AUS'}
+                  </span>
+                </button>
+
                 <p className="text-xs" style={{ color: 'var(--av-text-muted)' }}>
                   Tipp: Im Monitor das Raster-Symbol lange gedrückt halten für Schnellauswahl, Spiegeln, Drehen &amp; direktes Verschieben im Bild.
                 </p>

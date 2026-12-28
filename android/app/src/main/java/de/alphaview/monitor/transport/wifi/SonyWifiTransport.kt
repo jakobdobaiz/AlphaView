@@ -99,6 +99,8 @@ class SonyWifiTransport(
     )
     val captureEvents: Flow<CaptureEvent> = _captureEvents.asSharedFlow()
 
+    fun hasExistingCameraWifi(): Boolean = wifiBinder.hasExistingCameraWifi()
+
     @Volatile
     private var rpcClient: OkHttpClient = wifiBinder.createBoundOkHttpClient(null, 3L, 4L, 4L)
     @Volatile

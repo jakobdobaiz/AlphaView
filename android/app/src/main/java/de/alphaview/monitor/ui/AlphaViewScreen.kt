@@ -542,11 +542,17 @@ private fun SubtleWifiSignalLatency(
             }
         }
 
+        val mediumTag = when (transportKind) {
+            ActiveTransportKind.USB -> "USB"
+            ActiveTransportKind.WIFI -> "WLAN"
+            ActiveTransportKind.DEMO -> "Demo"
+            ActiveTransportKind.DISCONNECTED -> "Getrennt"
+        }
         val latencyLabel = when {
             !connected -> "Getrennt"
-            latencyMs != null -> "${latencyMs}ms"
-            transportKind == ActiveTransportKind.USB -> "USB"
-            else -> "Live"
+            transportKind == ActiveTransportKind.DEMO -> "Demo"
+            latencyMs != null -> "$mediumTag · ${latencyMs}ms"
+            else -> mediumTag
         }
         Text(
             text = if (showFps && connected && fps > 0) "$latencyLabel · ${fps}fps" else latencyLabel,

@@ -148,7 +148,7 @@ export function MonitorViewport({
     };
   }, [onCanvasReady, telemetry.connected, imageRect.width]);
 
-  // 25-30 FPS LiveView render loop
+  // Native-refresh LiveView render loop (preserves full Sony "L" 1024×680 LiveView resolution)
   useEffect(() => {
     if (!sourceCanvasRef.current) {
       const off = document.createElement('canvas');
@@ -157,56 +157,93 @@ export function MonitorViewport({
       sourceCanvasRef.current = off;
     }
 
-    let timerId = 0;
+    let rafId = 0;
+    let hiddenTimerId = 0;
     let cancelled = false;
+    let lastLiveBmp: ImageBitmap | null = null;
+    let lastShaderKey = '';
+    let lastDemoRenderMs = 0;
+
+    const scheduleNext = () => {
+      if (cancelled) return;
+      if (document.hidden) {
+        hiddenTimerId = window.setTimeout(tick, 200);
+      } else {
+        rafId = window.requestAnimationFrame(tick);
+      }
+    };
 
     const tick = () => {
       if (cancelled) return;
-      if (document.hidden) {
-        timerId = window.setTimeout(tick, 250);
-        return;
-      }
       const now = performance.now();
       const curTel = telemetryRef.current;
       const curSet = settingsRef.current;
       const displayCanvas = displayCanvasRef.current;
       const sourceCanvas = sourceCanvasRef.current;
       if (displayCanvas && sourceCanvas && curTel.connected) {
-        const sCtx = sourceCanvas.getContext('2d', { willReadFrequently: true });
-        if (sCtx) {
-          const timeSec = now / 1000;
-          const liveBmp = curTel.transportKind === 'wifi' ? getLiveFrameRef.current?.() ?? null : null;
-          if (liveBmp) {
-            sCtx.clearRect(0, 0, STREAM_W, STREAM_H);
-            sCtx.drawImage(liveBmp, 0, 0, STREAM_W, STREAM_H);
-          } else {
-            renderDemoScene(sCtx, STREAM_W, STREAM_H, curTel, timeSec);
-          }
-          applyMonitorShaders(sourceCanvas, displayCanvas, {
-            peakingEnabled: curSet.peakingEnabled,
-            peakingColor: curSet.peakingColor,
-            peakingSensitivity: curSet.peakingSensitivity,
-            zebraEnabled: curSet.zebraEnabled,
-            zebraLevel: curSet.zebraLevel,
-            zebraShadowsEnabled: curSet.zebraShadowsEnabled,
-            mirrorEnabled: curSet.mirrorEnabled,
-            timeSec,
-          });
+        const liveBmp = curTel.transportKind === 'wifi' ? getLiveFrameRef.current?.() ?? null : null;
+        const shaderKey = `${curSet.peakingEnabled}|${curSet.peakingColor}|${curSet.peakingSensitivity}|${curSet.zebraEnabled}|${curSet.zebraLevel}|${curSet.zebraShadowsEnabled}|${curSet.mirrorEnabled}`;
 
-          frameTickRef.current++;
-          if (curSet.histogramEnabled && frameTickRef.current % 5 === 0) {
-            const img = sCtx.getImageData(0, 0, STREAM_W, STREAM_H);
-            setHistogram(computeHistogramFromRgba(img.data, STREAM_W, STREAM_H, 48));
+        // Skip redundant software redraws when the exact same Wi-Fi frame is still active and shaders are static
+        const shouldSkipWifiRedraw =
+          liveBmp !== null &&
+          liveBmp === lastLiveBmp &&
+          shaderKey === lastShaderKey &&
+          !curSet.zebraEnabled;
+        const shouldSkipDemoRedraw = liveBmp === null && now - lastDemoRenderMs < 32;
+
+        if (!shouldSkipWifiRedraw && !shouldSkipDemoRedraw) {
+          const targetW = liveBmp && liveBmp.width > 0 ? liveBmp.width : STREAM_W;
+          const targetH = liveBmp && liveBmp.height > 0 ? liveBmp.height : STREAM_H;
+
+          if (sourceCanvas.width !== targetW || sourceCanvas.height !== targetH) {
+            sourceCanvas.width = targetW;
+            sourceCanvas.height = targetH;
+          }
+          if (displayCanvas.width !== targetW || displayCanvas.height !== targetH) {
+            displayCanvas.width = targetW;
+            displayCanvas.height = targetH;
+          }
+
+          const sCtx = sourceCanvas.getContext('2d', { willReadFrequently: true });
+          if (sCtx) {
+            const timeSec = now / 1000;
+            if (liveBmp) {
+              sCtx.clearRect(0, 0, targetW, targetH);
+              sCtx.drawImage(liveBmp, 0, 0, targetW, targetH);
+              lastLiveBmp = liveBmp;
+              lastShaderKey = shaderKey;
+            } else {
+              renderDemoScene(sCtx, targetW, targetH, curTel, timeSec);
+              lastDemoRenderMs = now;
+            }
+            applyMonitorShaders(sourceCanvas, displayCanvas, {
+              peakingEnabled: curSet.peakingEnabled,
+              peakingColor: curSet.peakingColor,
+              peakingSensitivity: curSet.peakingSensitivity,
+              zebraEnabled: curSet.zebraEnabled,
+              zebraLevel: curSet.zebraLevel,
+              zebraShadowsEnabled: curSet.zebraShadowsEnabled,
+              mirrorEnabled: curSet.mirrorEnabled,
+              timeSec,
+            });
+
+            frameTickRef.current++;
+            if (curSet.histogramEnabled && frameTickRef.current % 6 === 0) {
+              const img = sCtx.getImageData(0, 0, targetW, targetH);
+              setHistogram(computeHistogramFromRgba(img.data, targetW, targetH, 48));
+            }
           }
         }
       }
-      timerId = window.setTimeout(tick, 40);
+      scheduleNext();
     };
 
-    timerId = window.setTimeout(tick, 16);
+    scheduleNext();
     return () => {
       cancelled = true;
-      window.clearTimeout(timerId);
+      window.cancelAnimationFrame(rafId);
+      window.clearTimeout(hiddenTimerId);
     };
   }, []);
 

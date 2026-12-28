@@ -65,6 +65,9 @@ class TransportManager(
     private val wifiTransport: CameraTransport,
     private val usbTransport: CameraTransport,
     private val demoTransport: CameraTransport,
+    private val hasUsbCameraAttached: () -> Boolean = { false },
+    private val describeUsbCamera: () -> String? = { null },
+    private val hasCameraWifiHint: () -> Boolean = { false },
 ) {
     private var active: CameraTransport = demoTransport
     private var lastMode: TransportMode? = null
@@ -72,27 +75,45 @@ class TransportManager(
 
     fun current(): CameraTransport = active
 
+    fun detectMediumSummary(): String {
+        val usbDesc = describeUsbCamera()
+        val wifiActive = hasCameraWifiHint()
+        return when {
+            usbDesc != null && wifiActive -> "USB erkannt ($usbDesc) · Kamera-WLAN aktiv"
+            usbDesc != null -> "USB-OTG erkannt ($usbDesc)"
+            wifiActive -> "Kamera-WLAN erkannt (kein USB-Kabel)"
+            else -> "Kein USB-Kabel · Prüfe Kamera-WLAN"
+        }
+    }
+
     suspend fun connect(
         mode: TransportMode,
         cameraIp: String,
         forceReconnect: Boolean = false,
         onLog: (LogTag, String, Boolean) -> Unit,
     ): CameraTransport {
+        val usbAttachedNow = hasUsbCameraAttached()
+
         // Bestehende aktive Kamera-Verbindung beim kurzen Fensterwechsel NICHT trennen!
+        // Ausnahme: Im AUTO-Modus auf Demo oder WLAN, wenn plötzlich ein Sony USB-Kabel erkannt wird -> sofort auf USB wechseln.
         if (!forceReconnect && lastMode == mode && lastIp == cameraIp && active.state.value.connected) {
             if (mode == TransportMode.WIFI && active.kind == ActiveTransportKind.WIFI) {
                 active.ensureStreamAlive()
                 return active
             }
-            if (mode == TransportMode.USB && active.kind == ActiveTransportKind.USB) {
+            if (mode == TransportMode.USB && active.kind == ActiveTransportKind.USB && usbAttachedNow) {
                 active.ensureStreamAlive()
                 return active
             }
-            if (mode == TransportMode.AUTO &&
-                (active.kind == ActiveTransportKind.WIFI || active.kind == ActiveTransportKind.USB)
-            ) {
-                active.ensureStreamAlive()
-                return active
+            if (mode == TransportMode.AUTO) {
+                if (active.kind == ActiveTransportKind.USB && usbAttachedNow) {
+                    active.ensureStreamAlive()
+                    return active
+                }
+                if (active.kind == ActiveTransportKind.WIFI && !usbAttachedNow) {
+                    active.ensureStreamAlive()
+                    return active
+                }
             }
             if (mode == TransportMode.DEMO && active.kind == ActiveTransportKind.DEMO) {
                 return active
@@ -120,17 +141,27 @@ class TransportManager(
                 demoTransport
             }
             TransportMode.AUTO -> {
-                onLog(LogTag.SYS, "Auto-Verbindung: Prüfe USB-OTG (0x054C), dann Sony WLAN…", false)
-                if (usbTransport.connect(cameraIp, onLog)) {
+                val summary = detectMediumSummary()
+                onLog(LogTag.SYS, "Auto-Erkennung: $summary", false)
+
+                if (usbAttachedNow) {
+                    // USB-Kabel ist physisch angeschlossen -> USB hat Priorität und wartet auf System-Berechtigung!
                     active = usbTransport
-                } else if (wifiTransport.connect(cameraIp, onLog)) {
-                    active = wifiTransport
+                    if (usbTransport.connect(cameraIp, onLog)) {
+                        return usbTransport
+                    }
+                    onLog(LogTag.SYS, "USB-Verbindung nicht erfolgreich – prüfe Sony WLAN als Ausweichmedium…", false)
+                }
+
+                active = wifiTransport
+                if (wifiTransport.connect(cameraIp, onLog)) {
+                    wifiTransport
                 } else {
-                    onLog(LogTag.SYS, "Keine ILCE-6600 verbunden – aktiviere Demo-Generator.", false)
+                    onLog(LogTag.SYS, "Keine ILCE-6600 per USB oder WLAN erreichbar – aktiviere Demo-Generator.", false)
                     active = demoTransport
                     demoTransport.connect(cameraIp, onLog)
+                    demoTransport
                 }
-                active
             }
         }
     }

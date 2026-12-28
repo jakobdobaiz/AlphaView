@@ -5,6 +5,7 @@ import {
   computeDialAngleDeg,
   computeDialStepsFromDelta,
   computeExposureEvDelta,
+  computeFitDrawRect,
   computeGoldenSpiralGeometry,
   computeHistogramFromRgba,
   computeImageRect,
@@ -20,6 +21,7 @@ import {
   parseSonyAvContentList,
   parseSonyFrameInfoPayload,
   parseSonyLiveViewPacket,
+  pickPreferredRecorderMimeType,
   resolveEffectiveShootMode,
   screenToNormalizedCameraPoint,
   stepCandidateByOffset,
@@ -504,5 +506,32 @@ test('parseSonyAvContentList parses Sony MP4 videos and 24MP JPEGs with resoluti
   assert.equal(items[1].resolutionHint, '24 MP Original');
   assert.equal(items[1].downloadUrl, 'http://192.168.122.1:8080/content/DSC04812.JPG');
 });
+
+test('computeFitDrawRect scales 3:2 and 16:9 LiveView frames onto 1440p/1080p canvases without distortion', () => {
+  // 3:2 Sony LiveView (1024x680) inside 2560x1440 (16:9) -> centered pillarbox
+  const fit32 = computeFitDrawRect(1024, 680, 2560, 1440);
+  assert.equal(fit32.height, 1440);
+  assert.equal(fit32.y, 0);
+  assert.ok(Math.abs(fit32.width - 2168) <= 2);
+  assert.equal(fit32.x, Math.round((2560 - fit32.width) / 2));
+
+  // 16:9 Sony Movie LiveView (1024x576) inside 1920x1080 -> exact edge-to-edge
+  const fit169 = computeFitDrawRect(1024, 576, 1920, 1080);
+  assert.deepEqual(fit169, { x: 0, y: 0, width: 1920, height: 1080 });
+});
+
+test('pickPreferredRecorderMimeType prefers H.264 avc1 MP4 over bare MP4/VP9', () => {
+  const h264 = pickPreferredRecorderMimeType(
+    (m) => m === 'video/mp4' || m === 'video/mp4;codecs=avc1.640028',
+  );
+  assert.equal(h264, 'video/mp4;codecs=avc1.640028');
+
+  const webmFallback = pickPreferredRecorderMimeType((m) => m === 'video/webm;codecs=vp9');
+  assert.equal(webmFallback, 'video/webm;codecs=vp9');
+
+  const none = pickPreferredRecorderMimeType(() => false);
+  assert.equal(none, '');
+});
+
 
 

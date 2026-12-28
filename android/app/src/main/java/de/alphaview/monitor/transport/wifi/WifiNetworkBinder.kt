@@ -37,6 +37,22 @@ class WifiNetworkBinder(context: Context) {
 
     fun currentNetwork(): Network? = boundNetwork
 
+    fun hasExistingCameraWifi(): Boolean = boundNetwork != null || findExistingCameraWifiNetwork() != null
+
+    fun detectGatewayIp(network: Network? = boundNetwork ?: findExistingCameraWifiNetwork() ?: findAnyWifiNetwork()): String? {
+        val net = network ?: return null
+        val linkProps = runCatching { connectivityManager.getLinkProperties(net) }.getOrNull() ?: return null
+        val gateway = linkProps.routes
+            .mapNotNull { it.gateway }
+            .firstOrNull { addr -> addr is java.net.Inet4Address && !addr.isAnyLocalAddress && !addr.isLoopbackAddress }
+        if (gateway != null) return gateway.hostAddress
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
+            val dhcp = linkProps.dhcpServerAddress
+            if (dhcp is java.net.Inet4Address && !dhcp.isAnyLocalAddress) return dhcp.hostAddress
+        }
+        return null
+    }
+
     /**
      * Liest die reale WLAN-Signalstärke (dBm & 0..4 Balken) des gebundenen Kamera-WLANs
      * direkt über NetworkCapabilities.signalStrength (funktioniert auf Android 10–17 ohne Standort-Popup).

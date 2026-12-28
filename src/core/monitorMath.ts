@@ -953,4 +953,71 @@ export function parseSonyAvContentList(rawItems: unknown): CameraSdMediaItem[] {
   return items;
 }
 
+export interface DrawRect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+/**
+ * Computes an aspect-preserving centered destination rectangle when scaling
+ * a LiveView frame (e.g. 640×427 or 1024×680) onto a 16:9 export canvas (720p/1080p/1440p).
+ */
+export function computeFitDrawRect(
+  srcW: number,
+  srcH: number,
+  dstW: number,
+  dstH: number,
+): DrawRect {
+  if (srcW <= 0 || srcH <= 0 || dstW <= 0 || dstH <= 0) {
+    return { x: 0, y: 0, width: Math.max(0, dstW), height: Math.max(0, dstH) };
+  }
+  const srcRatio = srcW / srcH;
+  const dstRatio = dstW / dstH;
+  let drawW: number;
+  let drawH: number;
+  if (srcRatio > dstRatio) {
+    drawW = dstW;
+    drawH = Math.round(dstW / srcRatio);
+  } else {
+    drawH = dstH;
+    drawW = Math.round(dstH * srcRatio);
+  }
+  return {
+    x: Math.round((dstW - drawW) / 2),
+    y: Math.round((dstH - drawH) / 2),
+    width: drawW,
+    height: drawH,
+  };
+}
+
+export const RECORDER_MIME_CANDIDATES = [
+  'video/mp4;codecs=avc1.640028',
+  'video/mp4;codecs=avc1.4d402a',
+  'video/mp4;codecs=avc1.42E01E',
+  'video/mp4',
+  'video/webm;codecs=vp9',
+  'video/webm;codecs=vp8',
+  'video/webm',
+] as const;
+
+/**
+ * Selects the highest-compatibility MediaRecorder MIME type, preferring H.264 MP4
+ * over Chromium's default VP9-in-MP4 so exported clips play smoothly everywhere.
+ */
+export function pickPreferredRecorderMimeType(
+  isTypeSupported: (mime: string) => boolean,
+): string {
+  for (const candidate of RECORDER_MIME_CANDIDATES) {
+    try {
+      if (isTypeSupported(candidate)) return candidate;
+    } catch {
+      // Ignore unsupported mime probe errors
+    }
+  }
+  return '';
+}
+
+
 

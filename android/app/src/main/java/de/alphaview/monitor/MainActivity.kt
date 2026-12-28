@@ -1,10 +1,16 @@
 package de.alphaview.monitor
 
+import android.content.BroadcastReceiver
+import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.graphics.BitmapFactory
+import android.hardware.usb.UsbDevice
 import android.hardware.usb.UsbManager
+import android.os.Build
 import android.os.Bundle
 import android.view.WindowManager
+import androidx.core.content.ContextCompat
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
@@ -87,6 +93,7 @@ import de.alphaview.monitor.model.ToastKind
 import de.alphaview.monitor.model.TransportMode
 import de.alphaview.monitor.model.UserSettings
 import de.alphaview.monitor.service.CameraConnectionService
+import de.alphaview.monitor.transport.usb.SonyUsbTransport
 import de.alphaview.monitor.transport.wifi.CaptureEvent
 import de.alphaview.monitor.ui.AlphaViewScreen
 import de.alphaview.monitor.ui.ConnectAndSettingsDialog
@@ -104,6 +111,8 @@ import kotlin.math.roundToInt
 class MainActivity : ComponentActivity() {
 
     private val usbAttachTick = mutableIntStateOf(0)
+    private val usbDetachTick = mutableIntStateOf(0)
+    private var usbHotplugReceiver: BroadcastReceiver? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -115,12 +124,16 @@ class MainActivity : ComponentActivity() {
         }
         enableImmersiveMode()
 
+        registerUsbHotplugReceiver()
+
         val app = application as AlphaViewApplication
         val settingsRepo = app.settingsRepo
         val photoRepo = app.photoRepo
         val videoRepo = app.videoRepo
         val pdfExporter = app.pdfExporter
         val wifiTransport = app.wifiTransport
+        val usbTransport = app.usbTransport
+        val sdGalleryManager = app.sdGalleryManager
         val transportManager = app.transportManager
 
         setContent {
@@ -138,6 +151,7 @@ class MainActivity : ComponentActivity() {
             val latestRecState by rememberUpdatedState(cameraState.recordingState)
 
             var showGallery by remember { mutableStateOf(false) }
+            var galleryInitialTab by remember { mutableIntStateOf(0) }
             var showSettings by remember { mutableStateOf(false) }
             var cleanMode by remember { mutableStateOf(false) }
             var showExposurePanel by remember { mutableStateOf(false) }
@@ -147,7 +161,9 @@ class MainActivity : ComponentActivity() {
             var reconnectTick by remember { mutableIntStateOf(0) }
             var forceReconnectNext by remember { mutableStateOf(false) }
             var shutterFlashTick by remember { mutableIntStateOf(0) }
-            val externalUsbTick by usbAttachTick
+            val externalUsbAttachTick by usbAttachTick
+            val externalUsbDetachTick by usbDetachTick
+            val latestTransportMode by rememberUpdatedState(settings.transportMode)
 
             var toastState by remember { mutableStateOf<ToastBannerState?>(null) }
 
@@ -211,7 +227,7 @@ class MainActivity : ComponentActivity() {
                 }
             }
 
-            // Sofortige Bild-Vorschau oder klare Fehlermeldung nach Auslösen
+            // Sofortige Bild-Vorschau oder klare Fehlermeldung nach Auslösen (WLAN & USB)
             LaunchedEffect(wifiTransport) {
                 wifiTransport.captureEvents.collect { event ->
                     when (event) {
@@ -230,13 +246,64 @@ class MainActivity : ComponentActivity() {
                 }
             }
 
+            LaunchedEffect(usbTransport) {
+                usbTransport.captureEvents.collect { event ->
+                    when (event) {
+                        is CaptureEvent.PhotoReady -> {
+                            val kb = (event.photo.hqSizeBytes / 1024L).coerceAtLeast(1L)
+                            showToast(
+                                text = "USB-Foto bereit ($kb KB) · Tippen für Galerie",
+                                kind = ToastKind.SUCCESS,
+                                previewFile = event.photo.thumbFile,
+                            )
+                        }
+                        is CaptureEvent.CaptureError -> {
+                            showToast(event.message, ToastKind.ERROR)
+                        }
+                    }
+                }
+            }
+
+            // Automatische Erkennung: Kamera steckt per USB im MTP-Modus -> sofort komplette Kamera-SD öffnen!
+            var sdAutoScanTick by remember { mutableIntStateOf(0) }
+            LaunchedEffect(usbTransport) {
+                usbTransport.mtpGalleryDetected.collect { deviceName ->
+                    showSettings = false
+                    galleryInitialTab = 2
+                    sdAutoScanTick++
+                    showGallery = true
+                    showToast("USB-MTP ($deviceName) erkannt – öffne Kamera-SD…", ToastKind.SUCCESS)
+                }
+            }
+
+            // USB-Kabel im laufenden Betrieb angesteckt -> in AUTO/USB sofort wechseln!
+            LaunchedEffect(externalUsbAttachTick) {
+                if (externalUsbAttachTick == 0) return@LaunchedEffect
+                if (latestTransportMode == TransportMode.AUTO || latestTransportMode == TransportMode.USB) {
+                    showToast("Sony Kamera per USB erkannt – verbinde…", ToastKind.LOADING)
+                    forceReconnectNext = true
+                    reconnectTick++
+                } else {
+                    showToast("Sony USB-Kabel erkannt – für USB auf Auto oder USB wechseln", ToastKind.INFO)
+                }
+            }
+
+            // USB-Kabel abgezogen -> Verbindung sauber trennen und in AUTO auf WLAN/Demo ausweichen
+            LaunchedEffect(externalUsbDetachTick) {
+                if (externalUsbDetachTick == 0) return@LaunchedEffect
+                if (activeTransport.kind == ActiveTransportKind.USB) {
+                    showToast("USB-Kabel getrennt – prüfe Alternative…", ToastKind.INFO)
+                    forceReconnectNext = true
+                    reconnectTick++
+                }
+            }
+
             LaunchedEffect(
                 settings.transportMode,
                 settings.cameraIp,
                 settings.wifiSsid,
                 settings.wifiPassword,
                 reconnectTick,
-                externalUsbTick,
             ) {
                 wifiTransport.configureWifiCredentials(settings.wifiSsid, settings.wifiPassword)
                 val force = forceReconnectNext
@@ -302,6 +369,8 @@ class MainActivity : ComponentActivity() {
                                 photos = photos,
                                 videos = videos,
                                 viewMode = galleryViewMode,
+                                initialTab = galleryInitialTab,
+                                sdAutoScanTick = sdAutoScanTick,
                                 onChangeViewMode = { galleryViewMode = it },
                                 onSaveHq = { photo ->
                                     scope.launch {
@@ -368,66 +437,144 @@ class MainActivity : ComponentActivity() {
                                     videoRepo.deleteClip(clipId)
                                     showToast("Video-Clip entfernt", ToastKind.INFO)
                                 },
-                                onScanCameraSd = { activeTransport.listCameraSdMedia() },
+                                onScanCameraSd = {
+                                    sdGalleryManager.scanFullSdCard(
+                                        wifiSsid = settings.wifiSsid,
+                                        wifiPassword = settings.wifiPassword,
+                                        cameraIp = settings.cameraIp,
+                                        onLog = app::appendLog,
+                                    )
+                                },
+                                onLoadCameraSdThumbnail = { sdItem ->
+                                    sdGalleryManager.loadThumbnailBitmap(sdItem)
+                                },
                                 onDownloadCameraSdItem = { sdItem, autoSaveToGallery, onProg ->
-                                    showToast("HQ-Transfer: ${sdItem.title}…", ToastKind.LOADING)
-                                    if (sdItem.kind == "movie") {
-                                        val destFile = videoRepo.createTempCameraVideoFile()
-                                        val ok = activeTransport.downloadCameraSdMediaToFile(sdItem, destFile, onProg)
-                                        if (!ok) {
-                                            showToast("HQ-Transfer abgebrochen oder fehlgeschlagen", ToastKind.ERROR)
-                                            false
-                                        } else {
-                                            val clip = videoRepo.ingestExternalCameraVideoFile(destFile, sdItem.title)
-                                            if (clip != null) {
-                                                if (autoSaveToGallery) {
-                                                    videoRepo.saveClipToMediaStore(clip)
-                                                }
-                                                showToast(
-                                                    if (autoSaveToGallery) "Gespeichert: ${clip.qualityLabel}" else "Bereit: ${clip.qualityLabel}",
-                                                    ToastKind.SUCCESS,
-                                                    clip.thumbFile,
-                                                )
-                                                true
-                                            } else {
-                                                showToast("Video konnte nicht importiert werden", ToastKind.ERROR)
+                                    showToast("Übertrage ${sdItem.title}…", ToastKind.LOADING)
+                                    val isRaw = sdItem.fileExt.equals("ARW", ignoreCase = true) ||
+                                        sdItem.fileExt.equals("DNG", ignoreCase = true)
+                                    when {
+                                        sdItem.kind == "movie" -> {
+                                            val destFile = videoRepo.createTempCameraVideoFile()
+                                            val ok = sdGalleryManager.downloadToFile(
+                                                item = sdItem,
+                                                destFile = destFile,
+                                                onProgress = onProg,
+                                                onLog = app::appendLog,
+                                            )
+                                            if (!ok) {
+                                                showToast("HQ-Transfer abgebrochen oder fehlgeschlagen", ToastKind.ERROR)
                                                 false
+                                            } else {
+                                                val clip = videoRepo.ingestExternalCameraVideoFile(destFile, sdItem.title)
+                                                if (clip != null) {
+                                                    if (autoSaveToGallery) {
+                                                        videoRepo.saveClipToMediaStore(clip)
+                                                    }
+                                                    showToast(
+                                                        if (autoSaveToGallery) "Gespeichert: ${clip.qualityLabel}" else "Bereit: ${clip.qualityLabel}",
+                                                        ToastKind.SUCCESS,
+                                                        clip.thumbFile,
+                                                    )
+                                                    true
+                                                } else {
+                                                    showToast("Video konnte nicht importiert werden", ToastKind.ERROR)
+                                                    false
+                                                }
                                             }
                                         }
-                                    } else {
-                                        val bytes = activeTransport.downloadCameraSdMedia(sdItem, onProg)
-                                        if (bytes == null || bytes.isEmpty()) {
-                                            showToast("Download von Kamera fehlgeschlagen", ToastKind.ERROR)
-                                            false
-                                        } else {
-                                            val cached = photoRepo.ingestOriginalHqJpeg(
-                                                originalBytes = bytes,
-                                                shutter = cameraState.shutterSpeed,
-                                                fNumber = cameraState.fNumber,
-                                                iso = cameraState.iso,
-                                                ev = cameraState.ev,
-                                            )
-                                            if (autoSaveToGallery) {
-                                                photoRepo.saveOriginalToMediaStore(cached)
+                                        isRaw -> {
+                                            val rawTmp = File(cacheDir, "raw_dl_${System.nanoTime()}.${sdItem.fileExt.lowercase()}")
+                                            try {
+                                                val ok = sdGalleryManager.downloadToFile(
+                                                    item = sdItem,
+                                                    destFile = rawTmp,
+                                                    onProgress = onProg,
+                                                    onLog = app::appendLog,
+                                                )
+                                                if (!ok) {
+                                                    showToast("RAW-Download fehlgeschlagen", ToastKind.ERROR)
+                                                    false
+                                                } else {
+                                                    val saved = photoRepo.saveRawFileToDownloads(rawTmp, sdItem.title)
+                                                    showToast(
+                                                        if (saved) "RAW gespeichert: Downloads/AlphaView/${sdItem.title}" else "RAW-Speichern fehlgeschlagen",
+                                                        if (saved) ToastKind.SUCCESS else ToastKind.ERROR,
+                                                    )
+                                                    saved
+                                                }
+                                            } finally {
+                                                runCatching { rawTmp.delete() }
                                             }
-                                            showToast(
-                                                if (autoSaveToGallery) "Original-Foto in Galerie gespeichert" else "Original-Foto geladen",
-                                                ToastKind.SUCCESS,
-                                                cached.thumbFile,
+                                        }
+                                        else -> {
+                                            val bytes = sdGalleryManager.downloadToBytes(
+                                                item = sdItem,
+                                                onProgress = onProg,
+                                                onLog = app::appendLog,
                                             )
-                                            true
+                                            if (bytes == null || bytes.isEmpty()) {
+                                                showToast("Download von Kamera fehlgeschlagen", ToastKind.ERROR)
+                                                false
+                                            } else {
+                                                val cached = photoRepo.ingestOriginalHqJpeg(
+                                                    originalBytes = bytes,
+                                                    shutter = cameraState.shutterSpeed,
+                                                    fNumber = cameraState.fNumber,
+                                                    iso = cameraState.iso,
+                                                    ev = cameraState.ev,
+                                                )
+                                                if (autoSaveToGallery) {
+                                                    photoRepo.saveOriginalToMediaStore(cached)
+                                                }
+                                                showToast(
+                                                    if (autoSaveToGallery) "Original-Foto in Galerie gespeichert" else "Original-Foto geladen",
+                                                    ToastKind.SUCCESS,
+                                                    cached.thumbFile,
+                                                )
+                                                true
+                                            }
                                         }
                                     }
                                 },
-                                onClose = { showGallery = false },
+                                onClose = {
+                                    showGallery = false
+                                    galleryInitialTab = 0
+                                },
                             )
                         }
                         showSettings -> {
+                            val detectedMedium = remember(
+                                cameraState.activeTransport,
+                                cameraState.connected,
+                                externalUsbAttachTick,
+                                externalUsbDetachTick,
+                                reconnectTick,
+                            ) {
+                                transportManager.detectMediumSummary()
+                            }
+                            val usbDeviceDesc = remember(
+                                externalUsbAttachTick,
+                                externalUsbDetachTick,
+                                cameraState.connected,
+                                reconnectTick,
+                            ) {
+                                usbTransport.describeAttachedUsbDevice()
+                            }
                             ConnectAndSettingsDialog(
                                 cameraState = cameraState,
                                 settings = settings,
                                 logs = logs,
                                 exportingPdf = exportingPdf,
+                                detectedMediumSummary = detectedMedium,
+                                usbDeviceDescription = usbDeviceDesc,
+                                onQuickConnectUsb = {
+                                    scope.launch {
+                                        showToast("Verbinde per USB-OTG (PC-Fernbedienung)…", ToastKind.LOADING)
+                                        settingsRepo.update { it.copy(transportMode = TransportMode.USB) }
+                                        forceReconnectNext = true
+                                        reconnectTick++
+                                    }
+                                },
                                 onQuickConnectWifi = { ssid, password, ip ->
                                     scope.launch {
                                         showToast("Verbinde mit Kamera-WLAN…", ToastKind.LOADING)
@@ -706,12 +853,45 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onDestroy() {
+        usbHotplugReceiver?.let { receiver ->
+            runCatching { unregisterReceiver(receiver) }
+        }
+        usbHotplugReceiver = null
+        super.onDestroy()
+    }
+
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
         if (intent.action == UsbManager.ACTION_USB_DEVICE_ATTACHED) {
             usbAttachTick.intValue++
         }
+    }
+
+    private fun registerUsbHotplugReceiver() {
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context?, intent: Intent?) {
+                val action = intent?.action ?: return
+                val device: UsbDevice? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    intent.getParcelableExtra(UsbManager.EXTRA_DEVICE, UsbDevice::class.java)
+                } else {
+                    @Suppress("DEPRECATION")
+                    intent.getParcelableExtra(UsbManager.EXTRA_DEVICE)
+                }
+                if (device != null && device.vendorId != SonyUsbTransport.SONY_VENDOR_ID) return
+                when (action) {
+                    UsbManager.ACTION_USB_DEVICE_ATTACHED -> usbAttachTick.intValue++
+                    UsbManager.ACTION_USB_DEVICE_DETACHED -> usbDetachTick.intValue++
+                }
+            }
+        }
+        val filter = IntentFilter().apply {
+            addAction(UsbManager.ACTION_USB_DEVICE_ATTACHED)
+            addAction(UsbManager.ACTION_USB_DEVICE_DETACHED)
+        }
+        ContextCompat.registerReceiver(this, receiver, filter, ContextCompat.RECEIVER_EXPORTED)
+        usbHotplugReceiver = receiver
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {

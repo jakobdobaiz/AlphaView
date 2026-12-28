@@ -22,6 +22,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.PictureAsPdf
+import androidx.compose.material.icons.rounded.Usb
 import androidx.compose.material.icons.rounded.Wifi
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -67,6 +68,9 @@ fun ConnectAndSettingsDialog(
     settings: UserSettings,
     logs: List<DiagnosticLog>,
     exportingPdf: Boolean,
+    detectedMediumSummary: String,
+    usbDeviceDescription: String?,
+    onQuickConnectUsb: () -> Unit,
     onQuickConnectWifi: (ssid: String, password: String, ip: String) -> Unit,
     onSelectTransport: (TransportMode) -> Unit,
     onSelectShootModeOverride: (ShootModeOverride) -> Unit,
@@ -142,13 +146,54 @@ fun ConnectAndSettingsDialog(
                 }
             }
 
-            // 1-Tap Direktverbindung + Foto-Übertragungsgeschwindigkeit
-            SettingsCard(title = "Verbindung & Foto-Übertragung") {
+            // 1-Tap Direktverbindung (USB-OTG & WLAN) + automatische Medium-Erkennung
+            SettingsCard(title = "Verbindung & Medium-Erkennung") {
                 Text(
-                    text = "An der ILCE-6600 „Smartphone-Steuerung“ öffnen. AlphaView hält die Verbindung auch bei kurzem Fensterwechsel stabil.",
+                    text = "Erkanntes Medium: $detectedMediumSummary",
+                    style = TelemetryTextStyle,
+                    fontSize = 11.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.primary,
+                )
+                Text(
+                    text = "Im Modus Auto bevorzugt AlphaView USB-OTG („PC-Fernbedienung“) und wechselt sonst automatisch auf Sony WLAN („Smartphone-Steuerung“).",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
+
+                if (usbDeviceDescription != null) {
+                    Button(
+                        onClick = onQuickConnectUsb,
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.fillMaxWidth().heightIn(min = 50.dp),
+                    ) {
+                        Icon(Icons.Rounded.Usb, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            text = "Per USB-OTG verbinden ($usbDeviceDescription)",
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 12.5.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                } else {
+                    OutlinedButton(
+                        onClick = onQuickConnectUsb,
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.fillMaxWidth().heightIn(min = 46.dp),
+                    ) {
+                        Icon(Icons.Rounded.Usb, contentDescription = null, modifier = Modifier.size(17.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            text = "USB-OTG prüfen & Berechtigung anfordern",
+                            fontWeight = FontWeight.SemiBold,
+                            fontSize = 12.5.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
 
                 Button(
                     onClick = { onQuickConnectWifi(ssid.trim(), password, ip.trim()) },

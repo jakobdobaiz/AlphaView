@@ -16,8 +16,10 @@ import { downloadAndroidProjectZip } from './core/androidExport';
 import { isDesktopApp, saveFileViaDesktop } from './core/desktopBridge';
 import { captureHighQualityPhoto } from './core/liveViewRenderer';
 import {
+  computeFitDrawRect,
   computeLruPhotoBuffer,
   getVideoProxyPreset,
+  pickPreferredRecorderMimeType,
   resolveEffectiveShootMode,
 } from './core/monitorMath';
 import { exportDiagnosticPdf } from './core/pdfReport';
@@ -81,9 +83,12 @@ export default function App() {
 
   const liveCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const recorderCleanupRef = useRef<(() => void) | null>(null);
   const videoChunksRef = useRef<Blob[]>([]);
   const videoRecStartRef = useRef<number>(0);
   const videoThumbRef = useRef<string>('');
+  const mirrorEnabledRef = useRef<boolean>(settings.mirrorEnabled);
+  mirrorEnabledRef.current = settings.mirrorEnabled;
 
   const [logs, setLogs] = useState<DiagnosticLogEntry[]>([]);
   const [toast, setToast] = useState<ToastState | null>(null);
@@ -224,30 +229,94 @@ export default function App() {
     liveCanvasRef.current = canvas;
   }, []);
 
-  // Automatically record smooth 30-FPS Social-Media clips in user-selected quality (720p / 1080p / 1080p HQ)
+  // Record LiveView clips onto a dedicated offscreen canvas at exact preset resolution (720p/1080p/1440p) & 30/60 fps
   useEffect(() => {
     const shouldRecord = telemetry.recordingState === 'recording' && settings.recordProxyVideo;
     if (shouldRecord && !mediaRecorderRef.current) {
-      const canvas = liveCanvasRef.current;
+      const displayCanvas = liveCanvasRef.current;
       const preset = getVideoProxyPreset(settings.videoProxyQuality);
-      if (canvas && typeof canvas.captureStream === 'function' && typeof MediaRecorder !== 'undefined') {
+      if (displayCanvas && typeof HTMLCanvasElement !== 'undefined' && typeof MediaRecorder !== 'undefined') {
         try {
-          videoThumbRef.current = canvas.toDataURL('image/jpeg', 0.78);
+          videoThumbRef.current = displayCanvas.toDataURL('image/jpeg', 0.8);
         } catch {
           videoThumbRef.current = '';
         }
         try {
-          const stream = canvas.captureStream(preset.fps);
-          const candidates = [
-            'video/mp4',
-            'video/webm;codecs=vp9',
-            'video/webm;codecs=vp8',
-            'video/webm',
-          ];
-          const mimeType = candidates.find((m) => MediaRecorder.isTypeSupported(m)) ?? '';
+          const recCanvas = document.createElement('canvas');
+          recCanvas.width = preset.width;
+          recCanvas.height = preset.height;
+          const recCtx = recCanvas.getContext('2d');
+          if (!recCtx) return;
+
+          let lastSrcW = 0;
+          let lastSrcH = 0;
+          recCtx.fillStyle = '#000000';
+          recCtx.fillRect(0, 0, preset.width, preset.height);
+
+          const paintRecordingFrame = () => {
+            const liveBmp = managerRef.current.getActive().getLatestLiveFrame?.() ?? null;
+            const source: CanvasImageSource | null = liveBmp ?? liveCanvasRef.current;
+            const srcW = liveBmp ? liveBmp.width : liveCanvasRef.current?.width ?? 0;
+            const srcH = liveBmp ? liveBmp.height : liveCanvasRef.current?.height ?? 0;
+            if (!source || srcW <= 0 || srcH <= 0) return;
+
+            if (srcW !== lastSrcW || srcH !== lastSrcH) {
+              recCtx.fillStyle = '#000000';
+              recCtx.fillRect(0, 0, preset.width, preset.height);
+              lastSrcW = srcW;
+              lastSrcH = srcH;
+            }
+
+            const fit = computeFitDrawRect(srcW, srcH, preset.width, preset.height);
+            recCtx.save();
+            recCtx.imageSmoothingEnabled = true;
+            recCtx.imageSmoothingQuality = 'medium';
+            if (liveBmp && mirrorEnabledRef.current) {
+              recCtx.translate(preset.width, 0);
+              recCtx.scale(-1, 1);
+            }
+            recCtx.drawImage(source, fit.x, fit.y, fit.width, fit.height);
+            recCtx.restore();
+          };
+
+          // Paint initial frame immediately so stream starts with real pixels
+          paintRecordingFrame();
+
+          const stream = recCanvas.captureStream(preset.fps);
+          const mimeType = pickPreferredRecorderMimeType((m) => MediaRecorder.isTypeSupported(m));
           const recorder = mimeType
             ? new MediaRecorder(stream, { mimeType, videoBitsPerSecond: preset.bitrateBps })
             : new MediaRecorder(stream, { videoBitsPerSecond: preset.bitrateBps });
+
+          const frameIntervalMs = 1000 / preset.fps;
+          let lastPaintMs = 0;
+          let pushedFrames = 0;
+          let pacerActive = true;
+          let rafId = 0;
+          let hiddenTimerId = 0;
+
+          const pumpFrame = (now: number) => {
+            if (!pacerActive) return;
+            // At 60 fps paint on every rAF tick; at 30 fps pace cleanly to 33.3 ms intervals
+            if (preset.fps >= 55 || now - lastPaintMs >= frameIntervalMs - 2) {
+              paintRecordingFrame();
+              pushedFrames++;
+              lastPaintMs = now;
+            }
+            if (document.hidden) {
+              hiddenTimerId = window.setTimeout(() => pumpFrame(performance.now()), Math.round(frameIntervalMs));
+            } else {
+              rafId = window.requestAnimationFrame(pumpFrame);
+            }
+          };
+
+          const stopPacer = () => {
+            pacerActive = false;
+            window.cancelAnimationFrame(rafId);
+            window.clearTimeout(hiddenTimerId);
+          };
+          recorderCleanupRef.current = stopPacer;
+
           videoChunksRef.current = [];
           videoRecStartRef.current = Date.now();
           recorder.ondataavailable = (ev) => {
@@ -256,6 +325,10 @@ export default function App() {
             }
           };
           recorder.onstop = () => {
+            stopPacer();
+            if (recorderCleanupRef.current === stopPacer) {
+              recorderCleanupRef.current = null;
+            }
             stream.getTracks().forEach((t) => t.stop());
             const chunks = videoChunksRef.current;
             videoChunksRef.current = [];
@@ -269,7 +342,9 @@ export default function App() {
             ).padStart(2, '0')}_${String(now.getHours()).padStart(2, '0')}${String(
               now.getMinutes(),
             ).padStart(2, '0')}${String(now.getSeconds()).padStart(2, '0')}`;
-            const durationSec = Math.max(1, Math.round((Date.now() - videoRecStartRef.current) / 1000));
+            const elapsedSec = Math.max(0.5, (Date.now() - videoRecStartRef.current) / 1000);
+            const durationSec = Math.max(1, Math.round(elapsedSec));
+            const effectiveFps = Math.min(preset.fps, Math.max(1, Math.round(pushedFrames / elapsedSec)));
             const tag = preset.shortLabel.replace(/\s+/g, '_');
             const clip: CapturedVideoClip = {
               id: `vid_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
@@ -278,8 +353,8 @@ export default function App() {
               durationSec,
               width: preset.width,
               height: preset.height,
-              fps: preset.fps,
-              qualityLabel: `${preset.shortLabel} · ${preset.fps} fps`,
+              fps: effectiveFps,
+              qualityLabel: `Live-Clip ${preset.shortLabel} · ${effectiveFps} fps`,
               sizeBytes: blob.size,
               blobUrl: URL.createObjectURL(blob),
               thumbUrl: videoThumbRef.current,
@@ -290,16 +365,17 @@ export default function App() {
             appendLog(
               'SYS',
               'info',
-              `${preset.shortLabel} Video-Clip bereit (${preset.fps} fps): ${clip.filename} (${Math.round(clip.sizeBytes / 1024)} KB).`,
+              `Live-Clip bereit: ${clip.filename} (${preset.width}×${preset.height} @ ${effectiveFps} fps, LiveView-Quelle ${lastSrcW}×${lastSrcH}, ${Math.round(clip.sizeBytes / 1024)} KB).`,
             );
             showSnackbar(
-              `${preset.shortLabel} Video-Clip bereit · Tippen für Galerie`,
+              `Live-Clip ${preset.shortLabel} (${effectiveFps} fps) bereit · Tippen für Galerie`,
               'success',
               clip.thumbUrl || undefined,
               'videos',
             );
           };
-          recorder.start(400);
+          recorder.start(1000);
+          rafId = window.requestAnimationFrame(pumpFrame);
           mediaRecorderRef.current = recorder;
         } catch {
           // Browser environment without MediaRecorder canvas capture
@@ -312,8 +388,12 @@ export default function App() {
         try {
           rec.stop();
         } catch {
-          // Ignore stop race
+          recorderCleanupRef.current?.();
+          recorderCleanupRef.current = null;
         }
+      } else {
+        recorderCleanupRef.current?.();
+        recorderCleanupRef.current = null;
       }
     }
   }, [

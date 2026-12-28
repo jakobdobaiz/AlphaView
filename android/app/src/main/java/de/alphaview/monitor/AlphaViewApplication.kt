@@ -1,6 +1,7 @@
 package de.alphaview.monitor
 
 import android.app.Application
+import de.alphaview.monitor.data.CameraSdGalleryManager
 import de.alphaview.monitor.data.PhotoCacheRepository
 import de.alphaview.monitor.data.ProtocolPdfExporter
 import de.alphaview.monitor.data.SettingsRepository
@@ -35,6 +36,10 @@ class AlphaViewApplication : Application() {
         private set
     lateinit var wifiTransport: SonyWifiTransport
         private set
+    lateinit var usbTransport: SonyUsbTransport
+        private set
+    lateinit var sdGalleryManager: CameraSdGalleryManager
+        private set
     lateinit var transportManager: TransportManager
         private set
 
@@ -48,10 +53,20 @@ class AlphaViewApplication : Application() {
         videoRepo = VideoClipRepository(applicationContext)
         pdfExporter = ProtocolPdfExporter(applicationContext)
         wifiTransport = SonyWifiTransport(applicationContext, photoRepo)
+        usbTransport = SonyUsbTransport(applicationContext, photoRepo)
+        sdGalleryManager = CameraSdGalleryManager(
+            context = applicationContext,
+            usbTransport = usbTransport,
+            wifiTransport = wifiTransport,
+        )
+        usbTransport.onBeforeOpenUsb = { sdGalleryManager.closeUsbMtpSession() }
         transportManager = TransportManager(
             wifiTransport = wifiTransport,
-            usbTransport = SonyUsbTransport(applicationContext),
+            usbTransport = usbTransport,
             demoTransport = DemoCameraTransport(photoRepo),
+            hasUsbCameraAttached = { usbTransport.hasSonyUsbDeviceAttached() },
+            describeUsbCamera = { usbTransport.describeAttachedUsbDevice() },
+            hasCameraWifiHint = { wifiTransport.hasExistingCameraWifi() },
         )
     }
 

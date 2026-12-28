@@ -117,12 +117,16 @@ data class CameraSdMediaItem(
     val thumbnailUrl: String? = null,
     val fileExt: String = "MP4",
     val resolutionHint: String = "",
+    val sizeBytes: Long = 0L,
+    val sourceKind: String = "wifi_av", // "usb_mtp" | "wifi_dlna" | "wifi_av"
+    val mtpObjectHandle: Int = 0,
 )
 
 data class CameraSdScanResult(
     val items: List<CameraSdMediaItem>,
     val supported: Boolean,
     val message: String,
+    val sourceLabel: String = "",
 )
 
 data class OverlaySettings(

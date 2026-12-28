@@ -127,6 +127,32 @@ class PhotoCacheRepository(
         count
     }
 
+    suspend fun saveRawFileToDownloads(sourceFile: File, displayName: String): Boolean = withContext(Dispatchers.IO) {
+        if (!sourceFile.exists() || sourceFile.length() <= 0L) return@withContext false
+        val safeName = displayName.ifBlank { "AlphaView_${System.currentTimeMillis()}.ARW" }
+        val values = ContentValues().apply {
+            put(MediaStore.Downloads.DISPLAY_NAME, safeName)
+            put(MediaStore.Downloads.MIME_TYPE, "application/octet-stream")
+            put(MediaStore.Downloads.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/AlphaView")
+            put(MediaStore.Downloads.IS_PENDING, 1)
+        }
+        val resolver = context.contentResolver
+        val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+            ?: return@withContext false
+        return@withContext try {
+            resolver.openOutputStream(uri)?.use { out ->
+                sourceFile.inputStream().use { inp -> inp.copyTo(out) }
+            }
+            values.clear()
+            values.put(MediaStore.Downloads.IS_PENDING, 0)
+            resolver.update(uri, values, null, null)
+            true
+        } catch (_: Exception) {
+            resolver.delete(uri, null, null)
+            false
+        }
+    }
+
     fun buildShareIntent(photo: CachedPhoto): Intent {
         val uri = FileProvider.getUriForFile(
             context,

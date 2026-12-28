@@ -69,7 +69,7 @@ class SonyDlnaGalleryClient(context: Context) {
         // 1. Kamera-WLAN sicher binden (nutzt bestehendes Kamera-WLAN sofort oder verbindet per Specifier)
         val existingNet = wifiBinder.ensureProcessBound()
         val net = existingNet ?: wifiBinder.bindToCameraWifi(
-            ssid = ssid.ifBlank { "DIRECT-kxE1:ILCE-6600" },
+            ssid = ssid.trim(),
             passphrase = password,
             timeoutMs = 12_000L,
         ).network

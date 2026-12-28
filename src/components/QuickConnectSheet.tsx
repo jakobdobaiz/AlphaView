@@ -107,7 +107,7 @@ export function QuickConnectSheet({
     e.preventDefault();
     onUpdateSettings({
       cameraDeviceName: deviceDraft.trim() || 'ILCE-6600',
-      wifiSsid: ssidDraft.trim() || 'DIRECT-kxE1:ILCE-6600',
+      wifiSsid: ssidDraft.trim() || 'DIRECT-xxxx:ILCE-6600',
       wifiPassword: passwordDraft,
       cameraIp: ipDraft.trim() || '192.168.122.1',
     });

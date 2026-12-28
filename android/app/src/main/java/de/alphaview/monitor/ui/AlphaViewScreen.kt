@@ -2655,8 +2655,9 @@ private fun ImagingEdgeExposurePanel(
                                 .background(MaterialTheme.colorScheme.surface)
                                 .border(1.dp, MaterialTheme.colorScheme.outline, RoundedCornerShape(12.dp))
                                 .clickable {
-                                    val idx = candidates.indexOf(currentVal)
-                                    if (idx > 0) onSelectValue(activeParam, candidates[idx - 1])
+                                    val rawIdx = candidates.indexOf(currentVal)
+                                    val nextIdx = if (rawIdx > 0) rawIdx - 1 else 0
+                                    onSelectValue(activeParam, candidates[nextIdx])
                                 },
                             contentAlignment = Alignment.Center,
                         ) {
@@ -2679,8 +2680,13 @@ private fun ImagingEdgeExposurePanel(
                                 .background(MaterialTheme.colorScheme.surface)
                                 .border(1.dp, MaterialTheme.colorScheme.outline, RoundedCornerShape(12.dp))
                                 .clickable {
-                                    val idx = candidates.indexOf(currentVal)
-                                    if (idx in 0 until candidates.lastIndex) onSelectValue(activeParam, candidates[idx + 1])
+                                    val rawIdx = candidates.indexOf(currentVal)
+                                    val nextIdx = when {
+                                        rawIdx < 0 -> (1).coerceAtMost(candidates.lastIndex)
+                                        rawIdx < candidates.lastIndex -> rawIdx + 1
+                                        else -> candidates.lastIndex
+                                    }
+                                    onSelectValue(activeParam, candidates[nextIdx])
                                 },
                             contentAlignment = Alignment.Center,
                         ) {

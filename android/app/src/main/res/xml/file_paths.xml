@@ -2,4 +2,5 @@
 <paths>
     <cache-path name="hq_cache" path="alphaview_hq/" />
     <cache-path name="video_cache" path="alphaview_videos/" />
+    <cache-path name="apk_updates" path="alphaview_updates/" />
 </paths>

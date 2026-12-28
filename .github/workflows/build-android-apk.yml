@@ -2,7 +2,12 @@ name: AlphaView Android APK bauen
 
 on:
   push:
+    branches:
+      - '**'
   workflow_dispatch:
+
+permissions:
+  contents: write
 
 jobs:
   build-apk:
@@ -31,7 +36,8 @@ jobs:
         working-directory: android
         run: |
           VERSION_CODE=$((200 + GITHUB_RUN_NUMBER))
-          gradle assembleDebug -PversionCode=${VERSION_CODE} --no-daemon --stacktrace
+          echo "VERSION_CODE=${VERSION_CODE}" >> "$GITHUB_ENV"
+          gradle assembleDebug -PversionCode=${VERSION_CODE} -PgithubRepo=${{ github.repository }} --no-daemon --stacktrace
           cp app/build/outputs/apk/debug/app-debug.apk app/build/outputs/apk/debug/AlphaView-Pixel7a.apk
 
       - name: Fertige AlphaView-APK als Download bereitstellen
@@ -40,3 +46,15 @@ jobs:
           name: AlphaView-Pixel7a-APK
           path: android/app/build/outputs/apk/debug/AlphaView-Pixel7a.apk
           if-no-files-found: error
+
+      - name: GitHub Release für 1-Tap In-App-Update veröffentlichen
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="build-${VERSION_CODE}"
+          gh release delete "${TAG}" --yes --cleanup-tag 2>/dev/null || true
+          gh release create "${TAG}" \
+            android/app/build/outputs/apk/debug/AlphaView-Pixel7a.apk \
+            --title "AlphaView v2.0.${VERSION_CODE}" \
+            --notes "Automatischer AlphaView Android Build #${VERSION_CODE} (direkt über den In-App-Updater installierbar)." \
+            --latest

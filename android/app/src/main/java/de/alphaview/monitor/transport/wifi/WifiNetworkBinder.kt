@@ -127,8 +127,8 @@ class WifiNetworkBinder(context: Context) {
     }
 
     suspend fun bindToCameraWifi(
-        ssid: String = "DIRECT-kxE1:ILCE-6600",
-        passphrase: String = "wzJYgaYy",
+        ssid: String = "",
+        passphrase: String = "",
         timeoutMs: Long = 22_000L,
     ): WifiBindResult {
         val netSummary = describeActiveNetworks()

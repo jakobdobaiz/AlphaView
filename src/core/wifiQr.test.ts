@@ -7,8 +7,8 @@ import {
 } from './wifiQr';
 
 test('formatWifiConnectionUri escapes colons in Sony DIRECT SSID accurately', () => {
-  const uri = formatWifiConnectionUri('DIRECT-kxE1:ILCE-6600', 'wzJYgaYy');
-  assert.equal(uri, 'WIFI:T:WPA;S:DIRECT-kxE1\\:ILCE-6600;P:wzJYgaYy;;');
+  const uri = formatWifiConnectionUri('DIRECT-TEST:ILCE-6600', 'DemoPass123');
+  assert.equal(uri, 'WIFI:T:WPA;S:DIRECT-TEST\\:ILCE-6600;P:DemoPass123;;');
 });
 
 test('escapeWifiQrField escapes semicolons, quotes, commas, and backslashes', () => {

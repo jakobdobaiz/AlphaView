@@ -78,6 +78,8 @@ import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import de.alphaview.monitor.data.AppUpdateCheckResult
+import de.alphaview.monitor.data.AppUpdateInfo
 import de.alphaview.monitor.model.ActiveTransportKind
 import de.alphaview.monitor.model.ExposureParam
 import de.alphaview.monitor.model.FocusMode
@@ -132,6 +134,7 @@ class MainActivity : ComponentActivity() {
         val photoRepo = app.photoRepo
         val videoRepo = app.videoRepo
         val pdfExporter = app.pdfExporter
+        val appUpdateManager = app.appUpdateManager
         val wifiTransport = app.wifiTransport
         val usbTransport = app.usbTransport
         val sdGalleryManager = app.sdGalleryManager
@@ -158,6 +161,11 @@ class MainActivity : ComponentActivity() {
             var showExposurePanel by remember { mutableStateOf(false) }
             var showExitConfirm by remember { mutableStateOf(false) }
             var exportingPdf by remember { mutableStateOf(false) }
+            var updateChecking by remember { mutableStateOf(false) }
+            var availableUpdate by remember { mutableStateOf<AppUpdateInfo?>(null) }
+            var updateStatusText by remember { mutableStateOf<String?>(null) }
+            var updateDownloadProgress by remember { mutableStateOf<Int?>(null) }
+            var pendingUpdateApk by remember { mutableStateOf<File?>(null) }
             var galleryViewMode by remember { mutableStateOf(GalleryViewMode.GRID) }
             var reconnectTick by remember { mutableIntStateOf(0) }
             var forceReconnectNext by remember { mutableStateOf(false) }
@@ -200,11 +208,38 @@ class MainActivity : ComponentActivity() {
                 wifiTransport.configurePostviewQuality(settings.postviewQuality)
             }
 
-            // Rückkehr aus anderem Fenster -> LiveView & WLAN-Bindung sofort prüfen!
+            // Stiller Update-Check beim App-Start (wenn GitHub-Repo im Build hinterlegt ist)
+            LaunchedEffect(Unit) {
+                if (appUpdateManager.configuredRepo().isNotBlank()) {
+                    when (val res = appUpdateManager.checkForUpdate()) {
+                        is AppUpdateCheckResult.UpdateAvailable -> {
+                            availableUpdate = res.info
+                            updateStatusText = "Neue Version ${res.info.versionName} bereit zum Installieren."
+                            showToast(
+                                text = "Update ${res.info.versionName} verfügbar · unter Setup installieren",
+                                kind = ToastKind.INFO,
+                            )
+                        }
+                        is AppUpdateCheckResult.UpToDate -> {
+                            updateStatusText = "Du nutzt bereits die neueste Version (${res.currentVersionName})."
+                        }
+                        is AppUpdateCheckResult.Error -> Unit
+                    }
+                }
+            }
+
+            // Rückkehr aus anderem Fenster -> LiveView & WLAN-Bindung sofort prüfen + ggf. ausstehendes Update starten!
             DisposableEffect(lifecycleOwner, activeTransport) {
                 val observer = LifecycleEventObserver { _, event ->
                     if (event == Lifecycle.Event.ON_RESUME) {
                         scope.launch { activeTransport.ensureStreamAlive() }
+                        val pendingApk = pendingUpdateApk
+                        if (pendingApk != null && pendingApk.exists() && appUpdateManager.canInstallPackages()) {
+                            pendingUpdateApk = null
+                            runCatching {
+                                startActivity(appUpdateManager.buildInstallIntent(pendingApk))
+                            }
+                        }
                     }
                 }
                 lifecycleOwner.lifecycle.addObserver(observer)
@@ -585,7 +620,7 @@ class MainActivity : ComponentActivity() {
                                         settingsRepo.update {
                                             it.copy(
                                                 transportMode = TransportMode.WIFI,
-                                                wifiSsid = ssid.ifBlank { "DIRECT-kxE1:ILCE-6600" },
+                                                wifiSsid = ssid.trim(),
                                                 wifiPassword = password,
                                                 cameraIp = ip.ifBlank { "192.168.122.1" },
                                             )
@@ -649,6 +684,68 @@ class MainActivity : ComponentActivity() {
                                 },
                                 onSelectPostviewQuality = { quality ->
                                     scope.launch { settingsRepo.update { it.copy(postviewQuality = quality) } }
+                                },
+                                currentAppVersion = appUpdateManager.currentVersionName(),
+                                updateChecking = updateChecking,
+                                availableUpdate = availableUpdate,
+                                updateStatusText = updateStatusText,
+                                updateDownloadProgress = updateDownloadProgress,
+                                onCheckAppUpdate = {
+                                    if (!updateChecking && updateDownloadProgress == null) {
+                                        scope.launch {
+                                            updateChecking = true
+                                            updateStatusText = "Prüfe GitHub Releases…"
+                                            when (val res = appUpdateManager.checkForUpdate()) {
+                                                is AppUpdateCheckResult.UpdateAvailable -> {
+                                                    availableUpdate = res.info
+                                                    updateStatusText = "Neue Version ${res.info.versionName} verfügbar!"
+                                                    showToast("Update ${res.info.versionName} gefunden", ToastKind.SUCCESS)
+                                                }
+                                                is AppUpdateCheckResult.UpToDate -> {
+                                                    availableUpdate = null
+                                                    updateStatusText = "AlphaView ist aktuell (${res.currentVersionName})."
+                                                    showToast("App ist bereits aktuell", ToastKind.SUCCESS)
+                                                }
+                                                is AppUpdateCheckResult.Error -> {
+                                                    updateStatusText = res.message
+                                                    showToast(res.message, ToastKind.ERROR)
+                                                }
+                                            }
+                                            updateChecking = false
+                                        }
+                                    }
+                                },
+                                onInstallAppUpdate = { info ->
+                                    if (updateDownloadProgress == null) {
+                                        scope.launch {
+                                            updateDownloadProgress = 0
+                                            updateStatusText = "Lade ${info.versionName}…"
+                                            showToast("Lade Update ${info.versionName}…", ToastKind.LOADING)
+                                            val apkFile = appUpdateManager.downloadApk(info) { pct ->
+                                                updateDownloadProgress = pct
+                                            }
+                                            updateDownloadProgress = null
+                                            if (apkFile == null || !apkFile.exists()) {
+                                                updateStatusText = "Download fehlgeschlagen – Internetverbindung prüfen."
+                                                showToast("Update-Download fehlgeschlagen", ToastKind.ERROR)
+                                            } else if (!appUpdateManager.canInstallPackages()) {
+                                                pendingUpdateApk = apkFile
+                                                updateStatusText = "Bitte einmalig „Apps aus dieser Quelle installieren“ erlauben."
+                                                showToast("Bitte Installations-Berechtigung für AlphaView erlauben", ToastKind.INFO)
+                                                runCatching {
+                                                    startActivity(appUpdateManager.buildUnknownSourcesSettingsIntent())
+                                                }
+                                            } else {
+                                                updateStatusText = "Starte Android-Update-Dialog…"
+                                                runCatching {
+                                                    startActivity(appUpdateManager.buildInstallIntent(apkFile))
+                                                }.onFailure {
+                                                    updateStatusText = "Installer konnte nicht geöffnet werden."
+                                                    showToast("Installer konnte nicht gestartet werden", ToastKind.ERROR)
+                                                }
+                                            }
+                                        }
+                                    }
                                 },
                                 onExportPdf = {
                                     if (!exportingPdf) {

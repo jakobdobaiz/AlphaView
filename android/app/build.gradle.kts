@@ -9,6 +9,7 @@ android {
     compileSdk = 35
 
     val ciVersionCode = (project.findProperty("versionCode") as String?)?.toIntOrNull() ?: 200
+    val ciGithubRepo = (project.findProperty("githubRepo") as String?)?.trim().orEmpty()
 
     defaultConfig {
         applicationId = "de.alphaview.monitor"
@@ -16,6 +17,8 @@ android {
         targetSdk = 35
         versionCode = ciVersionCode
         versionName = "2.0.${ciVersionCode}"
+
+        buildConfigField("String", "GITHUB_REPO", "\"$ciGithubRepo\"")
 
         vectorDrawables {
             useSupportLibrary = true
@@ -59,6 +62,7 @@ android {
 
     buildFeatures {
         compose = true
+        buildConfig = true
     }
 }
 

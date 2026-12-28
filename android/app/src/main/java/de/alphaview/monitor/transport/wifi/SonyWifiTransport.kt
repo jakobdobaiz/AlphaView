@@ -142,12 +142,14 @@ class SonyWifiTransport(
 
     private val paramLockUntilMs = ConcurrentHashMap<String, Long>()
     private val pendingParamJobs = ConcurrentHashMap<String, Job>()
+    @Volatile
+    private var evStepDivisor: Float = 3f
 
-    private var targetSsid: String = "DIRECT-kxE1:ILCE-6600"
-    private var targetPassword: String = "wzJYgaYy"
+    private var targetSsid: String = ""
+    private var targetPassword: String = ""
 
     fun configureWifiCredentials(ssid: String, password: String) {
-        targetSsid = ssid.ifBlank { "DIRECT-kxE1:ILCE-6600" }
+        targetSsid = ssid.trim()
         targetPassword = password
     }
 
@@ -288,6 +290,8 @@ class SonyWifiTransport(
 
         // Beste getEvent-Version aushandeln (1.3 -> 1.2 -> 1.1 -> 1.0) für zuverlässigen Fokusstatus, Modus & Akku!
         negotiateEventApiVersion(bars, rssi)
+        // Echte Kamera-Kandidatenlisten für Zeit, Blende, ISO & EV explizit nachladen, falls getEvent sie leer ließ
+        fetchAvailableExposureCandidates(activeApis)
 
         val writableSummary = buildList {
             val s = _state.value
@@ -714,13 +718,95 @@ class SonyWifiTransport(
         paramLockUntilMs[key] = System.currentTimeMillis() + durationMs
     }
 
+    private fun formatEvFromStepIndex(index: Int, divisor: Float): String {
+        val evFloat = index / divisor.coerceAtLeast(1f)
+        return when {
+            evFloat > 0.05f -> String.format(java.util.Locale.US, "+%.1f", evFloat)
+            evFloat < -0.05f -> String.format(java.util.Locale.US, "%.1f", evFloat)
+            else -> "0.0"
+        }
+    }
+
+    private fun buildEvCandidates(minIdx: Int, maxIdx: Int, stepIdxDef: Int): List<String> {
+        val divisor = if (stepIdxDef == 2) 2f else 3f
+        evStepDivisor = divisor
+        if (maxIdx <= minIdx || maxIdx - minIdx > 40) return emptyList()
+        return (minIdx..maxIdx).map { formatEvFromStepIndex(it, divisor) }.distinct()
+    }
+
+    private fun fetchAvailableExposureCandidates(apis: Set<String>) {
+        var cur = _state.value
+        if ("getAvailableShutterSpeed" in apis || apis.isEmpty()) {
+            val res = callRpc("getAvailableShutterSpeed")
+            val curVal = res?.optString(0).orEmpty()
+            val cands = res?.optJSONArray(1).toStringList(emptyList())
+            if (cands.isNotEmpty()) {
+                cur = cur.copy(
+                    shutterSpeed = curVal.ifBlank { cur.shutterSpeed },
+                    shutterCandidates = cands,
+                    canSetShutter = true,
+                )
+            }
+        }
+        if ("getAvailableFNumber" in apis || apis.isEmpty()) {
+            val res = callRpc("getAvailableFNumber")
+            val curVal = res?.optString(0).orEmpty()
+            val cands = res?.optJSONArray(1).toStringList(emptyList())
+            if (cands.isNotEmpty()) {
+                cur = cur.copy(
+                    fNumber = curVal.ifBlank { cur.fNumber },
+                    apertureCandidates = cands,
+                    canSetAperture = true,
+                )
+            }
+        }
+        if ("getAvailableIsoSpeedRate" in apis || apis.isEmpty()) {
+            val res = callRpc("getAvailableIsoSpeedRate")
+            val curVal = res?.optString(0).orEmpty()
+            val cands = res?.optJSONArray(1).toStringList(emptyList())
+            if (cands.isNotEmpty()) {
+                cur = cur.copy(
+                    iso = curVal.ifBlank { cur.iso },
+                    isoCandidates = cands,
+                    canSetIso = true,
+                )
+            }
+        }
+        if ("getAvailableExposureCompensation" in apis || apis.isEmpty()) {
+            val res = callRpc("getAvailableExposureCompensation")
+            if (res != null && res.length() >= 4) {
+                val curIdx = res.optInt(0, 0)
+                val maxIdx = res.optInt(1, 0)
+                val minIdx = res.optInt(2, 0)
+                val stepDef = res.optInt(3, 1)
+                val cands = buildEvCandidates(minIdx, maxIdx, stepDef)
+                if (cands.isNotEmpty()) {
+                    cur = cur.copy(
+                        ev = formatEvFromStepIndex(curIdx, evStepDivisor),
+                        evCandidates = cands,
+                        canSetEv = true,
+                    )
+                }
+            }
+        }
+        _state.value = cur
+    }
+
     private fun scheduleCoalescedRpc(key: String, method: String, paramsBuilder: () -> JSONArray) {
         lockParam(key)
         pendingParamJobs[key]?.cancel()
         pendingParamJobs[key] = scope.launch {
             delay(85L)
-            callRpc(method, paramsBuilder())
-            lockParam(key, 1200L)
+            val params = paramsBuilder()
+            val resp = callRpcFull(method, params)
+            if (resp == null || resp.has("error")) {
+                paramLockUntilMs.remove(key)
+                val errArr = resp?.optJSONArray("error")
+                val errDetail = if (errArr != null) "${errArr.optInt(0)} ${errArr.optString(1)}" else "keine Antwort"
+                logSink(LogTag.WLAN, "$method($params) von Kamera abgelehnt: $errDetail", false)
+            } else {
+                lockParam(key, 1200L)
+            }
         }
     }
 
@@ -833,12 +919,18 @@ class SonyWifiTransport(
                     }
                 }
                 "exposureCompensation" -> {
+                    val stepDef = obj.optInt("stepIndexOfExposureCompensation", if (evStepDivisor == 2f) 2 else 1)
+                    val maxIdx = obj.optInt("maxExposureCompensation", 0)
+                    val minIdx = obj.optInt("minExposureCompensation", 0)
+                    val evCands = buildEvCandidates(minIdx, maxIdx, stepDef)
                     if (!isParamLocked("ev")) {
                         val idx = obj.optInt("currentExposureCompensation", 0)
-                        val evFloat = idx / 3f
-                        val evText = if (evFloat > 0.05f) "+%.1f".format(java.util.Locale.US, evFloat)
-                        else "%.1f".format(java.util.Locale.US, evFloat)
-                        cur = cur.copy(ev = evText)
+                        cur = cur.copy(
+                            ev = formatEvFromStepIndex(idx, evStepDivisor),
+                            evCandidates = if (evCands.isNotEmpty()) evCands else cur.evCandidates,
+                        )
+                    } else if (evCands.isNotEmpty()) {
+                        cur = cur.copy(evCandidates = evCands)
                     }
                 }
                 "focusMode" -> {
@@ -1106,7 +1198,7 @@ class SonyWifiTransport(
 
     override suspend fun setEv(value: String) {
         _state.value = _state.value.copy(ev = value)
-        val idx = ((value.replace("+", "").toFloatOrNull() ?: 0f) * 3f).roundToInt()
+        val idx = ((value.replace("+", "").toFloatOrNull() ?: 0f) * evStepDivisor).roundToInt()
         scheduleCoalescedRpc("ev", "setExposureCompensation") { JSONArray().put(idx) }
     }
 

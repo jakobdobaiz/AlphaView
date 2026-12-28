@@ -52,8 +52,10 @@ import java.io.ByteArrayOutputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
+import kotlin.math.abs
 import kotlin.math.roundToInt
 
 /**
@@ -219,6 +221,14 @@ class SonyUsbTransport(
     private var propsSummaryLogged: Boolean = false
     @Volatile
     private var skipGetObjectInfoForLv: Boolean = false
+    @Volatile
+    private var preferControlDeviceForExposure: Boolean = false
+
+    private val propDataTypes = ConcurrentHashMap<Int, Int>()
+    private val propRawEnums = ConcurrentHashMap<Int, List<Long>>()
+    private val propCurrentRaw = ConcurrentHashMap<Int, Long>()
+    private val paramLockUntilMs = ConcurrentHashMap<String, Long>()
+    private val pendingParamJobs = ConcurrentHashMap<String, Job>()
 
     fun findSonyUsbDevice(): UsbDevice? {
         val devices = runCatching { usbManager.deviceList.values }.getOrNull() ?: return null
@@ -349,6 +359,13 @@ class SonyUsbTransport(
         propsUseZeroParams = true
         propsSummaryLogged = false
         skipGetObjectInfoForLv = false
+        preferControlDeviceForExposure = false
+        propDataTypes.clear()
+        propRawEnums.clear()
+        propCurrentRaw.clear()
+        paramLockUntilMs.clear()
+        pendingParamJobs.values.forEach { it.cancel() }
+        pendingParamJobs.clear()
 
         val handshakeResult = performSonyPtpHandshake(productLabel, onLog)
         if (handshakeResult != 1) {
@@ -402,6 +419,9 @@ class SonyUsbTransport(
         pollJob = null
         recTimerJob?.cancel()
         recTimerJob = null
+        pendingParamJobs.values.forEach { it.cancel() }
+        pendingParamJobs.clear()
+        paramLockUntilMs.clear()
         withContext(NonCancellable + Dispatchers.IO) {
             releaseUsbResources(closeSession = true)
         }
@@ -1317,6 +1337,13 @@ class SonyUsbTransport(
             }
 
             parsedProps++
+            // Metadaten & Rohwerte der Kamera für byte-genaue Steuerung (0x9205 & 0x9207) merken
+            propDataTypes[propCode] = dataType
+            propCurrentRaw[propCode] = currentVal
+            if (enumValues.isNotEmpty()) {
+                propRawEnums[propCode] = enumValues.toList()
+            }
+
             // Wert interpretieren
             val writable = getSet != 0 && isEnable != 0
             when (propCode) {
@@ -1328,7 +1355,7 @@ class SonyUsbTransport(
                     val fStr = decodeFNumber(currentVal.toInt())
                     val cands = enumValues.mapNotNull { decodeFNumber(it.toInt()).takeIf(String::isNotBlank) }.distinct()
                     cur = cur.copy(
-                        fNumber = fStr.ifBlank { cur.fNumber },
+                        fNumber = if (isUsbParamLocked("aperture")) cur.fNumber else fStr.ifBlank { cur.fNumber },
                         apertureCandidates = if (cands.size >= 3) cands else cur.apertureCandidates,
                         canSetAperture = writable || cur.canSetAperture,
                     )
@@ -1337,7 +1364,7 @@ class SonyUsbTransport(
                     val sStr = decodeShutterSpeed(currentVal, allowBulb = isEnable != 0)
                     val cands = enumValues.mapNotNull { decodeShutterSpeed(it, allowBulb = true).takeIf(String::isNotBlank) }.distinct()
                     cur = cur.copy(
-                        shutterSpeed = sStr.ifBlank { cur.shutterSpeed },
+                        shutterSpeed = if (isUsbParamLocked("shutter")) cur.shutterSpeed else sStr.ifBlank { cur.shutterSpeed },
                         shutterCandidates = if (cands.size >= 3) cands else cur.shutterCandidates,
                         canSetShutter = writable || cur.canSetShutter,
                     )
@@ -1346,7 +1373,7 @@ class SonyUsbTransport(
                     val isoStr = decodeIso(currentVal)
                     val cands = enumValues.mapNotNull { decodeIso(it).takeIf(String::isNotBlank) }.distinct()
                     cur = cur.copy(
-                        iso = isoStr.ifBlank { cur.iso },
+                        iso = if (isUsbParamLocked("iso")) cur.iso else isoStr.ifBlank { cur.iso },
                         isoCandidates = if (cands.size >= 3) cands else cur.isoCandidates,
                         canSetIso = writable || cur.canSetIso,
                     )
@@ -1355,7 +1382,7 @@ class SonyUsbTransport(
                     val evStr = decodeEv(currentVal.toInt())
                     val cands = enumValues.mapNotNull { decodeEv(it.toInt()).takeIf(String::isNotBlank) }.distinct()
                     cur = cur.copy(
-                        ev = evStr.ifBlank { cur.ev },
+                        ev = if (isUsbParamLocked("ev")) cur.ev else evStr.ifBlank { cur.ev },
                         evCandidates = if (cands.size >= 3) cands else cur.evCandidates,
                         canSetEv = writable || cur.canSetEv,
                     )
@@ -1370,7 +1397,7 @@ class SonyUsbTransport(
                 }
                 PROP_FOCUS_MODE -> {
                     val fm = decodeFocusMode(currentVal.toInt())
-                    if (fm != null) cur = cur.copy(focusMode = fm)
+                    if (fm != null && !isUsbParamLocked("focus")) cur = cur.copy(focusMode = fm)
                 }
                 PROP_FOCUS_STATUS -> {
                     val fs = when (currentVal.toInt()) {
@@ -1560,24 +1587,46 @@ class SonyUsbTransport(
         else -> null
     }
 
-    private suspend fun setSonyExtProperty(propCode: Int, valueBytes: ByteArray): Boolean {
-        val res = executePtpLocked(
+    private fun isUsbParamLocked(key: String): Boolean {
+        val until = paramLockUntilMs[key] ?: return false
+        return System.currentTimeMillis() < until
+    }
+
+    private fun lockUsbParam(key: String, durationMs: Long = 1600L) {
+        paramLockUntilMs[key] = System.currentTimeMillis() + durationMs
+    }
+
+    private fun encodePtpValueBytes(raw: Long, dataType: Int): ByteArray = when (dataType) {
+        0x0001, 0x0002 -> byteArrayOf((raw and 0xFFL).toByte())
+        0x0003, 0x0004 -> int16Bytes((raw and 0xFFFFL).toInt())
+        0x0007, 0x0008 -> ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN).putLong(raw).array()
+        else -> int32Bytes((raw and 0xFFFFFFFFL).toInt())
+    }
+
+    private suspend fun setSonyExtPropertyResult(propCode: Int, valueBytes: ByteArray): PtpResult? {
+        return executePtpLocked(
             opCode = OP_SDIO_SET_EXT_PROP,
             params = intArrayOf(propCode),
             dataOut = valueBytes,
             timeoutMs = 1500,
         )
-        return res?.responseCode == RESP_OK
     }
 
-    private suspend fun sendSonyControlDevice(ctrlCode: Int, valueBytes: ByteArray): Boolean {
-        val res = executePtpLocked(
+    private suspend fun setSonyExtProperty(propCode: Int, valueBytes: ByteArray): Boolean {
+        return setSonyExtPropertyResult(propCode, valueBytes)?.responseCode == RESP_OK
+    }
+
+    private suspend fun sendSonyControlDeviceResult(ctrlCode: Int, valueBytes: ByteArray): PtpResult? {
+        return executePtpLocked(
             opCode = OP_SDIO_CONTROL_DEVICE,
             params = intArrayOf(ctrlCode),
             dataOut = valueBytes,
             timeoutMs = 1500,
         )
-        return res?.responseCode == RESP_OK
+    }
+
+    private suspend fun sendSonyControlDevice(ctrlCode: Int, valueBytes: ByteArray): Boolean {
+        return sendSonyControlDeviceResult(ctrlCode, valueBytes)?.responseCode == RESP_OK
     }
 
     private fun int16Bytes(v: Int): ByteArray =
@@ -1589,84 +1638,259 @@ class SonyUsbTransport(
     private fun formatHex(code: Int?): String =
         if (code == null) "Timeout/IO" else String.format(Locale.US, "0x%04X", code and 0xFFFF)
 
+    /**
+     * Universelle Sony ILCE-6600 USB-Belichtungssteuerung:
+     * 1. Nutzt exakt den Rohwert & Datentyp, den die Kamera selbst per 0x9209 gemeldet hat (kein Format-Mismatch).
+     * 2. Prüft nach 0x9205 (SetExtProp), ob die Kamera den Wert tatsächlich übernommen hat; falls 0x9205
+     *    abgelehnt oder ignoriert wird, schaltet es automatisch auf 0x9207 (SDIOControlDevice +/- Schritte) um!
+     */
+    private fun scheduleUsbExposureChange(
+        lockKey: String,
+        label: String,
+        propCode: Int,
+        targetValue: String,
+        fallbackRaw: Long,
+        defaultDataType: Int,
+        previousLabel: String,
+        uiCandidates: List<String>,
+        decodeFn: (Long) -> String,
+    ) {
+        lockUsbParam(lockKey, 1800L)
+        pendingParamJobs[lockKey]?.cancel()
+        pendingParamJobs[lockKey] = scope.launch {
+            delay(75L)
+            if (connection == null) return@launch
+
+            val rawEnums = propRawEnums[propCode].orEmpty()
+            val dataType = propDataTypes[propCode] ?: defaultDataType
+            val beforeRaw = propCurrentRaw[propCode]
+
+            // Exakten Kamera-Rohwert aus 0x9209-Enum suchen (z. B. +333 für +0.3 EV oder exakte Shutter-Fraktion)
+            val matchedRaw = rawEnums.firstOrNull { decodeFn(it).equals(targetValue, ignoreCase = true) }
+            val rawTarget = matchedRaw ?: fallbackRaw
+
+            // Schritt-Delta für 0x9207 (SDIOControlDevice) berechnen
+            val deltaSteps = run {
+                if (rawEnums.isNotEmpty() && beforeRaw != null) {
+                    val curIdx = rawEnums.indexOf(beforeRaw)
+                    val tgtIdx = rawEnums.indexOfFirst { decodeFn(it).equals(targetValue, ignoreCase = true) }
+                    if (curIdx >= 0 && tgtIdx >= 0) return@run tgtIdx - curIdx
+                }
+                val curUi = uiCandidates.indexOfFirst { it.equals(previousLabel, ignoreCase = true) }
+                val tgtUi = uiCandidates.indexOfFirst { it.equals(targetValue, ignoreCase = true) }
+                if (curUi >= 0 && tgtUi >= 0) tgtUi - curUi else 0
+            }
+
+            var setResCode: Int? = null
+            var ctrlResCode: Int? = null
+            var succeeded = false
+
+            if (!preferControlDeviceForExposure) {
+                val resA = setSonyExtPropertyResult(propCode, encodePtpValueBytes(rawTarget, dataType))
+                setResCode = resA?.responseCode
+                if (setResCode == RESP_OK) {
+                    delay(110L)
+                    pollCameraPropertiesInternal()
+                    val afterRaw = propCurrentRaw[propCode]
+                    // Prüfen, ob sich der Wert an der Kamera wirklich bewegt hat (oder bereits am Ziel ist)
+                    if (beforeRaw == null || afterRaw == null || afterRaw != beforeRaw || afterRaw == rawTarget || deltaSteps == 0) {
+                        succeeded = true
+                    } else {
+                        // 0x9205 gab OK zurück, bewegte den Wert aber nicht -> direkt 0x9207 testen!
+                        preferControlDeviceForExposure = true
+                    }
+                }
+            }
+
+            if (!succeeded && deltaSteps != 0) {
+                val clampedDelta = deltaSteps.coerceIn(-12, 12)
+                val resB = sendSonyControlDeviceResult(propCode, int16Bytes(clampedDelta))
+                ctrlResCode = resB?.responseCode
+                if (ctrlResCode == RESP_OK) {
+                    succeeded = true
+                    preferControlDeviceForExposure = true
+                } else if (abs(clampedDelta) > 1) {
+                    // Einzelne ±1-Klicks senden, falls die Kamera Multi-Step nicht akzeptiert
+                    val step = if (clampedDelta > 0) 1 else -1
+                    var anyStepOk = false
+                    repeat(abs(clampedDelta).coerceAtMost(8)) {
+                        val r = sendSonyControlDeviceResult(propCode, int16Bytes(step))
+                        ctrlResCode = r?.responseCode
+                        if (ctrlResCode == RESP_OK) {
+                            anyStepOk = true
+                        } else {
+                            return@repeat
+                        }
+                        delay(45L)
+                    }
+                    if (anyStepOk) {
+                        succeeded = true
+                        preferControlDeviceForExposure = true
+                    }
+                }
+                if (succeeded) {
+                    delay(110L)
+                    pollCameraPropertiesInternal()
+                }
+            }
+
+            // Falls wir im 0x9207-Modus waren und 0x9207 fehlschlug, noch einmal 0x9205 als Fallback probieren
+            if (!succeeded && preferControlDeviceForExposure && setResCode == null) {
+                val resA = setSonyExtPropertyResult(propCode, encodePtpValueBytes(rawTarget, dataType))
+                setResCode = resA?.responseCode
+                if (setResCode == RESP_OK) {
+                    succeeded = true
+                    delay(110L)
+                    pollCameraPropertiesInternal()
+                }
+            }
+
+            if (!succeeded) {
+                paramLockUntilMs.remove(lockKey)
+                logSink?.invoke(
+                    LogTag.USB,
+                    "USB $label ($targetValue) nicht übernommen (0x9205=${formatHex(setResCode)}, 0x9207=${formatHex(ctrlResCode)}, Δ=$deltaSteps).",
+                    false,
+                )
+                pollCameraPropertiesInternal()
+            } else {
+                lockUsbParam(lockKey, 900L)
+            }
+        }
+    }
+
     override suspend fun setExposureMode(mode: ExposureMode) {
         _state.value = _state.value.copy(exposureMode = mode, cameraModeLabel = mode.code)
         val sonyVal = when (mode) {
-            ExposureMode.M -> 0x0001
-            ExposureMode.P -> 0x0002
-            ExposureMode.A -> 0x0003
-            ExposureMode.S -> 0x0004
+            ExposureMode.M -> 0x0001L
+            ExposureMode.P -> 0x0002L
+            ExposureMode.A -> 0x0003L
+            ExposureMode.S -> 0x0004L
         }
-        withContext(Dispatchers.IO) { setSonyExtProperty(PROP_EXPOSURE_MODE, int32Bytes(sonyVal)) }
+        val dt = propDataTypes[PROP_EXPOSURE_MODE] ?: 0x0004
+        withContext(Dispatchers.IO) { setSonyExtProperty(PROP_EXPOSURE_MODE, encodePtpValueBytes(sonyVal, dt)) }
     }
 
     override suspend fun setShutterSpeed(value: String) {
+        val prev = _state.value.shutterSpeed
         _state.value = _state.value.copy(shutterSpeed = value)
-        val encoded = encodeShutterSpeed(value)
-        withContext(Dispatchers.IO) { setSonyExtProperty(PROP_SHUTTER_SPEED, int32Bytes(encoded)) }
+        scheduleUsbExposureChange(
+            lockKey = "shutter",
+            label = "Zeit",
+            propCode = PROP_SHUTTER_SPEED,
+            targetValue = value,
+            fallbackRaw = encodeShutterSpeed(value).toLong() and 0xFFFFFFFFL,
+            defaultDataType = 0x0006,
+            previousLabel = prev,
+            uiCandidates = _state.value.shutterCandidates,
+            decodeFn = { decodeShutterSpeed(it, allowBulb = true) },
+        )
     }
 
     override suspend fun setFNumber(value: String) {
+        val prev = _state.value.fNumber
         _state.value = _state.value.copy(fNumber = value)
-        val encoded = ((value.toFloatOrNull() ?: 2.8f) * 100f).roundToInt()
-        withContext(Dispatchers.IO) { setSonyExtProperty(PROP_F_NUMBER, int16Bytes(encoded)) }
+        val encoded = ((value.toFloatOrNull() ?: 2.8f) * 100f).roundToInt().toLong()
+        scheduleUsbExposureChange(
+            lockKey = "aperture",
+            label = "Blende",
+            propCode = PROP_F_NUMBER,
+            targetValue = value,
+            fallbackRaw = encoded,
+            defaultDataType = 0x0004,
+            previousLabel = prev,
+            uiCandidates = _state.value.apertureCandidates,
+            decodeFn = { decodeFNumber(it.toInt()) },
+        )
     }
 
     override suspend fun setIso(value: String) {
+        val prev = _state.value.iso
         _state.value = _state.value.copy(iso = value)
-        val encoded = if (value.equals("AUTO", ignoreCase = true)) 0x00FFFFFF else (value.toIntOrNull() ?: 400)
-        withContext(Dispatchers.IO) { setSonyExtProperty(PROP_ISO, int32Bytes(encoded)) }
+        val encoded = if (value.equals("AUTO", ignoreCase = true)) 0x00FFFFFFL else (value.toLongOrNull() ?: 400L)
+        scheduleUsbExposureChange(
+            lockKey = "iso",
+            label = "ISO",
+            propCode = PROP_ISO,
+            targetValue = value,
+            fallbackRaw = encoded,
+            defaultDataType = 0x0006,
+            previousLabel = prev,
+            uiCandidates = _state.value.isoCandidates,
+            decodeFn = { decodeIso(it) },
+        )
     }
 
     override suspend fun setEv(value: String) {
+        val prev = _state.value.ev
         _state.value = _state.value.copy(ev = value)
-        val encoded = ((value.replace("+", "").toFloatOrNull() ?: 0f) * 1000f).roundToInt()
-        withContext(Dispatchers.IO) { setSonyExtProperty(PROP_EV_COMP, int16Bytes(encoded)) }
+        val evFloat = value.replace("+", "").toFloatOrNull() ?: 0f
+        // Sony 1/3-EV Raster: ±333, ±667, ±1000 (nicht ±300 / ±700!)
+        val thirds = (evFloat * 3f).roundToInt()
+        val encoded = ((thirds * 1000) / 3).toLong()
+        scheduleUsbExposureChange(
+            lockKey = "ev",
+            label = "EV",
+            propCode = PROP_EV_COMP,
+            targetValue = value,
+            fallbackRaw = encoded,
+            defaultDataType = 0x0003,
+            previousLabel = prev,
+            uiCandidates = _state.value.evCandidates,
+            decodeFn = { decodeEv(it.toInt()) },
+        )
     }
 
     override suspend fun setFocusMode(mode: FocusMode) {
+        lockUsbParam("focus", 1400L)
         _state.value = _state.value.copy(focusMode = mode)
         val sonyVal = when (mode) {
-            FocusMode.MF -> 0x0001
-            FocusMode.AF_S -> 0x0002
-            FocusMode.AF_C -> 0x8004
-            FocusMode.DMF -> 0x8005
+            FocusMode.MF -> 0x0001L
+            FocusMode.AF_S -> 0x0002L
+            FocusMode.AF_C -> 0x8004L
+            FocusMode.DMF -> 0x8005L
         }
-        withContext(Dispatchers.IO) { setSonyExtProperty(PROP_FOCUS_MODE, int16Bytes(sonyVal)) }
+        val dt = propDataTypes[PROP_FOCUS_MODE] ?: 0x0004
+        withContext(Dispatchers.IO) { setSonyExtProperty(PROP_FOCUS_MODE, encodePtpValueBytes(sonyVal, dt)) }
     }
 
     override suspend fun setWhiteBalance(mode: String) {
+        lockUsbParam("wb", 1400L)
         _state.value = _state.value.copy(whiteBalance = mode)
         val sonyVal = when {
-            mode.contains("Auto", true) -> 0x0002
-            mode.contains("Daylight", true) -> 0x0004
-            mode.contains("Shade", true) -> 0x8011
-            mode.contains("Cloudy", true) -> 0x8010
-            mode.contains("Incandescent", true) -> 0x0006
-            mode.contains("Fluorescent", true) -> 0x8001
-            else -> 0x0002
+            mode.contains("Auto", true) -> 0x0002L
+            mode.contains("Daylight", true) -> 0x0004L
+            mode.contains("Shade", true) -> 0x8011L
+            mode.contains("Cloudy", true) -> 0x8010L
+            mode.contains("Incandescent", true) -> 0x0006L
+            mode.contains("Fluorescent", true) -> 0x8001L
+            else -> 0x0002L
         }
-        withContext(Dispatchers.IO) { setSonyExtProperty(PROP_WHITE_BALANCE, int16Bytes(sonyVal)) }
+        val dt = propDataTypes[PROP_WHITE_BALANCE] ?: 0x0004
+        withContext(Dispatchers.IO) { setSonyExtProperty(PROP_WHITE_BALANCE, encodePtpValueBytes(sonyVal, dt)) }
     }
 
     override suspend fun setMeteringMode(mode: MeteringMode): Boolean {
         _state.value = _state.value.copy(meteringMode = mode)
         val sonyVal = when (mode) {
-            MeteringMode.MULTI -> 0x8001
-            MeteringMode.CENTER -> 0x8002
-            MeteringMode.SPOT -> 0x8003
+            MeteringMode.MULTI -> 0x8001L
+            MeteringMode.CENTER -> 0x8002L
+            MeteringMode.SPOT -> 0x8003L
         }
-        return withContext(Dispatchers.IO) { setSonyExtProperty(PROP_METERING_MODE, int16Bytes(sonyVal)) }
+        val dt = propDataTypes[PROP_METERING_MODE] ?: 0x0004
+        return withContext(Dispatchers.IO) { setSonyExtProperty(PROP_METERING_MODE, encodePtpValueBytes(sonyVal, dt)) }
     }
 
     override suspend fun setDriveMode(mode: String) {
+        lockUsbParam("drive", 1400L)
         _state.value = _state.value.copy(driveMode = mode)
         val sonyVal = when {
-            mode.contains("Spd", true) -> 0x8015
-            mode.contains("Cont", true) -> 0x0002
-            else -> 0x0001
+            mode.contains("Spd", true) -> 0x8015L
+            mode.contains("Cont", true) -> 0x0002L
+            else -> 0x0001L
         }
-        withContext(Dispatchers.IO) { setSonyExtProperty(PROP_STILL_CAPTURE_MODE, int16Bytes(sonyVal)) }
+        val dt = propDataTypes[PROP_STILL_CAPTURE_MODE] ?: 0x0004
+        withContext(Dispatchers.IO) { setSonyExtProperty(PROP_STILL_CAPTURE_MODE, encodePtpValueBytes(sonyVal, dt)) }
     }
 
     override suspend fun setTouchAf(normX: Float, normY: Float) {

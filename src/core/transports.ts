@@ -746,7 +746,7 @@ export class SonyWifiTransport implements CameraTransport {
       onLog(
         'WLAN',
         'warn',
-        `HTTPS-Browser blockiert lokales http://${cleanIp} (Mixed Content). Für direktes DIRECT-kxE1:ILCE-6600 WLAN nutze die native Android-APK oder die Windows Desktop-App (.exe).`,
+        `HTTPS-Browser blockiert lokales http://${cleanIp} (Mixed Content). Für direktes Sony Kamera-WLAN nutze die native Android-APK oder die Windows Desktop-App (.exe).`,
       );
       this.telemetry = {
         ...this.telemetry,

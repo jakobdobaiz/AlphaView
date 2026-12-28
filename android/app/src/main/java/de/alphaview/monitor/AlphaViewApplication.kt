@@ -1,6 +1,7 @@
 package de.alphaview.monitor
 
 import android.app.Application
+import de.alphaview.monitor.data.AppUpdateManager
 import de.alphaview.monitor.data.CameraSdGalleryManager
 import de.alphaview.monitor.data.PhotoCacheRepository
 import de.alphaview.monitor.data.ProtocolPdfExporter
@@ -34,6 +35,8 @@ class AlphaViewApplication : Application() {
         private set
     lateinit var pdfExporter: ProtocolPdfExporter
         private set
+    lateinit var appUpdateManager: AppUpdateManager
+        private set
     lateinit var wifiTransport: SonyWifiTransport
         private set
     lateinit var usbTransport: SonyUsbTransport
@@ -52,6 +55,7 @@ class AlphaViewApplication : Application() {
         photoRepo = PhotoCacheRepository(applicationContext)
         videoRepo = VideoClipRepository(applicationContext)
         pdfExporter = ProtocolPdfExporter(applicationContext)
+        appUpdateManager = AppUpdateManager(applicationContext)
         wifiTransport = SonyWifiTransport(applicationContext, photoRepo)
         usbTransport = SonyUsbTransport(applicationContext, photoRepo)
         sdGalleryManager = CameraSdGalleryManager(

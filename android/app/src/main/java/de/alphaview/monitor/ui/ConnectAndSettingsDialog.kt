@@ -21,13 +21,16 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.PictureAsPdf
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Usb
 import androidx.compose.material.icons.rounded.Wifi
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -46,6 +49,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import de.alphaview.monitor.data.AppUpdateInfo
 import de.alphaview.monitor.model.AlphaViewThemeMode
 import de.alphaview.monitor.model.CameraState
 import de.alphaview.monitor.model.DiagnosticLog
@@ -87,6 +91,13 @@ fun ConnectAndSettingsDialog(
     onToggleReleasePriorityFallback: (Boolean) -> Unit,
     onUpdateOverlays: (OverlaySettings) -> Unit,
     onSelectPostviewQuality: (PostviewTransferQuality) -> Unit,
+    currentAppVersion: String,
+    updateChecking: Boolean,
+    availableUpdate: AppUpdateInfo?,
+    updateStatusText: String?,
+    updateDownloadProgress: Int?,
+    onCheckAppUpdate: () -> Unit,
+    onInstallAppUpdate: (AppUpdateInfo) -> Unit,
     onExportPdf: () -> Unit,
     onClearLogs: () -> Unit,
     onClose: () -> Unit,
@@ -203,7 +214,7 @@ fun ConnectAndSettingsDialog(
                     Icon(Icons.Rounded.Wifi, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.width(8.dp))
                     Text(
-                        text = "Mit ${ssid.ifBlank { "DIRECT-kxE1:ILCE-6600" }} verbinden",
+                        text = "Mit ${ssid.ifBlank { "Kamera-WLAN" }} verbinden",
                         fontWeight = FontWeight.Bold,
                         fontSize = 13.sp,
                         maxLines = 1,
@@ -567,6 +578,81 @@ fun ConnectAndSettingsDialog(
                         onClick = { onSelectRailSide(RailSide.LEFT) },
                         modifier = Modifier.weight(1f),
                     )
+                }
+            }
+
+            // 1-Tap GitHub In-App-Updater
+            SettingsCard(title = "App-Update (Direkt von GitHub)") {
+                Text(
+                    text = "Installierte Version: v$currentAppVersion",
+                    style = TelemetryTextStyle,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.onSurface,
+                )
+                if (!updateStatusText.isNullOrBlank()) {
+                    Text(
+                        text = updateStatusText,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (availableUpdate != null) {
+                            MaterialTheme.colorScheme.primary
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        },
+                    )
+                }
+                if (updateDownloadProgress != null) {
+                    LinearProgressIndicator(
+                        progress = { (updateDownloadProgress / 100f).coerceIn(0f, 1f) },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Text(
+                        text = "Lade neue AlphaView-APK… $updateDownloadProgress %",
+                        style = TelemetryTextStyle,
+                        fontSize = 11.5.sp,
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+                }
+                if (availableUpdate != null && updateDownloadProgress == null) {
+                    val mbHint = if (availableUpdate.sizeBytes > 0L) {
+                        " · ${"%.1f".format(availableUpdate.sizeBytes / (1024f * 1024f))} MB"
+                    } else {
+                        ""
+                    }
+                    Button(
+                        onClick = { onInstallAppUpdate(availableUpdate) },
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.fillMaxWidth().heightIn(min = 50.dp),
+                    ) {
+                        Icon(Icons.Rounded.Download, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            text = "Update installieren (${availableUpdate.versionName}$mbHint)",
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 13.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+                OutlinedButton(
+                    onClick = onCheckAppUpdate,
+                    enabled = !updateChecking && updateDownloadProgress == null,
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 46.dp),
+                ) {
+                    if (updateChecking) {
+                        CircularProgressIndicator(
+                            strokeWidth = 2.dp,
+                            modifier = Modifier.size(16.dp),
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text("Suche nach neuer Version…", fontWeight = FontWeight.SemiBold, fontSize = 12.5.sp)
+                    } else {
+                        Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(17.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Text("Nach Update suchen", fontWeight = FontWeight.SemiBold, fontSize = 12.5.sp)
+                    }
                 }
             }
 

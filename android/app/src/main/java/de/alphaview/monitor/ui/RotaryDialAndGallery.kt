@@ -405,36 +405,6 @@ private fun CameraSdThumbImage(
     onLoadThumbnail: suspend (CameraSdMediaItem) -> Bitmap?,
     modifier: Modifier = Modifier,
 ) {
-    var bitmap by remember(item.uri) { mutableStateOf<Bitmap?>(null) }
-    LaunchedEffect(item.uri) {
-        bitmap = onLoadThumbnail(item)
-    }
-    val bmp = bitmap
-    if (bmp != null && !bmp.isRecycled) {
-        Image(
-            bitmap = bmp.asImageBitmap(),
-            contentDescription = item.title,
-            contentScale = ContentScale.Crop,
-            modifier = modifier,
-        )
-    } else {
-        Box(modifier = modifier.background(Color(0xFF1A1F1D)), contentAlignment = Alignment.Center) {
-            Icon(
-                imageVector = if (item.kind == "movie") Icons.Rounded.Videocam else Icons.Rounded.Photo,
-                contentDescription = null,
-                tint = Color.White.copy(alpha = 0.45f),
-                modifier = Modifier.size(26.dp),
-            )
-        }
-    }
-}
-
-@Composable
-private fun CameraSdThumbImage(
-    item: CameraSdMediaItem,
-    onLoadThumbnail: suspend (CameraSdMediaItem) -> Bitmap?,
-    modifier: Modifier = Modifier,
-) {
     var bmp by remember(item.uri) { mutableStateOf<Bitmap?>(null) }
     LaunchedEffect(item.uri) {
         bmp = onLoadThumbnail(item)

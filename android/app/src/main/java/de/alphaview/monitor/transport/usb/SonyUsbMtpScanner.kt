@@ -8,11 +8,15 @@ import android.content.IntentFilter
 import android.hardware.usb.UsbConstants
 import android.hardware.usb.UsbDevice
 import android.hardware.usb.UsbDeviceConnection
+import android.hardware.usb.UsbEndpoint
+import android.hardware.usb.UsbInterface
 import android.hardware.usb.UsbManager
 import android.mtp.MtpConstants
 import android.mtp.MtpDevice
 import android.mtp.MtpObjectInfo
 import android.os.Build
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import androidx.core.content.ContextCompat
 import de.alphaview.monitor.model.CameraSdMediaItem
 import de.alphaview.monitor.model.CameraSdScanResult
@@ -129,49 +133,82 @@ class SonyUsbMtpScanner(context: Context) {
             }
         }
 
+        val pidHex = String.format(Locale.US, "0x%04X", device.productId)
         mtpMutex.withLock {
             var mtp = ensureMtpOpenedUnsafe(device)
-                ?: return@withLock CameraSdScanResult(
-                    items = emptyList(),
-                    supported = false,
-                    message = "USB-MTP-Verbindung zu $productLabel konnte nicht geöffnet werden (evtl. von Monitor+ oder LiveView belegt).",
-                )
-
-            var storageIds = runCatching { mtp.storageIds }.getOrNull()
-            if (storageIds == null || storageIds.isEmpty()) {
-                // Einmal sauber neu öffnen, falls ein älterer MTP-Handle veraltet war
-                closeSessionUnsafe()
-                mtp = ensureMtpOpenedUnsafe(device) ?: return@withLock CameraSdScanResult(
-                    items = emptyList(),
-                    supported = false,
-                    message = "USB-MTP-Verbindung zu $productLabel konnte nicht geöffnet werden.",
-                )
-                storageIds = runCatching { mtp.storageIds }.getOrNull()
+            if (mtp == null) {
+                // Falls eine alte PTP-Sitzung oder ein Endpoint-STALL hing, sauber bereinigen & neu öffnen
+                recoverStalePtpSessionUnsafe(device)
+                delay(280L)
+                mtp = ensureMtpOpenedUnsafe(device)
             }
-            if (storageIds == null || storageIds.isEmpty()) {
-                closeSessionUnsafe()
+            if (mtp == null) {
                 onLog(
                     LogTag.USB,
-                    "USB-MTP: Keine SD-Speicher-IDs gemeldet (Kamera steht vermutlich auf „PC-Fernbedienung“ statt „MTP“).",
-                    false,
+                    "USB-MTP: MtpDevice.open() für $productLabel ($pidHex) fehlgeschlagen.",
+                    true,
                 )
                 return@withLock CameraSdScanResult(
                     items = emptyList(),
                     supported = false,
-                    message = "Die ILCE-6600 steckt per USB im Live-Modus („PC-Fernbedienung“). Für Zugriff auf die gesamte SD-Karte bitte an der Kamera USB-Verbindung → „MTP“ wählen.",
+                    message = "USB-MTP-Verbindung zu $productLabel ($pidHex) konnte nicht geöffnet werden (evtl. kurz Kabel ab- & anstecken).",
+                )
+            }
+
+            // Sony ILCE-6600 benötigt im MTP-Modus oft 1–3 Sekunden („USB wird verbunden…“),
+            // bis die SD-Karte vollständig eingehängt ist und GetStorageIDs befüllt wird!
+            var storageIds: IntArray? = null
+            for (attempt in 1..6) {
+                val ids = runCatching { mtp?.storageIds }.getOrNull()
+                if (ids != null && ids.isNotEmpty()) {
+                    storageIds = ids
+                    break
+                }
+                if (attempt == 3) {
+                    // Nach ~1,2 s einmal komplett schließen, verwaiste PTP-Sitzung/STALL bereinigen & frisch öffnen
+                    closeSessionUnsafe()
+                    recoverStalePtpSessionUnsafe(device)
+                    delay(300L)
+                    mtp = ensureMtpOpenedUnsafe(device)
+                    if (mtp == null) break
+                } else {
+                    delay(550L)
+                }
+            }
+
+            val activeMtp = mtp
+            val activeStorageIds = storageIds
+            if (activeMtp == null || activeStorageIds == null || activeStorageIds.isEmpty()) {
+                val devModel = runCatching { activeMtp?.deviceInfo?.model }.getOrNull()?.takeIf { it.isNotBlank() } ?: "?"
+                val opsCount = runCatching { activeMtp?.deviceInfo?.operationsSupported?.size }.getOrNull() ?: 0
+                closeSessionUnsafe()
+                val looksLikeMtpPid = device.productId == 0x0D0F
+                onLog(
+                    LogTag.USB,
+                    "USB-MTP: Keine SD-Speicher-IDs gemeldet ($productLabel $pidHex, model=$devModel, ops=$opsCount).",
+                    true,
+                )
+                return@withLock CameraSdScanResult(
+                    items = emptyList(),
+                    supported = false,
+                    message = if (looksLikeMtpPid) {
+                        "Die ILCE-6600 ist zwar im MTP-Modus ($pidHex), hat die SD-Karte aber noch nicht freigegeben. Bitte warten bis die Kamera „USB-Modus MTP“ anzeigt, ggf. Kabel kurz neu einstecken und „SD auslesen“ tippen."
+                    } else {
+                        "Die ILCE-6600 ($pidHex) steckt noch im Live-Modus („PC-Fernbedienung“). Für Zugriff auf die gesamte SD-Karte bitte an der Kamera USB-Verbindung → „MTP“ wählen."
+                    },
                 )
             }
 
             val dateFmt = SimpleDateFormat("dd.MM.yyyy HH:mm", Locale.GERMANY)
             val collected = ArrayList<ScoredItem>(128)
 
-            for (storageId in storageIds) {
-                val handles = collectMediaHandlesUnsafe(mtp, storageId)
+            for (storageId in activeStorageIds) {
+                val handles = collectMediaHandlesUnsafe(activeMtp, storageId)
                 // Rückwärts iterieren, da neue Aufnahmen bei Sony fast immer die höchsten Handles haben
                 val reversed = handles.asReversed()
                 for (handle in reversed) {
                     if (collected.size >= MAX_SCAN_ITEMS) break
-                    val info = runCatching { mtp.getObjectInfo(handle) }.getOrNull() ?: continue
+                    val info = runCatching { activeMtp.getObjectInfo(handle) }.getOrNull() ?: continue
                     val item = mapMtpObjectInfo(handle, info, dateFmt) ?: continue
                     val ts = normalizeMtpTimestampMs(info.dateModified.takeIf { it > 0L } ?: info.dateCreated)
                     collected += ScoredItem(ts, handle, item)
@@ -307,18 +344,92 @@ class SonyUsbMtpScanner(context: Context) {
         return mtp
     }
 
+    /**
+     * Bereinigt hängende Bulk-Endpunkte (STALL) und schließt eine ggf. noch offene PTP-Sitzung (0x1003),
+     * damit Androids MtpDevice anschließend sauber eine frische MTP-Sitzung öffnen kann.
+     */
+    private fun recoverStalePtpSessionUnsafe(device: UsbDevice) {
+        val conn = runCatching { usbManager.openDevice(device) }.getOrNull() ?: return
+        var claimedIntf: UsbInterface? = null
+        try {
+            var bulkIn: UsbEndpoint? = null
+            var bulkOut: UsbEndpoint? = null
+            for (i in 0 until device.interfaceCount) {
+                val intf = device.getInterface(i)
+                if (intf.interfaceClass == UsbConstants.USB_CLASS_STILL_IMAGE) {
+                    for (e in 0 until intf.endpointCount) {
+                        val ep = intf.getEndpoint(e)
+                        if (ep.type == UsbConstants.USB_ENDPOINT_XFER_BULK) {
+                            if (ep.direction == UsbConstants.USB_DIR_IN && bulkIn == null) bulkIn = ep
+                            if (ep.direction == UsbConstants.USB_DIR_OUT && bulkOut == null) bulkOut = ep
+                        }
+                    }
+                    if (bulkIn != null && bulkOut != null) {
+                        claimedIntf = intf
+                        break
+                    }
+                }
+            }
+            val intf = claimedIntf ?: return
+            if (!conn.claimInterface(intf, true)) {
+                claimedIntf = null
+                return
+            }
+            // CLEAR_FEATURE(ENDPOINT_HALT) für beide Bulk-Endpunkte
+            bulkIn?.let { runCatching { conn.controlTransfer(0x02, 0x01, 0, it.address, null, 0, 350) } }
+            bulkOut?.let { runCatching { conn.controlTransfer(0x02, 0x01, 0, it.address, null, 0, 350) } }
+            // Still Image Class Reset
+            runCatching { conn.controlTransfer(0x21, 0x66, 0, intf.id, null, 0, 400) }
+            // Einmalig PTP CloseSession (0x1003) senden, falls eine Vor-Sitzung offen war
+            val closePkt = ByteBuffer.allocate(12).order(ByteOrder.LITTLE_ENDIAN).apply {
+                putInt(12)
+                putShort(0x0001) // Command
+                putShort(0x1003) // CloseSession
+                putInt(1)
+            }.array()
+            bulkOut?.let { runCatching { conn.bulkTransfer(it, closePkt, closePkt.size, 400) } }
+            val drain = ByteArray(512)
+            bulkIn?.let { epIn ->
+                repeat(2) {
+                    val n = runCatching { conn.bulkTransfer(epIn, drain, drain.size, 120) }.getOrDefault(-1)
+                    if (n <= 0) return@repeat
+                }
+            }
+        } finally {
+            claimedIntf?.let { runCatching { conn.releaseInterface(it) } }
+            runCatching { conn.close() }
+        }
+    }
+
     private fun collectMediaHandlesUnsafe(mtp: MtpDevice, storageId: Int): List<Int> {
-        // Schnellpfad: Alle Objekte des Speichers flach abrufen (parent = 0)
+        // 1. Schnellpfad: Flache Abfrage (parent = 0) – prüfen, ob wirklich Mediendateien (nicht nur Ordner!) enthalten sind
         val flat = runCatching { mtp.getObjectHandles(storageId, 0, 0) }.getOrNull()
         if (flat != null && flat.isNotEmpty()) {
-            return flat.toList()
+            val sampleStep = (flat.size / 16).coerceAtLeast(1)
+            var hasNonFolder = false
+            var idx = 0
+            while (idx < flat.size) {
+                val info = runCatching { mtp.getObjectInfo(flat[idx]) }.getOrNull()
+                if (info != null && info.format != MtpConstants.FORMAT_ASSOCIATION) {
+                    hasNonFolder = true
+                    break
+                }
+                idx += sampleStep
+            }
+            if (hasNonFolder) {
+                return flat.toList()
+            }
         }
-        // Fallback: Rekursiv ab Root (0xFFFFFFFF) durch DCIM / MP_ROOT / PRIVATE laufen
-        val result = ArrayList<Int>(128)
+
+        // 2. Zuverlässiger BFS-Ordner-Walk ab Root (-1 = 0xFFFFFFFF) durch DCIM / 100MSDCF / PRIVATE / M4ROOT / CLIP / MP_ROOT
+        val result = ArrayList<Int>(160)
         val queue = ArrayDeque<Int>()
         queue.add(-1) // 0xFFFFFFFF = Root
+        if (flat != null) {
+            for (h in flat) queue.addLast(h)
+        }
         val visited = HashSet<Int>()
-        while (queue.isNotEmpty() && result.size < MAX_SCAN_ITEMS * 2) {
+        while (queue.isNotEmpty() && result.size < MAX_SCAN_ITEMS * 3) {
             val parent = queue.removeFirst()
             if (!visited.add(parent)) continue
             val children = runCatching { mtp.getObjectHandles(storageId, 0, parent) }.getOrNull() ?: continue

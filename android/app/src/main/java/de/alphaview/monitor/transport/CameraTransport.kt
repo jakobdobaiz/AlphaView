@@ -150,6 +150,9 @@ class TransportManager(
                     if (usbTransport.connect(cameraIp, onLog)) {
                         return usbTransport
                     }
+                    if (usbTransport.state.value.statusText.contains("USB-MTP", ignoreCase = true)) {
+                        return usbTransport
+                    }
                     onLog(LogTag.SYS, "USB-Verbindung nicht erfolgreich – prüfe Sony WLAN als Ausweichmedium…", false)
                 }
 

@@ -86,10 +86,15 @@ class SonyUsbTransport(
         private const val CONTAINER_RESPONSE: Short = 0x0003
 
         // Standard PTP Operationen
+        private const val OP_GET_DEVICE_INFO = 0x1001
         private const val OP_OPEN_SESSION = 0x1002
         private const val OP_CLOSE_SESSION = 0x1003
         private const val OP_GET_OBJECT_INFO = 0x1008
         private const val OP_GET_OBJECT = 0x1009
+        private const val OP_SET_DEVICE_PROP_VALUE = 0x1016
+
+        // Bekannte Sony ILCE-6600 USB Product IDs
+        private const val PID_ILCE6600_MTP = 0x0D0F
 
         // Sony SDIO PC-Remote Operationen
         private const val OP_SDIO_CONNECT = 0x9201
@@ -222,11 +227,16 @@ class SonyUsbTransport(
     @Volatile
     private var skipGetObjectInfoForLv: Boolean = false
     @Volatile
-    private var preferControlDeviceForExposure: Boolean = false
+    private var negotiatedSdiVersion: Int = 200
+    @Volatile
+    private var sessionOpened: Boolean = false
 
     private val propDataTypes = ConcurrentHashMap<Int, Int>()
     private val propRawEnums = ConcurrentHashMap<Int, List<Long>>()
     private val propCurrentRaw = ConcurrentHashMap<Int, Long>()
+    private val propMetaSummary = ConcurrentHashMap<Int, String>()
+    private val propWorkingStrategy = ConcurrentHashMap<Int, String>()
+    private val propInvertStepSign = ConcurrentHashMap<Int, Boolean>()
     private val paramLockUntilMs = ConcurrentHashMap<String, Long>()
     private val pendingParamJobs = ConcurrentHashMap<String, Job>()
 
@@ -359,21 +369,28 @@ class SonyUsbTransport(
         propsUseZeroParams = true
         propsSummaryLogged = false
         skipGetObjectInfoForLv = false
-        preferControlDeviceForExposure = false
+        negotiatedSdiVersion = 200
+        sessionOpened = false
         propDataTypes.clear()
         propRawEnums.clear()
         propCurrentRaw.clear()
+        propMetaSummary.clear()
+        propWorkingStrategy.clear()
+        propInvertStepSign.clear()
         paramLockUntilMs.clear()
         pendingParamJobs.values.forEach { it.cancel() }
         pendingParamJobs.clear()
 
         val handshakeResult = performSonyPtpHandshake(productLabel, onLog)
         if (handshakeResult != 1) {
-            releaseUsbResources(closeSession = false)
+            // Wenn bereits eine PTP-Sitzung geöffnet wurde (Fehler bei SDIOConnect), sauber schließen & STALL räumen!
+            // Bei früh erkanntem USB-MTP (handshakeResult == 2, sessionOpened == false) bleibt das Gerät unberührt!
+            releaseUsbResources(closeSession = sessionOpened)
+            sessionOpened = false
             _state.value = _state.value.copy(connected = false, fps = 0, latencyMs = null)
             if (handshakeResult == 2) {
                 // Kurze Pause, damit Android das USB-Interface vollständig freigibt, bevor MtpDevice.open() übernimmt
-                delay(180L)
+                delay(240L)
                 _mtpGalleryDetected.tryEmit(productLabel)
             }
             return@withContext false
@@ -557,13 +574,63 @@ class SonyUsbTransport(
         return bestFallback
     }
 
+    private fun parseDeviceInfoOperations(data: ByteArray?): Set<Int> {
+        if (data == null || data.size < 16) return emptySet()
+        return runCatching {
+            val buf = ByteBuffer.wrap(data).order(ByteOrder.LITTLE_ENDIAN)
+            // StandardVersion(2) + VendorExtID(4) + VendorExtVersion(2)
+            buf.position(8)
+            if (buf.remaining() < 1) return@runCatching emptySet()
+            val descChars = buf.get().toInt() and 0xFF
+            val descBytes = descChars * 2
+            if (buf.remaining() < descBytes + 6) return@runCatching emptySet()
+            buf.position(buf.position() + descBytes)
+            // FunctionalMode(2)
+            buf.short
+            // OperationsSupported: uint32 count + count * uint16
+            val opCount = buf.int
+            if (opCount <= 0 || opCount > 512 || buf.remaining() < opCount * 2) {
+                return@runCatching emptySet()
+            }
+            val ops = HashSet<Int>(opCount)
+            repeat(opCount) {
+                ops.add(buf.short.toInt() and 0xFFFF)
+            }
+            ops
+        }.getOrDefault(emptySet())
+    }
+
     /**
-     * @return 1 = Sony PC-Remote Handshake erfolgreich, 2 = USB-MTP Galerie-Modus erkannt (0x2005), 0 = Fehler
+     * @return 1 = Sony PC-Remote Handshake erfolgreich, 2 = USB-MTP Galerie-Modus erkannt, 0 = Fehler
      */
     private suspend fun performSonyPtpHandshake(
         productLabel: String,
         onLog: (LogTag, String, Boolean) -> Unit,
     ): Int {
+        // 0. VOR OpenSession & VOR 0x9201: Standard PTP GetDeviceInfo (0x1001) abfragen!
+        //    Damit erkennen wir USB-MTP (z. B. ILCE-6600 PID=0x0D0F) völlig gefahrlos, OHNE eine
+        //    Sitzung zu öffnen oder den Bulk-Endpunkt mit einem nicht unterstützten 0x9201 zu blockieren!
+        val pid = activeDevice?.productId ?: 0
+        val devInfoRes = executePtpLocked(OP_GET_DEVICE_INFO, IntArray(0), expectDataIn = true, timeoutMs = 1500)
+        val supportedOps = if (devInfoRes?.responseCode == RESP_OK) {
+            parseDeviceInfoOperations(devInfoRes.data)
+        } else {
+            emptySet()
+        }
+        val detectedMtpByOps = supportedOps.isNotEmpty() && !supportedOps.contains(OP_SDIO_CONNECT)
+        val detectedMtpByPid = supportedOps.isEmpty() && pid == PID_ILCE6600_MTP
+        if (detectedMtpByOps || detectedMtpByPid) {
+            onLog(
+                LogTag.USB,
+                "USB-MTP Galerie-Modus erkannt ($productLabel · ${formatHex(pid)}, ${supportedOps.size} Ops ohne PC-Remote) – öffne Kamera-SD…",
+                false,
+            )
+            _state.value = _state.value.copy(
+                statusText = "USB-MTP (SD-Galerie bereit)",
+            )
+            return 2
+        }
+
         // 1. OpenSession (0x1002) – inkl. USB-STALL/Class-Reset & SessionAlreadyOpen-Recovery (0x201E)
         var openRes = executePtpLocked(OP_OPEN_SESSION, intArrayOf(1), timeoutMs = 2500)
         if (openRes == null) {
@@ -594,16 +661,22 @@ class SonyUsbTransport(
             )
             return 0
         }
+        sessionOpened = true
 
         // 2. Sony SDIOConnect Phase 1 (0x9201, [1, 0, 0])
         val c1 = executePtpWithBusyRetry(OP_SDIO_CONNECT, intArrayOf(1, 0, 0))
         if (c1 == null || c1.responseCode != RESP_OK) {
-            if (c1?.responseCode == RESP_OPERATION_NOT_SUPPORTED) {
-                // PTP-Sitzung sauber schließen, damit Androids MtpDevice sofort übernehmen kann
-                executePtpLocked(OP_CLOSE_SESSION, IntArray(0), timeoutMs = 1000)
+            if (c1?.responseCode == RESP_OPERATION_NOT_SUPPORTED || pid == PID_ILCE6600_MTP) {
+                // Endpunkt bereinigen + PTP-Sitzung sauber schließen, damit MtpDevice sofort übernehmen kann
+                ptpMutex.withLock {
+                    clearEndpointHaltsUnsafe()
+                    drainBulkInQuietly()
+                    runCatching { executePtpUnsafe(OP_CLOSE_SESSION, IntArray(0), timeoutMs = 1000) }
+                }
+                sessionOpened = false
                 onLog(
                     LogTag.USB,
-                    "Kamera ist im USB-MTP-Galerie-Modus (0x2005) – komplette SD-Karte über USB-MTP abrufbar! (Für Live-Monitor: USB-Verbindung → „PC-Fernbedienung“.)",
+                    "Kamera ist im USB-MTP-Galerie-Modus (${formatHex(pid)}) – komplette SD-Karte über USB-MTP abrufbar!",
                     false,
                 )
                 _state.value = _state.value.copy(
@@ -623,10 +696,21 @@ class SonyUsbTransport(
             return 0
         }
 
-        // 4. Sony SDIOGetExtDeviceInfo (0x9202) – v2.00 (0x00C8) Standard für ILCE-6600, Fallback 0x012C
-        var extInfo = executePtpWithBusyRetry(OP_SDIO_GET_EXT_DEVICE_INFO, intArrayOf(0x00C8), expectDataIn = true)
-        if (extInfo == null || extInfo.responseCode != RESP_OK) {
-            extInfo = executePtpWithBusyRetry(OP_SDIO_GET_EXT_DEVICE_INFO, intArrayOf(0x012C), expectDataIn = true)
+        // 4. Sony SDIOGetExtDeviceInfo (0x9202) – SDI v3.00 (0x012C) ZUERST (nativ für ILCE-6600 & volle Belichtungssteuerung!),
+        //    Fallback auf v3.00 (0x012C, 1) und schließlich Legacy v2.00 (0x00C8).
+        var extInfo = executePtpWithBusyRetry(OP_SDIO_GET_EXT_DEVICE_INFO, intArrayOf(0x012C), expectDataIn = true)
+        if (extInfo != null && extInfo.responseCode == RESP_OK) {
+            negotiatedSdiVersion = 300
+        } else {
+            extInfo = executePtpWithBusyRetry(OP_SDIO_GET_EXT_DEVICE_INFO, intArrayOf(0x012C, 0x0001), expectDataIn = true)
+            if (extInfo != null && extInfo.responseCode == RESP_OK) {
+                negotiatedSdiVersion = 301
+            } else {
+                extInfo = executePtpWithBusyRetry(OP_SDIO_GET_EXT_DEVICE_INFO, intArrayOf(0x00C8), expectDataIn = true)
+                if (extInfo != null && extInfo.responseCode == RESP_OK) {
+                    negotiatedSdiVersion = 200
+                }
+            }
         }
         if (extInfo == null || extInfo.responseCode != RESP_OK) {
             onLog(LogTag.USB, "Sony SDIOGetExtDeviceInfo fehlgeschlagen (${formatHex(extInfo?.responseCode)}).", true)
@@ -664,7 +748,9 @@ class SonyUsbTransport(
     private suspend fun releaseUsbResources(closeSession: Boolean) {
         ptpMutex.withLock {
             if (closeSession && connection != null) {
-                runCatching { executePtpUnsafe(OP_CLOSE_SESSION, IntArray(0), timeoutMs = 600) }
+                clearEndpointHaltsUnsafe()
+                drainBulkInQuietly()
+                runCatching { executePtpUnsafe(OP_CLOSE_SESSION, IntArray(0), timeoutMs = 700) }
             }
             val intf = usbInterface
             val conn = connection
@@ -673,6 +759,7 @@ class SonyUsbTransport(
             bulkOut = null
             connection = null
             activeDevice = null
+            sessionOpened = false
             if (intf != null && conn != null) {
                 runCatching { conn.releaseInterface(intf) }
             }
@@ -944,6 +1031,7 @@ class SonyUsbTransport(
             var consecutiveIoErrors = 0
             var firstFrameLogged = false
             var lastLoggedLvDiag: String? = null
+            var lastLvDiagLoggedAtMs = 0L
 
             while (isActive && connection != null) {
                 // Kamera-Telemetrie & LiveViewStatus (0xD221) regelmäßig alle ~320 ms abfragen
@@ -963,10 +1051,10 @@ class SonyUsbTransport(
                 when (lvResult) {
                     is LiveViewFetchResult.Frame -> {
                         consecutiveIoErrors = 0
-                        lastLoggedLvDiag = null
                         lastFrameAtMs.set(System.currentTimeMillis())
                         if (!firstFrameLogged) {
                             firstFrameLogged = true
+                            lastLoggedLvDiag = null
                             logSink?.invoke(
                                 LogTag.USB,
                                 "USB-LiveView aktiv (erstes Bild ${lvResult.jpeg.size / 1024} KB · ${elapsed} ms).",
@@ -996,18 +1084,25 @@ class SonyUsbTransport(
                                 _state.value = _state.value.copy(latencyMs = elapsed)
                             }
                         }
-                        // Maximale USB-LiveView-Framerate ohne CPU zu blockieren (~28–35 fps auf ILCE-6600)
-                        delay(12L)
+                        // ~30 fps Takt der ILCE-6600 treffen -> vermeidet unnötige 0x200F-Polls & hält ptpMutex frei für Steuerung!
+                        delay(28L)
                     }
 
                     is LiveViewFetchResult.NotReady -> {
-                        // Gültige PTP-Antwort der Kamera (z. B. 0x2009 / 0x2019 / 0x200F / size=0 beim Hochfahren)
-                        // -> USB-Verbindung lebt! Niemals trennen, sondern ruhig weiterpollen!
+                        // Gültige PTP-Antwort der Kamera (z. B. 0x200F zwischen 30fps-Frames oder beim Hochfahren)
+                        // -> USB-Verbindung lebt! Flutet NICHT mehr das Protokoll bei kurzem Zwischen-Frame-Warten.
                         consecutiveIoErrors = 0
-                        val diagMsg = "USB-LiveView wartet (${lvResult.detail}, D221=$liveViewStatusValue)"
-                        if (lastLoggedLvDiag != diagMsg) {
-                            lastLoggedLvDiag = diagMsg
-                            logSink?.invoke(LogTag.USB, diagMsg, false)
+                        val now = System.currentTimeMillis()
+                        val stalledMs = now - lastFrameAtMs.get()
+                        val shouldLogNotReady = (!firstFrameLogged && now - lastLvDiagLoggedAtMs >= 4000L) ||
+                            (firstFrameLogged && stalledMs > 3500L && now - lastLvDiagLoggedAtMs >= 8000L)
+                        if (shouldLogNotReady) {
+                            val diagMsg = "USB-LiveView wartet (${lvResult.detail}, D221=$liveViewStatusValue)"
+                            if (lastLoggedLvDiag != diagMsg || now - lastLvDiagLoggedAtMs >= 12_000L) {
+                                lastLoggedLvDiag = diagMsg
+                                lastLvDiagLoggedAtMs = now
+                                logSink?.invoke(LogTag.USB, diagMsg, false)
+                            }
                         }
                         val dev = activeDevice
                         val stillPresent = dev != null && runCatching {
@@ -1018,7 +1113,7 @@ class SonyUsbTransport(
                             scope.launch { disconnect() }
                             break
                         }
-                        delay(if (liveViewStatusValue == 0) 140L else 80L)
+                        delay(if (liveViewStatusValue == 0) 140L else 36L)
                     }
 
                     is LiveViewFetchResult.IoError -> {
@@ -1265,10 +1360,19 @@ class SonyUsbTransport(
             when (formFlag) {
                 0x00 -> Unit
                 0x01 -> {
-                    // Range: min, max, step
-                    if (readPtpValue(buf, dataType) == null) break
-                    if (readPtpValue(buf, dataType) == null) break
-                    if (readPtpValue(buf, dataType) == null) break
+                    // Range: min, max, step -> Liste der gültigen Rohwerte aufbauen (z. B. für EV-Korrektur 0x5010)
+                    val minVal = readPtpValue(buf, dataType) ?: break
+                    val maxVal = readPtpValue(buf, dataType) ?: break
+                    val stepVal = readPtpValue(buf, dataType) ?: break
+                    if (stepVal > 0L && maxVal >= minVal) {
+                        var v = minVal
+                        var steps = 0
+                        while (v <= maxVal && steps < 128) {
+                            enumValues += v
+                            v += stepVal
+                            steps++
+                        }
+                    }
                 }
                 0x02 -> {
                     if (buf.remaining() < 2) break
@@ -1337,9 +1441,10 @@ class SonyUsbTransport(
             }
 
             parsedProps++
-            // Metadaten & Rohwerte der Kamera für byte-genaue Steuerung (0x9205 & 0x9207) merken
+            // Metadaten & Rohwerte der Kamera für byte-genaue Steuerung (0x9205, 0x9207, 0x1016) merken
             propDataTypes[propCode] = dataType
             propCurrentRaw[propCode] = currentVal
+            propMetaSummary[propCode] = "gs=$getSet,en=$isEnable,dt=${formatHex(dataType)},ff=$formFlag,n=${enumValues.size}"
             if (enumValues.isNotEmpty()) {
                 propRawEnums[propCode] = enumValues.toList()
             }
@@ -1422,9 +1527,12 @@ class SonyUsbTransport(
 
         if (!propsSummaryLogged) {
             propsSummaryLogged = true
+            val metaS = propMetaSummary[PROP_SHUTTER_SPEED] ?: "-"
+            val metaF = propMetaSummary[PROP_F_NUMBER] ?: "-"
+            val metaIso = propMetaSummary[PROP_ISO] ?: "-"
             logSink?.invoke(
                 LogTag.USB,
-                "Kamera-Daten synchronisiert ($parsedProps/$count Props, D221=$liveViewStatusValue · ${cur.cameraModeLabel} ${cur.shutterSpeed} F${cur.fNumber} ISO ${cur.iso}).",
+                "Kamera-Daten synchronisiert (SDI=$negotiatedSdiVersion · $parsedProps/$count Props, D221=$liveViewStatusValue · ${cur.cameraModeLabel} ${cur.shutterSpeed} F${cur.fNumber} ISO ${cur.iso} · S[$metaS] F[$metaF] ISO[$metaIso]).",
                 false,
             )
         }
@@ -1629,6 +1737,15 @@ class SonyUsbTransport(
         return sendSonyControlDeviceResult(ctrlCode, valueBytes)?.responseCode == RESP_OK
     }
 
+    private suspend fun setStandardPtpPropertyResult(propCode: Int, valueBytes: ByteArray): PtpResult? {
+        return executePtpLocked(
+            opCode = OP_SET_DEVICE_PROP_VALUE,
+            params = intArrayOf(propCode),
+            dataOut = valueBytes,
+            timeoutMs = 1500,
+        )
+    }
+
     private fun int16Bytes(v: Int): ByteArray =
         ByteBuffer.allocate(2).order(ByteOrder.LITTLE_ENDIAN).putShort(v.toShort()).array()
 
@@ -1638,11 +1755,34 @@ class SonyUsbTransport(
     private fun formatHex(code: Int?): String =
         if (code == null) "Timeout/IO" else String.format(Locale.US, "0x%04X", code and 0xFFFF)
 
+    private fun findValueIndex(
+        rawValue: Long?,
+        labelValue: String,
+        rawEnums: List<Long>,
+        uiCandidates: List<String>,
+        decodeFn: (Long) -> String,
+    ): Int {
+        if (rawEnums.isNotEmpty()) {
+            if (rawValue != null) {
+                val byRaw = rawEnums.indexOf(rawValue)
+                if (byRaw >= 0) return byRaw
+            }
+            val byDecoded = rawEnums.indexOfFirst { decodeFn(it).equals(labelValue, ignoreCase = true) }
+            if (byDecoded >= 0) return byDecoded
+        }
+        return uiCandidates.indexOfFirst { it.equals(labelValue, ignoreCase = true) }
+    }
+
     /**
-     * Universelle Sony ILCE-6600 USB-Belichtungssteuerung:
-     * 1. Nutzt exakt den Rohwert & Datentyp, den die Kamera selbst per 0x9209 gemeldet hat (kein Format-Mismatch).
-     * 2. Prüft nach 0x9205 (SetExtProp), ob die Kamera den Wert tatsächlich übernommen hat; falls 0x9205
-     *    abgelehnt oder ignoriert wird, schaltet es automatisch auf 0x9207 (SDIOControlDevice +/- Schritte) um!
+     * Universelle, selbst-verifizierende Sony ILCE-6600 USB-Belichtungssteuerung:
+     * - Jede Strategie wird nach dem Senden per 0x9209-Abfrage GEPRÜFT (`afterRaw != beforeRaw`),
+     *   damit ein still ignoriertes `0x2001 OK` niemals fälschlich als Erfolg gewertet wird!
+     * - Testet & lernt automatisch die funktionierende Strategie der angeschlossenen Kamera:
+     *   1) `9205_ABS` (SDIOSetExtDevicePropValue mit exakt gemeldetem Datentyp)
+     *   2) `9207_I16` (SDIOControlDevice mit signiertem INT16-Schritt, inkl. automatischer Vorzeichen-Korrektur)
+     *   3) `9207_I8`  (SDIOControlDevice mit signiertem INT8-Schritt, wie auf vielen BIONZ-X-Bodies)
+     *   4) `9207_ABS` (SDIOControlDevice mit Absolutwert)
+     *   5) `1016_STD` (Standard-PTP SetDevicePropValue für 0x50xx-Properties)
      */
     private fun scheduleUsbExposureChange(
         lockKey: String,
@@ -1655,7 +1795,7 @@ class SonyUsbTransport(
         uiCandidates: List<String>,
         decodeFn: (Long) -> String,
     ) {
-        lockUsbParam(lockKey, 1800L)
+        lockUsbParam(lockKey, 2200L)
         pendingParamJobs[lockKey]?.cancel()
         pendingParamJobs[lockKey] = scope.launch {
             delay(75L)
@@ -1664,97 +1804,174 @@ class SonyUsbTransport(
             val rawEnums = propRawEnums[propCode].orEmpty()
             val dataType = propDataTypes[propCode] ?: defaultDataType
             val beforeRaw = propCurrentRaw[propCode]
+            val beforeLabel = beforeRaw?.let(decodeFn)?.takeIf { it.isNotBlank() } ?: previousLabel
 
-            // Exakten Kamera-Rohwert aus 0x9209-Enum suchen (z. B. +333 für +0.3 EV oder exakte Shutter-Fraktion)
+            // Exakten Kamera-Rohwert aus 0x9209-Enum suchen
             val matchedRaw = rawEnums.firstOrNull { decodeFn(it).equals(targetValue, ignoreCase = true) }
             val rawTarget = matchedRaw ?: fallbackRaw
+            val absBytes = encodePtpValueBytes(rawTarget, dataType)
 
-            // Schritt-Delta für 0x9207 (SDIOControlDevice) berechnen
-            val deltaSteps = run {
-                if (rawEnums.isNotEmpty() && beforeRaw != null) {
-                    val curIdx = rawEnums.indexOf(beforeRaw)
-                    val tgtIdx = rawEnums.indexOfFirst { decodeFn(it).equals(targetValue, ignoreCase = true) }
-                    if (curIdx >= 0 && tgtIdx >= 0) return@run tgtIdx - curIdx
-                }
-                val curUi = uiCandidates.indexOfFirst { it.equals(previousLabel, ignoreCase = true) }
-                val tgtUi = uiCandidates.indexOfFirst { it.equals(targetValue, ignoreCase = true) }
-                if (curUi >= 0 && tgtUi >= 0) tgtUi - curUi else 0
+            // Bereits auf Zielwert?
+            if (beforeRaw != null && (beforeRaw == rawTarget || beforeLabel.equals(targetValue, ignoreCase = true))) {
+                lockUsbParam(lockKey, 600L)
+                return@launch
             }
 
-            var setResCode: Int? = null
-            var ctrlResCode: Int? = null
-            var succeeded = false
+            // Reales Schritt-Delta ausgehend vom ECHTEN Kamera-Wert (beforeRaw / beforeLabel) berechnen
+            val startIdx = findValueIndex(beforeRaw, beforeLabel, rawEnums, uiCandidates, decodeFn)
+            val targetIdx = findValueIndex(matchedRaw, targetValue, rawEnums, uiCandidates, decodeFn)
+            val rawDelta = if (startIdx >= 0 && targetIdx >= 0) targetIdx - startIdx else 0
+            val signMul = if (propInvertStepSign[propCode] == true) -1 else 1
+            val deltaSteps = rawDelta * signMul
 
-            if (!preferControlDeviceForExposure) {
-                val resA = setSonyExtPropertyResult(propCode, encodePtpValueBytes(rawTarget, dataType))
-                setResCode = resA?.responseCode
-                if (setResCode == RESP_OK) {
-                    delay(110L)
-                    pollCameraPropertiesInternal()
-                    val afterRaw = propCurrentRaw[propCode]
-                    // Prüfen, ob sich der Wert an der Kamera wirklich bewegt hat (oder bereits am Ziel ist)
-                    if (beforeRaw == null || afterRaw == null || afterRaw != beforeRaw || afterRaw == rawTarget || deltaSteps == 0) {
-                        succeeded = true
-                    } else {
-                        // 0x9205 gab OK zurück, bewegte den Wert aber nicht -> direkt 0x9207 testen!
-                        preferControlDeviceForExposure = true
-                    }
-                }
+            val diagTrace = mutableListOf<String>()
+            var winningMethod: String? = null
+            var latestRaw: Long? = beforeRaw
+
+            suspend fun refreshAfterWrite(waitMs: Long = 105L): Long? {
+                delay(waitMs)
+                pollCameraPropertiesInternal()
+                latestRaw = propCurrentRaw[propCode]
+                return latestRaw
             }
 
-            if (!succeeded && deltaSteps != 0) {
-                val clampedDelta = deltaSteps.coerceIn(-12, 12)
-                val resB = sendSonyControlDeviceResult(propCode, int16Bytes(clampedDelta))
-                ctrlResCode = resB?.responseCode
-                if (ctrlResCode == RESP_OK) {
-                    succeeded = true
-                    preferControlDeviceForExposure = true
-                } else if (abs(clampedDelta) > 1) {
-                    // Einzelne ±1-Klicks senden, falls die Kamera Multi-Step nicht akzeptiert
-                    val step = if (clampedDelta > 0) 1 else -1
-                    var anyStepOk = false
-                    repeat(abs(clampedDelta).coerceAtMost(8)) {
-                        val r = sendSonyControlDeviceResult(propCode, int16Bytes(step))
-                        ctrlResCode = r?.responseCode
-                        if (ctrlResCode == RESP_OK) {
-                            anyStepOk = true
-                        } else {
-                            return@repeat
+            fun didMove(after: Long?): Boolean {
+                if (beforeRaw == null || after == null) return false
+                return after != beforeRaw || after == rawTarget
+            }
+
+            suspend fun tryAbsoluteWrite(methodName: String, opBlock: suspend () -> PtpResult?): Boolean {
+                val res = opBlock()
+                val code = res?.responseCode
+                if (code != RESP_OK) {
+                    diagTrace += "$methodName=${formatHex(code)}"
+                    return false
+                }
+                val after = refreshAfterWrite()
+                if (didMove(after)) {
+                    diagTrace += "$methodName=OK->${after?.let(decodeFn) ?: formatHex(after?.toInt())}"
+                    winningMethod = methodName
+                    return true
+                }
+                diagTrace += "$methodName=OK(unverändert)"
+                return false
+            }
+
+            suspend fun tryControlStep(
+                methodName: String,
+                useInt8: Boolean,
+            ): Boolean {
+                val baseDelta = if (deltaSteps != 0) deltaSteps else 1
+                val desiredDir = if (baseDelta > 0) 1 else -1
+                val totalSteps = abs(baseDelta).coerceIn(1, 10)
+                fun packStep(v: Int): ByteArray = if (useInt8) byteArrayOf(v.toByte()) else int16Bytes(v)
+
+                // Erst EINEN Einzelschritt testen und prüfen, ob & in welche Richtung sich die Kamera bewegt!
+                var effectiveDir = desiredDir
+                val firstRes = sendSonyControlDeviceResult(propCode, packStep(effectiveDir))
+                val firstCode = firstRes?.responseCode
+                if (firstCode != RESP_OK) {
+                    diagTrace += "$methodName=${formatHex(firstCode)}"
+                    return false
+                }
+                var after = refreshAfterWrite(95L)
+                if (!didMove(after) && propInvertStepSign[propCode] == null) {
+                    // Falls der aktuelle Wert am Anschlag liegt (z. B. F1.4 Offenblende) und das Sony-Rad
+                    // umgekehrt zählt, einmalig Gegenrichtung testen!
+                    val revRes = sendSonyControlDeviceResult(propCode, packStep(-effectiveDir))
+                    if (revRes?.responseCode == RESP_OK) {
+                        val revAfter = refreshAfterWrite(95L)
+                        if (didMove(revAfter)) {
+                            propInvertStepSign[propCode] = true
+                            effectiveDir = -effectiveDir
+                            after = revAfter
                         }
-                        delay(45L)
-                    }
-                    if (anyStepOk) {
-                        succeeded = true
-                        preferControlDeviceForExposure = true
                     }
                 }
-                if (succeeded) {
-                    delay(110L)
-                    pollCameraPropertiesInternal()
+                if (!didMove(after)) {
+                    diagTrace += "$methodName=OK(unverändert)"
+                    return false
+                }
+
+                // Prüfen, ob sich der Kamera-Wert in die gewünschte Richtung bewegt hat; bei falscher Richtung Vorzeichen umkehren!
+                if (startIdx >= 0 && targetIdx >= 0 && after != null) {
+                    val afterLabel = decodeFn(after)
+                    val afterIdx = findValueIndex(after, afterLabel, rawEnums, uiCandidates, decodeFn)
+                    if (afterIdx >= 0) {
+                        val movedAway = abs(targetIdx - afterIdx) > abs(targetIdx - startIdx)
+                        if (movedAway) {
+                            propInvertStepSign[propCode] = !(propInvertStepSign[propCode] ?: false)
+                            effectiveDir = -effectiveDir
+                            // 2 Schritte zurück (1 zum Ausgangspunkt + 1 in die richtige Richtung)
+                            repeat(2) {
+                                sendSonyControlDeviceResult(propCode, packStep(effectiveDir))
+                                delay(45L)
+                            }
+                            after = refreshAfterWrite(90L)
+                        }
+                    }
+                }
+
+                // Restliche Schritte bis zum Zielwert ausführen
+                val remaining = (totalSteps - 1).coerceAtLeast(0)
+                if (remaining > 0 && after != rawTarget) {
+                    for (s in 0 until remaining) {
+                        val stepRes = sendSonyControlDeviceResult(propCode, packStep(effectiveDir))
+                        if (stepRes?.responseCode != RESP_OK) break
+                        delay(40L)
+                    }
+                    refreshAfterWrite(90L)
+                }
+
+                diagTrace += "$methodName=OK->${latestRaw?.let(decodeFn) ?: "?"}"
+                winningMethod = methodName
+                return true
+            }
+
+            // Reihenfolge: gelernte funktionierende Strategie zuerst, sonst komplette Verifikationskette!
+            val orderedStrategies = buildList {
+                propWorkingStrategy[propCode]?.let { add(it) }
+                val defaults = listOf("9205_ABS", "9207_I16", "9207_I8", "9207_ABS", "1016_STD")
+                defaults.forEach { if (!contains(it)) add(it) }
+            }
+
+            for (strategy in orderedStrategies) {
+                if (winningMethod != null) break
+                val ok = when (strategy) {
+                    "9205_ABS" -> tryAbsoluteWrite("9205_ABS") { setSonyExtPropertyResult(propCode, absBytes) }
+                    "9207_I16" -> tryControlStep("9207_I16", useInt8 = false)
+                    "9207_I8" -> tryControlStep("9207_I8", useInt8 = true)
+                    "9207_ABS" -> tryAbsoluteWrite("9207_ABS") { sendSonyControlDeviceResult(propCode, absBytes) }
+                    "1016_STD" -> if (propCode in 0x5000..0x50FF) {
+                        tryAbsoluteWrite("1016_STD") { setStandardPtpPropertyResult(propCode, absBytes) }
+                    } else {
+                        false
+                    }
+                    else -> false
+                }
+                if (ok) {
+                    propWorkingStrategy[propCode] = strategy
                 }
             }
 
-            // Falls wir im 0x9207-Modus waren und 0x9207 fehlschlug, noch einmal 0x9205 als Fallback probieren
-            if (!succeeded && preferControlDeviceForExposure && setResCode == null) {
-                val resA = setSonyExtPropertyResult(propCode, encodePtpValueBytes(rawTarget, dataType))
-                setResCode = resA?.responseCode
-                if (setResCode == RESP_OK) {
-                    succeeded = true
-                    delay(110L)
-                    pollCameraPropertiesInternal()
-                }
-            }
-
-            if (!succeeded) {
-                paramLockUntilMs.remove(lockKey)
+            if (winningMethod != null) {
+                val finalLabel = latestRaw?.let(decodeFn)?.takeIf { it.isNotBlank() } ?: targetValue
                 logSink?.invoke(
                     LogTag.USB,
-                    "USB $label ($targetValue) nicht übernommen (0x9205=${formatHex(setResCode)}, 0x9207=${formatHex(ctrlResCode)}, Δ=$deltaSteps).",
+                    "USB $label geändert: $beforeLabel → $finalLabel ($winningMethod).",
                     false,
                 )
-                pollCameraPropertiesInternal()
+                // Kurze Lock-Zeit, danach synchronisiert die Kamera-Rückmeldung exakt
+                lockUsbParam(lockKey, 500L)
             } else {
-                lockUsbParam(lockKey, 900L)
+                paramLockUntilMs.remove(lockKey)
+                val meta = propMetaSummary[propCode] ?: "-"
+                logSink?.invoke(
+                    LogTag.USB,
+                    "USB $label ($beforeLabel→$targetValue) nicht übernommen · SDI=$negotiatedSdiVersion [$meta] Δ=$rawDelta · ${diagTrace.joinToString(", ")}.",
+                    true,
+                )
+                pollCameraPropertiesInternal()
             }
         }
     }

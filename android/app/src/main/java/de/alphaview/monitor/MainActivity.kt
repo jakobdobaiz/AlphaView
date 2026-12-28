@@ -112,6 +112,7 @@ class MainActivity : ComponentActivity() {
 
     private val usbAttachTick = mutableIntStateOf(0)
     private val usbDetachTick = mutableIntStateOf(0)
+    private var lastUsbAttachAtMs: Long = 0L
     private var usbHotplugReceiver: BroadcastReceiver? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -276,9 +277,12 @@ class MainActivity : ComponentActivity() {
                 }
             }
 
-            // USB-Kabel im laufenden Betrieb angesteckt -> in AUTO/USB sofort wechseln!
+            // USB-Kabel im laufenden Betrieb angesteckt -> in AUTO/USB sofort wechseln (aber laufende USB-Verbindung nicht unterbrechen!)
             LaunchedEffect(externalUsbAttachTick) {
                 if (externalUsbAttachTick == 0) return@LaunchedEffect
+                if (activeTransport.kind == ActiveTransportKind.USB && cameraState.connected) {
+                    return@LaunchedEffect
+                }
                 if (latestTransportMode == TransportMode.AUTO || latestTransportMode == TransportMode.USB) {
                     showToast("Sony Kamera per USB erkannt – verbinde…", ToastKind.LOADING)
                     forceReconnectNext = true
@@ -861,11 +865,19 @@ class MainActivity : ComponentActivity() {
         super.onDestroy()
     }
 
+    private fun notifyUsbAttachedDebounced() {
+        val now = System.currentTimeMillis()
+        // Verhindert Doppel-Verbindung, wenn Android sowohl onNewIntent als auch BroadcastReceiver innerhalb < 2,5 s auslöst
+        if (now - lastUsbAttachAtMs < 2500L) return
+        lastUsbAttachAtMs = now
+        usbAttachTick.intValue++
+    }
+
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
         if (intent.action == UsbManager.ACTION_USB_DEVICE_ATTACHED) {
-            usbAttachTick.intValue++
+            notifyUsbAttachedDebounced()
         }
     }
 
@@ -881,8 +893,11 @@ class MainActivity : ComponentActivity() {
                 }
                 if (device != null && device.vendorId != SonyUsbTransport.SONY_VENDOR_ID) return
                 when (action) {
-                    UsbManager.ACTION_USB_DEVICE_ATTACHED -> usbAttachTick.intValue++
-                    UsbManager.ACTION_USB_DEVICE_DETACHED -> usbDetachTick.intValue++
+                    UsbManager.ACTION_USB_DEVICE_ATTACHED -> notifyUsbAttachedDebounced()
+                    UsbManager.ACTION_USB_DEVICE_DETACHED -> {
+                        lastUsbAttachAtMs = 0L
+                        usbDetachTick.intValue++
+                    }
                 }
             }
         }

@@ -32,6 +32,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.delay
@@ -97,9 +98,12 @@ class SonyUsbTransport(
 
         // PTP Response Codes
         private const val RESP_OK = 0x2001
+        private const val RESP_GENERAL_ERROR = 0x2002
         private const val RESP_OPERATION_NOT_SUPPORTED = 0x2005
         private const val RESP_INVALID_OBJECT_HANDLE = 0x2009
+        private const val RESP_ACCESS_DENIED = 0x200F
         private const val RESP_DEVICE_BUSY = 0x2019
+        private const val RESP_INVALID_PARAMETER = 0x201D
         private const val RESP_SESSION_ALREADY_OPEN = 0x201E
 
         // Sony / PTP Device Properties
@@ -139,6 +143,12 @@ class SonyUsbTransport(
         val params: IntArray = IntArray(0),
     )
 
+    private sealed class LiveViewFetchResult {
+        data class Frame(val jpeg: ByteArray) : LiveViewFetchResult()
+        data class NotReady(val detail: String) : LiveViewFetchResult()
+        data class IoError(val detail: String) : LiveViewFetchResult()
+    }
+
     private data class InterfaceSelection(
         val usbInterface: UsbInterface,
         val bulkIn: UsbEndpoint,
@@ -150,6 +160,7 @@ class SonyUsbTransport(
     private val appContext = context.applicationContext
     private val usbManager = appContext.getSystemService(Context.USB_SERVICE) as UsbManager
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val connectMutex = Mutex()
     private val ptpMutex = Mutex()
     private val txId = AtomicInteger(1)
     private val lastFrameAtMs = AtomicLong(0L)
@@ -198,6 +209,16 @@ class SonyUsbTransport(
     private val bulkReadBuf = ByteArray(BULK_CHUNK_SIZE)
     @Volatile
     private var lastObjectInMemory = 0
+    @Volatile
+    private var lastIoErrorReason: String = "unbekannt"
+    @Volatile
+    private var liveViewStatusValue: Int = -1
+    @Volatile
+    private var propsUseZeroParams: Boolean = true
+    @Volatile
+    private var propsSummaryLogged: Boolean = false
+    @Volatile
+    private var skipGetObjectInfoForLv: Boolean = false
 
     fun findSonyUsbDevice(): UsbDevice? {
         val devices = runCatching { usbManager.deviceList.values }.getOrNull() ?: return null
@@ -227,12 +248,13 @@ class SonyUsbTransport(
     override suspend fun connect(
         cameraIp: String,
         onLog: (LogTag, String, Boolean) -> Unit,
-    ): Boolean = withContext(Dispatchers.IO) {
-        logSink = onLog
-        disconnect()
-        onBeforeOpenUsb?.invoke()
+    ): Boolean = connectMutex.withLock {
+        withContext(Dispatchers.IO) {
+            logSink = onLog
+            disconnectInternal()
+            onBeforeOpenUsb?.invoke()
 
-        val device = findSonyUsbDevice()
+            val device = findSonyUsbDevice()
         if (device == null) {
             _state.value = _state.value.copy(
                 connected = false,
@@ -323,6 +345,10 @@ class SonyUsbTransport(
         bulkOut = selection.bulkOut
         txId.set(1)
         lastObjectInMemory = 0
+        liveViewStatusValue = -1
+        propsUseZeroParams = true
+        propsSummaryLogged = false
+        skipGetObjectInfoForLv = false
 
         val handshakeResult = performSonyPtpHandshake(productLabel, onLog)
         if (handshakeResult != 1) {
@@ -362,16 +388,24 @@ class SonyUsbTransport(
         pollCameraPropertiesInternal()
         startLiveViewAndPolling()
         true
+        }
     }
 
     override suspend fun disconnect() {
-        pollJob?.cancel()
+        connectMutex.withLock {
+            disconnectInternal()
+        }
+    }
+
+    private suspend fun disconnectInternal() {
+        val jobToCancel = pollJob
         pollJob = null
         recTimerJob?.cancel()
         recTimerJob = null
-        withContext(Dispatchers.IO) {
+        withContext(NonCancellable + Dispatchers.IO) {
             releaseUsbResources(closeSession = true)
         }
+        jobToCancel?.cancel()
         _state.value = _state.value.copy(
             connected = false,
             fps = 0,
@@ -510,15 +544,20 @@ class SonyUsbTransport(
         productLabel: String,
         onLog: (LogTag, String, Boolean) -> Unit,
     ): Int {
-        // 1. OpenSession (0x1002) – inkl. Recovery bei SessionAlreadyOpen (0x201E)
+        // 1. OpenSession (0x1002) – inkl. USB-STALL/Class-Reset & SessionAlreadyOpen-Recovery (0x201E)
         var openRes = executePtpLocked(OP_OPEN_SESSION, intArrayOf(1), timeoutMs = 2500)
         if (openRes == null) {
-            // Eventuell alte Restdaten im Bulk-IN Buffer leeren und einmal neu versuchen
-            drainBulkInQuietly()
+            // Endpunkt-Halt (STALL) + Still-Image Class Reset ausführen, Restdaten leeren und sauber neu öffnen
+            ptpMutex.withLock { resetPtpInterfaceUnsafe() }
+            delay(180L)
             openRes = executePtpLocked(OP_OPEN_SESSION, intArrayOf(1), timeoutMs = 2500)
         }
         if (openRes == null) {
-            onLog(LogTag.USB, "PTP OpenSession keine Antwort von $productLabel (Kabel/OTG-Modus prüfen).", true)
+            onLog(
+                LogTag.USB,
+                "PTP OpenSession keine Antwort von $productLabel ($lastIoErrorReason · Kabel/OTG-Modus prüfen).",
+                true,
+            )
             return 0
         }
         if (openRes.responseCode == RESP_SESSION_ALREADY_OPEN) {
@@ -623,6 +662,31 @@ class SonyUsbTransport(
         }
     }
 
+    private fun clearEndpointHaltsUnsafe() {
+        val conn = connection ?: return
+        val inEp = bulkIn
+        val outEp = bulkOut
+        // Standard USB CLEAR_FEATURE(ENDPOINT_HALT): bmRequestType=0x02, bRequest=0x01, wValue=0, wIndex=epAddr
+        if (inEp != null) {
+            runCatching { conn.controlTransfer(0x02, 0x01, 0, inEp.address, null, 0, 400) }
+        }
+        if (outEp != null) {
+            runCatching { conn.controlTransfer(0x02, 0x01, 0, outEp.address, null, 0, 400) }
+        }
+    }
+
+    private fun resetPtpInterfaceUnsafe() {
+        val conn = connection ?: return
+        val intf = usbInterface
+        clearEndpointHaltsUnsafe()
+        if (intf != null) {
+            // USB Still Image Class Device Reset: bmRequestType=0x21, bRequest=0x66, wValue=0, wIndex=interfaceId
+            runCatching { conn.controlTransfer(0x21, 0x66, 0, intf.id, null, 0, 500) }
+        }
+        clearEndpointHaltsUnsafe()
+        drainBulkInQuietly()
+    }
+
     private fun drainBulkInQuietly() {
         val inp = bulkIn ?: return
         val conn = connection ?: return
@@ -631,6 +695,30 @@ class SonyUsbTransport(
             val n = runCatching { conn.bulkTransfer(inp, tmp, tmp.size, 80) }.getOrDefault(-1)
             if (n <= 0) return
         }
+    }
+
+    private fun parseEmbeddedResponse(
+        buf: ByteArray,
+        offset: Int,
+        availableBytes: Int,
+        payloadBytes: ByteArray?,
+    ): PtpResult? {
+        if (availableBytes < 12 || offset < 0 || offset + 12 > buf.size) return null
+        val hdr = ByteBuffer.wrap(buf, offset, 12).order(ByteOrder.LITTLE_ENDIAN)
+        val respLen = hdr.int.toLong() and 0xFFFFFFFFL
+        val respType = hdr.short
+        val respCode = hdr.short.toInt() and 0xFFFF
+        if (respType != CONTAINER_RESPONSE || respLen < 12L || respLen > availableBytes.toLong()) {
+            return null
+        }
+        val paramCount = (((respLen.toInt() - 12) / 4).coerceAtLeast(0))
+            .coerceAtMost((availableBytes - 12) / 4)
+        val respParams = IntArray(paramCount)
+        if (paramCount > 0) {
+            val pb = ByteBuffer.wrap(buf, offset + 12, paramCount * 4).order(ByteOrder.LITTLE_ENDIAN)
+            for (i in 0 until paramCount) respParams[i] = pb.int
+        }
+        return PtpResult(responseCode = respCode, data = payloadBytes, params = respParams)
     }
 
     private suspend fun executePtpLocked(
@@ -652,9 +740,18 @@ class SonyUsbTransport(
         maxDataBytes: Int = MAX_LIVEVIEW_BYTES,
         timeoutMs: Int = 2000,
     ): PtpResult? {
-        val outEp = bulkOut ?: return null
-        val inEp = bulkIn ?: return null
-        val conn = connection ?: return null
+        val outEp = bulkOut ?: run {
+            lastIoErrorReason = "kein Bulk-OUT"
+            return null
+        }
+        val inEp = bulkIn ?: run {
+            lastIoErrorReason = "kein Bulk-IN"
+            return null
+        }
+        val conn = connection ?: run {
+            lastIoErrorReason = "Verbindung geschlossen"
+            return null
+        }
         val currentTx = txId.getAndIncrement()
 
         // Phase 1: Command Container (Host -> Kamera)
@@ -668,7 +765,10 @@ class SonyUsbTransport(
         }.array()
 
         val cmdSent = conn.bulkTransfer(outEp, cmdBuf, cmdLen, timeoutMs)
-        if (cmdSent != cmdLen) return null
+        if (cmdSent != cmdLen) {
+            lastIoErrorReason = "Bulk-OUT cmd(${formatHex(opCode)})=$cmdSent/$cmdLen"
+            return null
+        }
 
         // Phase 2 (optional): Data-Out Container (Host -> Kamera)
         if (dataOut != null) {
@@ -681,7 +781,10 @@ class SonyUsbTransport(
                 put(dataOut)
             }.array()
             val dataSent = conn.bulkTransfer(outEp, dataBuf, dataLen, timeoutMs)
-            if (dataSent != dataLen) return null
+            if (dataSent != dataLen) {
+                lastIoErrorReason = "Bulk-OUT data(${formatHex(opCode)})=$dataSent/$dataLen"
+                return null
+            }
         }
 
         // Phase 2/3 (Kamera -> Host): Data-In Container (optional) + Response Container (zwingend!)
@@ -692,12 +795,18 @@ class SonyUsbTransport(
         while (packetsRead < 6) {
             packetsRead++
             val firstRead = conn.bulkTransfer(inEp, bulkReadBuf, bulkReadBuf.size, timeoutMs)
-            if (firstRead < 0) return null
+            if (firstRead < 0) {
+                lastIoErrorReason = "Bulk-IN hdr(${formatHex(opCode)})=$firstRead"
+                return null
+            }
             if (firstRead == 0) {
                 // Zero-Length Packet (ZLP) überspringen und nächsten Container lesen
                 continue
             }
-            if (firstRead < 12) return null
+            if (firstRead < 12) {
+                lastIoErrorReason = "Bulk-IN short(${formatHex(opCode)})=$firstRead B"
+                return null
+            }
 
             val header = ByteBuffer.wrap(bulkReadBuf, 0, 12).order(ByteOrder.LITTLE_ENDIAN)
             val totalLen = header.int.toLong() and 0xFFFFFFFFL
@@ -728,12 +837,31 @@ class SonyUsbTransport(
 
                     var totalReceived = firstRead.toLong()
                     var lastChunkSize = firstRead
+                    var inlineResponse: PtpResult? = null
+
+                    if (!unknownLen && firstRead.toLong() >= totalLen + 12L && totalLen <= bulkReadBuf.size.toLong()) {
+                        // Manche Sony-Kameras hängen bei 512*N-Containern den 12-Byte Response direkt ohne ZLP an!
+                        val dataBytes = if (expectDataIn || baos.size() > 0) baos.toByteArray() else null
+                        inlineResponse = parseEmbeddedResponse(
+                            buf = bulkReadBuf,
+                            offset = totalLen.toInt(),
+                            availableBytes = firstRead - totalLen.toInt(),
+                            payloadBytes = dataBytes,
+                        )
+                    }
+
+                    if (inlineResponse != null) {
+                        return inlineResponse
+                    }
 
                     if (unknownLen) {
                         // Bei unbekannter Länge lesen, bis ein Short-Packet (< maxPacketSize) oder ZLP eintrifft
                         while (lastChunkSize > 0 && lastChunkSize % maxPacket == 0 && baos.size() < maxDataBytes) {
                             val n = conn.bulkTransfer(inEp, bulkReadBuf, bulkReadBuf.size, timeoutMs)
-                            if (n < 0) return null
+                            if (n < 0) {
+                                lastIoErrorReason = "Bulk-IN dataU(${formatHex(opCode)})=$n"
+                                return null
+                            }
                             lastChunkSize = n
                             if (n > 0) {
                                 val room = (maxDataBytes - baos.size()).coerceAtLeast(0)
@@ -746,12 +874,27 @@ class SonyUsbTransport(
                             val aligned = (((remaining + maxPacket - 1) / maxPacket) * maxPacket)
                                 .coerceIn(maxPacket, bulkReadBuf.size)
                             val n = conn.bulkTransfer(inEp, bulkReadBuf, aligned, timeoutMs)
-                            if (n < 0) return null
+                            if (n < 0) {
+                                lastIoErrorReason = "Bulk-IN data(${formatHex(opCode)})=$n @ $totalReceived/$totalLen"
+                                return null
+                            }
                             if (n == 0) break
-                            totalReceived += n.toLong()
+                            val bytesNeededForData = (totalLen - totalReceived).coerceAtMost(n.toLong()).toInt()
                             val room = (expectedPayload - baos.size()).coerceAtLeast(0)
-                            if (room > 0) {
-                                baos.write(bulkReadBuf, 0, n.coerceAtMost(room))
+                            if (room > 0 && bytesNeededForData > 0) {
+                                baos.write(bulkReadBuf, 0, bytesNeededForData.coerceAtMost(room))
+                            }
+                            totalReceived += n.toLong()
+                            val overflow = n - bytesNeededForData
+                            if (overflow >= 12) {
+                                val dataBytes = if (expectDataIn || baos.size() > 0) baos.toByteArray() else null
+                                inlineResponse = parseEmbeddedResponse(
+                                    buf = bulkReadBuf,
+                                    offset = bytesNeededForData,
+                                    availableBytes = overflow,
+                                    payloadBytes = dataBytes,
+                                )
+                                if (inlineResponse != null) return inlineResponse
                             }
                         }
                     }
@@ -762,11 +905,12 @@ class SonyUsbTransport(
                 }
 
                 else -> {
-                    // Unerwarteter Container-Typ -> abbrechen, damit kein Deadlock entsteht
+                    lastIoErrorReason = "Unerwarteter PTP-Container ${formatHex(type.toInt())} bei ${formatHex(opCode)}"
                     return null
                 }
             }
         }
+        lastIoErrorReason = "Kein PTP-Response bei ${formatHex(opCode)}"
         return null
     }
 
@@ -778,82 +922,153 @@ class SonyUsbTransport(
             var windowStartMs = System.currentTimeMillis()
             var lastPropPollMs = 0L
             var consecutiveIoErrors = 0
+            var firstFrameLogged = false
+            var lastLoggedLvDiag: String? = null
 
             while (isActive && connection != null) {
+                // Kamera-Telemetrie & LiveViewStatus (0xD221) regelmäßig alle ~320 ms abfragen
+                val nowBeforeLv = System.currentTimeMillis()
+                if (nowBeforeLv - lastPropPollMs >= 320L) {
+                    lastPropPollMs = nowBeforeLv
+                    val propsOk = pollCameraPropertiesInternal()
+                    if (propsOk) {
+                        consecutiveIoErrors = 0
+                    }
+                }
+
                 val t0 = System.currentTimeMillis()
-                val jpeg = fetchLiveViewJpeg()
+                val lvResult = fetchLiveViewJpeg()
                 val elapsed = (System.currentTimeMillis() - t0).toInt().coerceAtLeast(1)
 
-                if (jpeg != null && jpeg.size > 256) {
-                    consecutiveIoErrors = 0
-                    lastFrameAtMs.set(System.currentTimeMillis())
-                    val bmp = runCatching { BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size) }.getOrNull()
-                    if (bmp != null) {
-                        _frames.tryEmit(LiveViewFrame(bmp, seq++, System.currentTimeMillis()))
-                        framesInWindow++
-                        val now = System.currentTimeMillis()
-                        if (now - windowStartMs >= 1000L) {
-                            val measuredFps = ((framesInWindow * 1000f) / (now - windowStartMs).coerceAtLeast(1L))
-                                .roundToInt()
-                                .coerceIn(1, 60)
-                            framesInWindow = 0
-                            windowStartMs = now
-                            _state.value = _state.value.copy(
-                                connected = true,
-                                fps = measuredFps,
-                                latencyMs = elapsed,
-                                statusText = "USB-OTG verbunden",
+                when (lvResult) {
+                    is LiveViewFetchResult.Frame -> {
+                        consecutiveIoErrors = 0
+                        lastLoggedLvDiag = null
+                        lastFrameAtMs.set(System.currentTimeMillis())
+                        if (!firstFrameLogged) {
+                            firstFrameLogged = true
+                            logSink?.invoke(
+                                LogTag.USB,
+                                "USB-LiveView aktiv (erstes Bild ${lvResult.jpeg.size / 1024} KB · ${elapsed} ms).",
+                                false,
                             )
-                        } else if (_state.value.latencyMs == null) {
-                            _state.value = _state.value.copy(latencyMs = elapsed)
                         }
+                        val bmp = runCatching {
+                            BitmapFactory.decodeByteArray(lvResult.jpeg, 0, lvResult.jpeg.size)
+                        }.getOrNull()
+                        if (bmp != null) {
+                            _frames.tryEmit(LiveViewFrame(bmp, seq++, System.currentTimeMillis()))
+                            framesInWindow++
+                            val now = System.currentTimeMillis()
+                            if (now - windowStartMs >= 1000L) {
+                                val measuredFps = ((framesInWindow * 1000f) / (now - windowStartMs).coerceAtLeast(1L))
+                                    .roundToInt()
+                                    .coerceIn(1, 60)
+                                framesInWindow = 0
+                                windowStartMs = now
+                                _state.value = _state.value.copy(
+                                    connected = true,
+                                    fps = measuredFps,
+                                    latencyMs = elapsed,
+                                    statusText = "USB-OTG verbunden",
+                                )
+                            } else if (_state.value.latencyMs == null) {
+                                _state.value = _state.value.copy(latencyMs = elapsed)
+                            }
+                        }
+                        // Maximale USB-LiveView-Framerate ohne CPU zu blockieren (~28–35 fps auf ILCE-6600)
+                        delay(12L)
                     }
-                } else {
-                    consecutiveIoErrors++
-                    // Prüfen, ob das USB-Gerät physisch noch da ist
-                    val dev = activeDevice
-                    val stillPresent = dev != null && runCatching {
-                        usbManager.deviceList.values.any { it.deviceId == dev.deviceId }
-                    }.getOrDefault(false)
-                    if (!stillPresent || consecutiveIoErrors >= 24) {
-                        logSink?.invoke(
-                            LogTag.USB,
-                            if (!stillPresent) "USB-Kabel wurde getrennt." else "USB-Verbindung zur Kamera unterbrochen.",
-                            true,
-                        )
-                        disconnect()
-                        break
+
+                    is LiveViewFetchResult.NotReady -> {
+                        // Gültige PTP-Antwort der Kamera (z. B. 0x2009 / 0x2019 / 0x200F / size=0 beim Hochfahren)
+                        // -> USB-Verbindung lebt! Niemals trennen, sondern ruhig weiterpollen!
+                        consecutiveIoErrors = 0
+                        val diagMsg = "USB-LiveView wartet (${lvResult.detail}, D221=$liveViewStatusValue)"
+                        if (lastLoggedLvDiag != diagMsg) {
+                            lastLoggedLvDiag = diagMsg
+                            logSink?.invoke(LogTag.USB, diagMsg, false)
+                        }
+                        val dev = activeDevice
+                        val stillPresent = dev != null && runCatching {
+                            usbManager.deviceList.values.any { it.deviceId == dev.deviceId }
+                        }.getOrDefault(false)
+                        if (!stillPresent) {
+                            logSink?.invoke(LogTag.USB, "USB-Kabel wurde getrennt.", true)
+                            scope.launch { disconnect() }
+                            break
+                        }
+                        delay(if (liveViewStatusValue == 0) 140L else 80L)
                     }
-                    delay(45L)
-                }
 
-                // Kamera-Telemetrie & neu aufgenommene Fotos alle ~320 ms abfragen
-                val now = System.currentTimeMillis()
-                if (now - lastPropPollMs >= 320L) {
-                    lastPropPollMs = now
-                    val propsOk = pollCameraPropertiesInternal()
-                    if (propsOk) consecutiveIoErrors = 0
+                    is LiveViewFetchResult.IoError -> {
+                        consecutiveIoErrors++
+                        if (lastLoggedLvDiag != lvResult.detail) {
+                            lastLoggedLvDiag = lvResult.detail
+                            logSink?.invoke(LogTag.USB, "USB-Transfer Störung: ${lvResult.detail}", false)
+                        }
+                        // Bei 3. und 8. I/O-Fehler aktiv Endpunkt-Halt (STALL) & Restdaten bereinigen
+                        if (consecutiveIoErrors == 3 || consecutiveIoErrors == 8) {
+                            ptpMutex.withLock {
+                                clearEndpointHaltsUnsafe()
+                                drainBulkInQuietly()
+                            }
+                        }
+                        val dev = activeDevice
+                        val stillPresent = dev != null && runCatching {
+                            usbManager.deviceList.values.any { it.deviceId == dev.deviceId }
+                        }.getOrDefault(false)
+                        if (!stillPresent || consecutiveIoErrors >= 20) {
+                            logSink?.invoke(
+                                LogTag.USB,
+                                if (!stillPresent) {
+                                    "USB-Kabel wurde getrennt."
+                                } else {
+                                    "USB-Verbindung zur Kamera unterbrochen (${lvResult.detail})."
+                                },
+                                true,
+                            )
+                            scope.launch { disconnect() }
+                            break
+                        }
+                        delay(65L)
+                    }
                 }
-
-                // Maximale USB-LiveView-Framerate ohne CPU zu blockieren (~28–35 fps auf ILCE-6600)
-                delay(12L)
             }
         }
     }
 
-    private suspend fun fetchLiveViewJpeg(): ByteArray? {
+    private suspend fun fetchLiveViewJpeg(): LiveViewFetchResult {
         return ptpMutex.withLock {
             // Sony ILCE-6600 aktualisiert den 0xFFFFC002 LiveView-Puffer sauber über GetObjectInfo -> GetObject
-            val infoRes = executePtpUnsafe(
-                opCode = OP_GET_OBJECT_INFO,
-                params = intArrayOf(OBJECT_HANDLE_LIVEVIEW),
-                expectDataIn = true,
-                maxDataBytes = 4096,
-                timeoutMs = 1000,
-            )
-            if (infoRes != null && infoRes.responseCode != RESP_OK) {
-                if (infoRes.responseCode == RESP_DEVICE_BUSY || infoRes.responseCode == RESP_INVALID_OBJECT_HANDLE) {
-                    return@withLock null
+            if (!skipGetObjectInfoForLv) {
+                val infoRes = executePtpUnsafe(
+                    opCode = OP_GET_OBJECT_INFO,
+                    params = intArrayOf(OBJECT_HANDLE_LIVEVIEW),
+                    expectDataIn = true,
+                    maxDataBytes = 4096,
+                    timeoutMs = 1200,
+                ) ?: return@withLock LiveViewFetchResult.IoError("GetObjectInfo: $lastIoErrorReason")
+
+                when (infoRes.responseCode) {
+                    RESP_OK -> {
+                        val infoBytes = infoRes.data
+                        if (infoBytes != null && infoBytes.size >= 12) {
+                            val objSize = ByteBuffer.wrap(infoBytes, 8, 4).order(ByteOrder.LITTLE_ENDIAN).int.toLong() and 0xFFFFFFFFL
+                            if (objSize == 0L) {
+                                return@withLock LiveViewFetchResult.NotReady("ObjectInfo size=0")
+                            }
+                        }
+                    }
+                    RESP_OPERATION_NOT_SUPPORTED -> {
+                        skipGetObjectInfoForLv = true
+                    }
+                    RESP_DEVICE_BUSY, RESP_INVALID_OBJECT_HANDLE, RESP_ACCESS_DENIED, RESP_GENERAL_ERROR -> {
+                        return@withLock LiveViewFetchResult.NotReady("GetObjectInfo=${formatHex(infoRes.responseCode)}")
+                    }
+                    else -> {
+                        return@withLock LiveViewFetchResult.NotReady("GetObjectInfo=${formatHex(infoRes.responseCode)}")
+                    }
                 }
             }
 
@@ -862,35 +1077,86 @@ class SonyUsbTransport(
                 params = intArrayOf(OBJECT_HANDLE_LIVEVIEW),
                 expectDataIn = true,
                 maxDataBytes = MAX_LIVEVIEW_BYTES,
-                timeoutMs = 1500,
-            ) ?: return@withLock null
+                timeoutMs = 1800,
+            ) ?: return@withLock LiveViewFetchResult.IoError("GetObject: $lastIoErrorReason")
 
-            if (objRes.responseCode != RESP_OK) return@withLock null
-            val raw = objRes.data ?: return@withLock null
-            extractJpegFromPayload(raw)
+            if (objRes.responseCode != RESP_OK) {
+                return@withLock LiveViewFetchResult.NotReady("GetObject=${formatHex(objRes.responseCode)}")
+            }
+            val raw = objRes.data ?: return@withLock LiveViewFetchResult.NotReady("GetObject leer")
+            val jpeg = extractJpegFromPayload(raw)
+                ?: return@withLock LiveViewFetchResult.NotReady(
+                    "GetObject ${raw.size} B ohne JPEG (${formatFirstBytesHex(raw, 12)})",
+                )
+            if (jpeg.size <= 256) {
+                return@withLock LiveViewFetchResult.NotReady("JPEG zu klein (${jpeg.size} B)")
+            }
+            LiveViewFetchResult.Frame(jpeg)
         }
     }
 
     private fun extractJpegFromPayload(raw: ByteArray): ByteArray? {
         if (raw.size < 128) return null
-        val limit = (raw.size - 1).coerceAtMost(256)
-        val soi = (0 until limit).firstOrNull { i ->
-            raw[i] == 0xFF.toByte() && raw[i + 1] == 0xD8.toByte()
-        } ?: return null
+        // Sony LiveView-Container können einen größeren Metadaten-/Focus-Header vor dem JPEG enthalten -> bis 64 KB scannen!
+        val scanLimit = (raw.size - 2).coerceAtMost(65536)
+        var soi = -1
+        for (i in 0 until scanLimit) {
+            if (raw[i] == 0xFF.toByte() && raw[i + 1] == 0xD8.toByte() && raw[i + 2] == 0xFF.toByte()) {
+                soi = i
+                break
+            }
+        }
+        if (soi < 0) {
+            val fallbackLimit = (raw.size - 1).coerceAtMost(65536)
+            for (i in 0 until fallbackLimit) {
+                if (raw[i] == 0xFF.toByte() && raw[i + 1] == 0xD8.toByte()) {
+                    soi = i
+                    break
+                }
+            }
+        }
+        if (soi < 0) return null
         return if (soi == 0) raw else raw.copyOfRange(soi, raw.size)
     }
 
+    private fun formatFirstBytesHex(data: ByteArray, maxLen: Int): String {
+        val count = data.size.coerceAtMost(maxLen)
+        return (0 until count).joinToString(" ") { idx ->
+            String.format(Locale.US, "%02X", data[idx].toInt() and 0xFF)
+        }
+    }
+
     private suspend fun pollCameraPropertiesInternal(): Boolean {
-        val res = executePtpLocked(
+        val primaryParams = if (propsUseZeroParams) IntArray(0) else intArrayOf(0)
+        var res = executePtpLocked(
             opCode = OP_SDIO_GET_ALL_EXT_PROPS,
-            params = intArrayOf(0),
+            params = primaryParams,
             expectDataIn = true,
             maxDataBytes = 512 * 1024,
             timeoutMs = 1500,
-        ) ?: return false
+        )
 
-        if (res.responseCode != RESP_OK) return false
-        val payload = res.data ?: return true
+        // Falls die Kamera 0-Param vs. 1-Param anders erwartet (z. B. 0x201D InvalidParameter), automatisch umschalten
+        if (res != null && res.responseCode != RESP_OK && res.responseCode != RESP_DEVICE_BUSY) {
+            val altParams = if (propsUseZeroParams) intArrayOf(0) else IntArray(0)
+            val retry = executePtpLocked(
+                opCode = OP_SDIO_GET_ALL_EXT_PROPS,
+                params = altParams,
+                expectDataIn = true,
+                maxDataBytes = 512 * 1024,
+                timeoutMs = 1500,
+            )
+            if (retry != null && (retry.responseCode == RESP_OK || retry.responseCode == RESP_DEVICE_BUSY)) {
+                propsUseZeroParams = !propsUseZeroParams
+                res = retry
+            }
+        }
+
+        val finalRes = res ?: return false
+        if (finalRes.responseCode == RESP_DEVICE_BUSY) return true
+        if (finalRes.responseCode != RESP_OK) return false
+
+        val payload = finalRes.data ?: return true
         val objectInMemoryCount = parseSonyAllExtProps(payload)
 
         if (objectInMemoryCount > 0 && objectInMemoryCount != lastObjectInMemory) {
@@ -927,10 +1193,29 @@ class SonyUsbTransport(
         _captureEvents.tryEmit(CaptureEvent.PhotoReady(cached))
     }
 
+    private fun ptpFixedElementSize(dataType: Int): Int = when (dataType) {
+        0x0001, 0x0002 -> 1
+        0x0003, 0x0004 -> 2
+        0x0005, 0x0006 -> 4
+        0x0007, 0x0008 -> 8
+        else -> -1
+    }
+
+    private fun isPlausibleSonyPropHeader(buf: ByteBuffer, pos: Int): Boolean {
+        if (pos < 0 || pos + 6 > buf.limit()) return false
+        val propCode = ((buf.get(pos).toInt() and 0xFF) or ((buf.get(pos + 1).toInt() and 0xFF) shl 8))
+        val dataType = ((buf.get(pos + 2).toInt() and 0xFF) or ((buf.get(pos + 3).toInt() and 0xFF) shl 8))
+        val getSet = buf.get(pos + 4).toInt() and 0xFF
+        val isEnable = buf.get(pos + 5).toInt() and 0xFF
+        val validProp = (propCode in 0x5000..0x50FF) || (propCode in 0xD000..0xDFFF)
+        val validType = (dataType in 0x0001..0x0008) || (dataType in 0x4001..0x4008) || dataType == 0xFFFF
+        return validProp && validType && getSet <= 2 && isEnable <= 2
+    }
+
     /**
-     * Dekodiert Sonys 0x9209 (SDIOGetAllExtDevicePropInfo) Binärformat:
+     * Dekodiert Sonys 0x9209 (SDIOGetAllExtDevicePropInfo) Binärformat (SDI v1/v2/v3 kompatibel):
      * uint64 count + [uint16 propCode, uint16 dataType, uint8 getSet, uint8 isEnable,
-     *                 defaultVal, currentVal, uint8 formFlag, (range/enum)]*
+     *                 defaultVal, currentVal, uint8 formFlag, (range / 1 oder 2 enum-Listen)]*
      */
     private fun parseSonyAllExtProps(data: ByteArray): Int {
         if (data.size < 12) return 0
@@ -940,8 +1225,9 @@ class SonyUsbTransport(
 
         var cur = _state.value
         var objectInMemory = 0
-        var wasRecording = cur.isRecording
+        val wasRecording = cur.isRecording
         var nextRecording = cur.isRecording
+        var parsedProps = 0
 
         for (i in 0 until count) {
             if (buf.remaining() < 6) break
@@ -966,10 +1252,10 @@ class SonyUsbTransport(
                 }
                 0x02 -> {
                     if (buf.remaining() < 2) break
-                    val num = buf.short.toInt() and 0xFFFF
-                    if (num > 1024) break
+                    val num1 = buf.short.toInt() and 0xFFFF
+                    if (num1 > 1024) break
                     var ok = true
-                    for (e in 0 until num) {
+                    for (e in 0 until num1) {
                         val v = readPtpValue(buf, dataType)
                         if (v == null) {
                             ok = false
@@ -978,10 +1264,59 @@ class SonyUsbTransport(
                         enumValues += v
                     }
                     if (!ok) break
+
+                    // Sony SDI v2/v3 (ILCE-6600) sendet bei FormFlag=0x02 häufig ZWEI Enum-Listen hintereinander
+                    // (1. alle unterstützten Werte, 2. aktuell wählbare Werte). Per Lookahead sicher erkennen!
+                    val elemSize = ptpFixedElementSize(dataType)
+                    if (elemSize > 0 && buf.remaining() >= 2 && i < count - 1) {
+                        val pos1 = buf.position()
+                        val headerAtPos1 = isPlausibleSonyPropHeader(buf, pos1)
+                        val num2 = ((buf.get(pos1).toInt() and 0xFF) or ((buf.get(pos1 + 1).toInt() and 0xFF) shl 8))
+                        val skip2 = 2L + num2.toLong() * elemSize.toLong()
+                        val pos2Long = pos1.toLong() + skip2
+                        val fits2 = num2 <= 1024 && pos2Long <= buf.limit().toLong()
+                        val pos2 = if (fits2) pos2Long.toInt() else -1
+                        val headerAtPos2 = fits2 && (pos2 == buf.limit() || isPlausibleSonyPropHeader(buf, pos2))
+                        val hasSecondaryList = headerAtPos2 && (!headerAtPos1 || (num2 <= num1 && num2 <= 256))
+                        if (hasSecondaryList) {
+                            buf.short // num2 verbrauchen
+                            val activeEnum = mutableListOf<Long>()
+                            var ok2 = true
+                            for (e in 0 until num2) {
+                                val v = readPtpValue(buf, dataType)
+                                if (v == null) {
+                                    ok2 = false
+                                    break
+                                }
+                                activeEnum += v
+                            }
+                            if (!ok2) break
+                            if (activeEnum.isNotEmpty()) {
+                                enumValues.clear()
+                                enumValues.addAll(activeEnum)
+                            }
+                        }
+                    } else if (elemSize > 0 && buf.remaining() >= 2 && i == count - 1) {
+                        // Beim letzten Property prüfen, ob exakt eine zweite Enum-Liste bis Puffer-Ende folgt
+                        val pos1 = buf.position()
+                        val num2 = ((buf.get(pos1).toInt() and 0xFF) or ((buf.get(pos1 + 1).toInt() and 0xFF) shl 8))
+                        if (num2 <= 1024 && pos1 + 2 + num2 * elemSize == buf.limit()) {
+                            buf.short
+                            val activeEnum = mutableListOf<Long>()
+                            for (e in 0 until num2) {
+                                readPtpValue(buf, dataType)?.let { activeEnum += it }
+                            }
+                            if (activeEnum.isNotEmpty()) {
+                                enumValues.clear()
+                                enumValues.addAll(activeEnum)
+                            }
+                        }
+                    }
                 }
                 else -> break
             }
 
+            parsedProps++
             // Wert interpretieren
             val writable = getSet != 0 && isEnable != 0
             when (propCode) {
@@ -999,8 +1334,8 @@ class SonyUsbTransport(
                     )
                 }
                 PROP_SHUTTER_SPEED -> {
-                    val sStr = decodeShutterSpeed(currentVal)
-                    val cands = enumValues.mapNotNull { decodeShutterSpeed(it).takeIf(String::isNotBlank) }.distinct()
+                    val sStr = decodeShutterSpeed(currentVal, allowBulb = isEnable != 0)
+                    val cands = enumValues.mapNotNull { decodeShutterSpeed(it, allowBulb = true).takeIf(String::isNotBlank) }.distinct()
                     cur = cur.copy(
                         shutterSpeed = sStr.ifBlank { cur.shutterSpeed },
                         shutterCandidates = if (cands.size >= 3) cands else cur.shutterCandidates,
@@ -1053,9 +1388,18 @@ class SonyUsbTransport(
                     objectInMemory = currentVal.toInt() and 0xFFFF
                 }
                 PROP_LIVEVIEW_STATUS -> {
-                    // 1 = LiveView aktiv
+                    liveViewStatusValue = currentVal.toInt()
                 }
             }
+        }
+
+        if (!propsSummaryLogged) {
+            propsSummaryLogged = true
+            logSink?.invoke(
+                LogTag.USB,
+                "Kamera-Daten synchronisiert ($parsedProps/$count Props, D221=$liveViewStatusValue · ${cur.cameraModeLabel} ${cur.shutterSpeed} F${cur.fNumber} ISO ${cur.iso}).",
+                false,
+            )
         }
 
         if (nextRecording != wasRecording) {
@@ -1137,12 +1481,13 @@ class SonyUsbTransport(
         }
     }
 
-    private fun decodeShutterSpeed(raw: Long): String {
+    private fun decodeShutterSpeed(raw: Long, allowBulb: Boolean = true): String {
         val v = raw and 0xFFFFFFFFL
-        if (v == 0L || v == 0xFFFFFFFFL) return "BULB"
+        if (v == 0xFFFFFFFFL) return ""
+        if (v == 0L) return if (allowBulb) "BULB" else ""
         val num = ((v ushr 16) and 0xFFFFL).toInt()
         val den = (v and 0xFFFFL).toInt()
-        if (den == 0) return "BULB"
+        if (den == 0) return if (allowBulb && num == 0) "BULB" else ""
         return when {
             num == 1 && den > 1 -> "1/$den"
             den == 10 && num >= 4 -> {
@@ -1175,7 +1520,11 @@ class SonyUsbTransport(
 
     private fun decodeIso(raw: Long): String {
         val low24 = (raw and 0x00FFFFFFL).toInt()
-        return if (low24 == 0x00FFFFFF || low24 <= 0) "AUTO" else low24.toString()
+        return when {
+            low24 == 0x00FFFFFF -> "AUTO"
+            low24 <= 0 -> ""
+            else -> low24.toString()
+        }
     }
 
     private fun decodeEv(raw: Int): String {
